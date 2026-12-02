@@ -27,6 +27,7 @@ mod entry;
 mod fill;
 mod goal_seek;
 mod merging;
+mod scenarios;
 mod series;
 mod text_columns;
 mod width;
@@ -38,6 +39,8 @@ pub use consolidate::{
 pub use fill::FillDirection;
 pub use goal_seek::{GoalEstimate, GoalSeekPlan, GoalSeekRequest};
 pub use merging::{MergeAction, MergeEdit, MergeOutcome};
+pub(super) use scenarios::ScenarioReport;
+pub use scenarios::{ScenarioEdit, parse_scenario_cells};
 use series::SeriesValue;
 pub use series::{DateUnit, SeriesKind, SeriesLayout, SeriesOptions};
 pub use text_columns::{TextColumnsPlan, TextSplit};

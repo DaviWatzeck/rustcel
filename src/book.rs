@@ -9,7 +9,7 @@ use crate::{
     },
     xlsx_filter::{
         self, DataValidations, PackageMetadata, PrintRanges, SavedFilter, SavedPrintLayout,
-        SavedSort, SavedTable, is_print_name,
+        SavedSort, SavedTable, ScenarioSet, is_print_name,
     },
 };
 use chrono::{Local, NaiveDate};
@@ -54,6 +54,7 @@ mod tabs;
 mod totals;
 mod validation;
 pub use crate::xlsx_filter::SheetPosition;
+pub use crate::xlsx_filter::{Scenario, ScenarioInput, ScenarioValue};
 pub use advanced_filter::{AdvancedFilterOptions, AdvancedFilterPlan};
 pub use clipboard::{
     BlockEdit, ClipboardBlock, FillDirection, GridRange, PasteContent, PasteOperation, PasteOptions,
@@ -64,6 +65,7 @@ pub use clipboard::{
 pub use clipboard::{DateUnit, SeriesKind, SeriesLayout, SeriesOptions};
 pub use clipboard::{GoalEstimate, GoalSeekPlan, GoalSeekRequest};
 pub use clipboard::{MergeAction, MergeEdit, MergeOutcome};
+pub use clipboard::{ScenarioEdit, parse_scenario_cells};
 pub use clipboard::{TextColumnsPlan, TextSplit};
 pub use conditional::{ConditionalEdit, HighlightCondition, HighlightRule, ValueRule};
 pub use dimensions::{Dimension, DimensionEdit};
@@ -120,6 +122,7 @@ pub struct Book {
     saved_sorts: HashMap<u32, SavedSort>,
     print_layouts: HashMap<u32, SavedPrintLayout>,
     data_validations: HashMap<u32, DataValidations>,
+    scenarios: HashMap<u32, ScenarioSet>,
     table_parts: HashMap<String, SavedTable>,
     zoom_scales: HashMap<u32, u16>,
     sheet_positions: HashMap<u32, SheetPosition>,
@@ -307,6 +310,7 @@ struct CellRangeEdit {
     validations: Vec<(u32, DataValidations)>,
     links: Option<HashMap<(i32, i32), Link>>,
     merges: Option<Vec<MergedCell>>,
+    scenarios: Option<ScenarioSet>,
 }
 
 impl Book {
@@ -471,6 +475,10 @@ impl Book {
             validations,
             links,
             merges,
+            scenarios: self
+                .scenarios
+                .get(&sheet)
+                .and_then(|set| set.remap(sheet, transform)),
         })
     }
 
@@ -501,6 +509,9 @@ impl Book {
                 &mut self.workbook.worksheets[sheet as usize].merged_cells,
                 merges,
             );
+        }
+        if let Some(scenarios) = &mut edit.scenarios {
+            std::mem::swap(self.scenarios.entry(sheet).or_default(), scenarios);
         }
     }
 
@@ -2035,6 +2046,7 @@ pub fn blank() -> Book {
         saved_sorts: HashMap::new(),
         print_layouts: HashMap::new(),
         data_validations: HashMap::new(),
+        scenarios: HashMap::new(),
         table_parts: HashMap::new(),
         zoom_scales: HashMap::new(),
         sheet_positions: HashMap::new(),
@@ -2261,6 +2273,7 @@ pub fn open_with_progress(
             saved_sorts: parts.sorts,
             print_layouts: parts.print_layouts,
             data_validations: parts.data_validations,
+            scenarios: parts.scenarios,
             table_parts: parts.tables,
             zoom_scales: parts.zoom_scales,
             sheet_positions: parts.sheet_positions,
@@ -2450,6 +2463,7 @@ pub fn save_with_revision(
         && book.saved_sorts.is_empty()
         && book.print_layouts.is_empty()
         && book.data_validations.is_empty()
+        && book.scenarios.values().all(|set| set.entries.is_empty())
         && book.zoom_scales.is_empty()
         && book.sheet_positions.is_empty()
         && book.hidden_headings.is_empty()
@@ -2473,6 +2487,7 @@ pub fn save_with_revision(
             &book.saved_sorts,
             &book.print_layouts,
             &book.data_validations,
+            &book.scenarios,
             (&book.zoom_scales, &book.sheet_positions),
             &book.hidden_headings,
             &book.table_parts,

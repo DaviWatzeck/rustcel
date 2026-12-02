@@ -27,9 +27,14 @@ use std::{
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 mod printing;
+mod scenarios;
 mod validation;
 use printing::{PRINTER_CONTENT_TYPE, printer_part, printer_relationship};
 pub(crate) use printing::{PrintRanges, SavedPrintLayout, is_print_name};
+pub(crate) use scenarios::{
+    MAX_INPUTS as MAX_SCENARIO_INPUTS, ScenarioSet, address as scenario_address,
+};
+pub use scenarios::{Scenario, ScenarioInput, ScenarioValue};
 pub(crate) use validation::{DataValidations, ListRule, ListSource};
 
 type Result<T> = std::result::Result<T, String>;
@@ -784,6 +789,7 @@ pub(crate) struct WorkbookFilterParts {
     pub sorts: HashMap<u32, SavedSort>,
     pub print_layouts: HashMap<u32, SavedPrintLayout>,
     pub data_validations: HashMap<u32, DataValidations>,
+    pub scenarios: HashMap<u32, ScenarioSet>,
     pub tables: HashMap<String, SavedTable>,
     pub limitations: Vec<String>,
     pub active_tab: Option<u32>,
@@ -1896,6 +1902,13 @@ pub(crate) fn inspect(
                 Ok(None) => {}
                 Err(e) => parts.limitations.push(format!("{name} ({e})")),
             }
+            match ScenarioSet::read(xml) {
+                Ok(Some(set)) if !set.entries.is_empty() => {
+                    parts.scenarios.insert(sheet, set);
+                }
+                Ok(_) => {}
+                Err(e) => parts.limitations.push(format!("{name} ({e})")),
+            }
             match parse_filter(xml) {
                 Ok(Some(filter)) => {
                     parts.sheets.insert(sheet, filter);
@@ -2010,6 +2023,7 @@ pub(crate) fn write_workbook_with_parts(
     sorts: &HashMap<u32, SavedSort>,
     print_layouts: &HashMap<u32, SavedPrintLayout>,
     data_validations: &HashMap<u32, DataValidations>,
+    scenarios: &HashMap<u32, ScenarioSet>,
     (zoom_scales, sheet_positions): (&HashMap<u32, u16>, &HashMap<u32, SheetPosition>),
     hidden_headings: &HashSet<u32>,
     table_parts: &HashMap<String, SavedTable>,
@@ -2065,6 +2079,10 @@ pub(crate) fn write_workbook_with_parts(
         .iter()
         .map(|(sheet, sort)| (format!("xl/worksheets/sheet{}.xml", sheet + 1), sort))
         .collect::<HashMap<_, _>>();
+    let scenario_paths: HashMap<_, _> = scenarios
+        .iter()
+        .map(|(&sheet, set)| (format!("xl/worksheets/sheet{}.xml", sheet + 1), set))
+        .collect();
     let zoom_paths: HashMap<_, _> = zoom_scales
         .iter()
         .map(|(sheet, zoom)| (format!("xl/worksheets/sheet{}.xml", sheet + 1), zoom))
@@ -2331,6 +2349,9 @@ pub(crate) fn write_workbook_with_parts(
         }
         if let Some(filter) = filter.filter(|filter| filter.advanced.is_none()) {
             xml.insert_str(0, &filter.xml);
+        }
+        if let Some(scenarios) = scenario_paths.get(name) {
+            xml.insert_str(0, &scenarios.render());
         }
         sheet
             .write_to_with_properties(dest, active_filter, print_properties)

@@ -3728,6 +3728,10 @@ impl App {
                     )
                     .on_hover_text("Análise de Hipóteses");
                     egui::Popup::menu(&hypotheses).show(|ui| {
+                        if ui.button("Gerenciador de Cenários…").clicked() {
+                            self.open_scenarios();
+                            ui.close();
+                        }
                         if ui.button("Atingir Meta…").clicked() {
                             self.open_goal_seek();
                             ui.close();

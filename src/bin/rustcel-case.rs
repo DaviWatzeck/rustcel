@@ -1273,6 +1273,38 @@ fn replay_goal_seek() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_scenarios() -> book::Result<()> {
+    let input: [f64; 2] =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (2, 2), "100\n30\n=B2-B3")?;
+    for (name, entry, value) in [("Receita", (2, 2), input[0]), ("Custos", (3, 2), input[1])] {
+        book.edit_scenario(
+            0,
+            None,
+            book::Scenario::new(
+                name.into(),
+                vec![book::ScenarioInput::new(
+                    entry,
+                    book::ScenarioValue::Number(value),
+                )],
+            ),
+        )?;
+    }
+    let mut edit = book.show_scenario(0, 0)?;
+    let shown = cell(&book, 0, 4, 2);
+    edit.swap(&mut book);
+    book.edit_scenario_summary(0, &[(4, 2)])?;
+    let summary = (2..=4)
+        .map(|col| cell(&book, 1, 7, col))
+        .collect::<Vec<_>>();
+    println!(
+        "{}",
+        json!({ "shown": shown, "summary": summary, "undo": cell(&book, 0, 4, 2) })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2021,6 +2053,7 @@ fn run() -> book::Result<()> {
         Some("advanced-filter") => return replay_advanced_filter(),
         Some("consolidation") => return replay_consolidation(),
         Some("goal-seek") => return replay_goal_seek(),
+        Some("scenarios") => return replay_scenarios(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

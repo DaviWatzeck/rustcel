@@ -110,6 +110,12 @@ Abra **Dados → Hipóteses → Atingir Meta…**. Indique a fórmula em **Defin
 
 **Buscar valor** mostra uma prévia da solução ou da melhor aproximação encontrada. A planilha recebe o número sugerido quando você clica em **Aplicar valor**. Use **Ctrl+Z** para restaurar a entrada anterior.
 
+## Gerenciador de Cenários
+
+Abra **Dados → Hipóteses → Gerenciador de Cenários…**. Use **Adicionar…** para nomear um cenário, escolher até 32 células de entrada e salvar o que cada célula deve receber. **Mostrar** aplica os valores e recalcula a pasta. **Mesclar…** copia cenários de outra aba da pasta atual. Os cenários são gravados no XLSX e as alterações podem ser desfeitas.
+
+Use **Resumo…** para comparar os cenários lado a lado em uma nova aba. Informe as células de resultado se quiser incluir fórmulas na comparação. A aba de resumo guarda os resultados calculados no momento em que foi criada.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

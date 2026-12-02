@@ -14,6 +14,8 @@ mod workbook_xml_rels;
 mod worksheets;
 mod xml_constants;
 
+pub use escape::escape_xml;
+
 use std::io::BufWriter;
 use std::{
     fs,

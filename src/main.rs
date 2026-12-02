@@ -13,6 +13,7 @@ mod goal_seek_ui;
 mod grid_style;
 mod names_ui;
 mod save_dialog;
+mod scenarios_ui;
 mod selection_names_ui;
 mod selection_summary;
 mod series_ui;
@@ -105,6 +106,8 @@ enum Finished {
     ConsolidationApplied(Book, book::Result<(BlockEdit, GridRange)>),
     GoalSearched(Book, book::Result<book::GoalSeekPlan>),
     GoalApplied(Book, book::Result<(BlockEdit, GridRange)>),
+    ScenarioChanged(Book, book::Result<book::ScenarioEdit>, &'static str),
+    ScenarioSummary(Book, book::Result<TabEdit>, u32),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
     AutoFilter(Book, book::Result<(bool, FilterEdit)>),
     FilterValues(Book, book::Result<FilterPane>),
@@ -249,6 +252,7 @@ enum SheetEdit {
     Table(CreateTableEdit),
     Totals(TotalsEdit),
     Tabs(TabEdit),
+    Scenario(book::ScenarioEdit),
     Filter(FilterEdit),
     RowVisibility(RowVisibilityEdit),
     Dimension(DimensionEdit),
@@ -283,6 +287,10 @@ impl SheetEdit {
             Self::Columns(edit) => edit.swap(book),
             Self::Sort(edit) => edit.swap(book),
             Self::Tabs(edit) => edit.swap(book),
+            Self::Scenario(edit) => {
+                edit.swap(book);
+                Ok(())
+            }
             Self::Totals(edit) => edit.swap(book),
             Self::Conditional(edit) => edit.swap(book),
             Self::Validation(edit) => {
@@ -693,6 +701,7 @@ struct App {
     advanced_filter_dialog: Option<advanced_filter_ui::Dialog>,
     consolidate_dialog: Option<consolidate_ui::Dialog>,
     goal_seek_dialog: Option<goal_seek_ui::Dialog>,
+    scenarios_dialog: Option<scenarios_ui::Dialog>,
     duplicates_dialog: Option<DuplicatesDialog>,
     series_dialog: Option<SeriesDialog>,
     format_dialog: Option<FormatDialog>,
@@ -840,6 +849,7 @@ impl App {
             advanced_filter_dialog: None,
             consolidate_dialog: None,
             goal_seek_dialog: None,
+            scenarios_dialog: None,
             duplicates_dialog: None,
             series_dialog: None,
             format_dialog: None,
@@ -1142,6 +1152,44 @@ impl App {
                     }
                     Err(error) => {
                         if let Some(dialog) = &mut self.goal_seek_dialog {
+                            dialog.error = Some(error);
+                        }
+                    }
+                }
+            }
+            Finished::ScenarioChanged(model, result, status) => {
+                let selected = model.selected_scenario(self.sheet);
+                self.model = Some(model);
+                match result {
+                    Ok(edit) => {
+                        if edit.changed_table_view() {
+                            self.filter = self.model.as_ref().unwrap().saved_view(self.sheet);
+                        }
+                        self.history.record(Some(SheetEdit::Scenario(edit)));
+                        if let Some(dialog) = &mut self.scenarios_dialog {
+                            dialog.committed(selected);
+                        }
+                        self.load_active();
+                        self.status = format!("{status} · Ctrl+Z para desfazer");
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.scenarios_dialog {
+                            dialog.error = Some(error);
+                        }
+                    }
+                }
+            }
+            Finished::ScenarioSummary(model, result, previous_id) => {
+                self.model = Some(model);
+                match result {
+                    Ok(edit) => {
+                        self.scenarios_dialog = None;
+                        self.history.record(Some(SheetEdit::Tabs(edit)));
+                        self.finish_tab_change(previous_id);
+                        self.status = "Resumo de cenários criado · Ctrl+Z para desfazer".into();
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.scenarios_dialog {
                             dialog.error = Some(error);
                         }
                     }
@@ -1738,8 +1786,8 @@ impl App {
                         | SheetEdit::Table(_)
                         | SheetEdit::Filter(_)
                 );
-                let update_table_view =
-                    matches!(edit, SheetEdit::Cells(cells) if cells.changed_table_view());
+                let update_table_view = matches!(edit, SheetEdit::Cells(cells) if cells.changed_table_view())
+                    || matches!(edit, SheetEdit::Scenario(changes) if changes.changed_table_view());
                 let applied = result.is_ok();
                 match result {
                     Ok(()) => {
@@ -1807,6 +1855,7 @@ impl App {
         self.advanced_filter_dialog = None;
         self.consolidate_dialog = None;
         self.goal_seek_dialog = None;
+        self.scenarios_dialog = None;
         self.duplicates_dialog = None;
         self.series_dialog = None;
         self.format_dialog = None;
@@ -2092,6 +2141,57 @@ impl App {
                 self.start(ctx.clone(), "Aplicando o valor sugerido…", move || {
                     let result = model.apply_goal_seek(plan);
                     Finished::GoalApplied(model, result)
+                });
+            }
+            None => {}
+        }
+    }
+
+    fn open_scenarios(&mut self) {
+        if let Some(book) = &self.model {
+            self.scenarios_dialog = Some(scenarios_ui::Dialog::new(
+                self.sheet,
+                self.selection(),
+                book.selected_scenario(self.sheet),
+            ));
+        }
+    }
+
+    fn show_scenarios(&mut self, ctx: &egui::Context) {
+        use scenarios_ui::{Action, Change};
+        let Some(dialog) = &mut self.scenarios_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.as_ref()) {
+            Some(Action::Close) => self.scenarios_dialog = None,
+            Some(Action::Change(action)) => {
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                let sheet = self.sheet;
+                self.start(ctx.clone(), "Atualizando os cenários…", move || {
+                    let status = action.status();
+                    let result = match action {
+                        Change::Save(existing, draft) => {
+                            model.edit_scenario(sheet, existing, draft)
+                        }
+                        Change::Show(index) => model.show_scenario(sheet, index),
+                        Change::Delete(index) => model.delete_scenario(sheet, index),
+                        Change::Merge(source) => model.merge_scenarios(sheet, source),
+                    };
+                    Finished::ScenarioChanged(model, result, status)
+                });
+            }
+            Some(Action::Summary(results)) => {
+                self.remember_sheet_position();
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                let sheet = self.sheet;
+                let previous_id = model.workbook.worksheets[sheet as usize].sheet_id;
+                self.start(ctx.clone(), "Comparando os cenários…", move || {
+                    let result = model.edit_scenario_summary(sheet, &results);
+                    Finished::ScenarioSummary(model, result, previous_id)
                 });
             }
             None => {}
@@ -5336,7 +5436,8 @@ impl App {
                     | SheetEdit::Columns(_)
                     | SheetEdit::Table(_)
                     | SheetEdit::Filter(_)
-            ) || matches!(edit, SheetEdit::Cells(cells) if cells.changed_table_view());
+            ) || matches!(edit, SheetEdit::Cells(cells) if cells.changed_table_view())
+                || matches!(edit, SheetEdit::Scenario(changes) if changes.changed_table_view());
             let view = view
                 .then(|| {
                     model
@@ -6029,6 +6130,7 @@ impl App {
             && self.advanced_filter_dialog.is_none()
             && self.consolidate_dialog.is_none()
             && self.goal_seek_dialog.is_none()
+            && self.scenarios_dialog.is_none()
             && self.format_dialog.is_none()
             && self.conditional_dialog.is_none()
             && self.dimension_dialog.is_none()
@@ -7448,6 +7550,7 @@ impl App {
         self.show_advanced_filter(ctx);
         self.show_consolidation(ctx);
         self.show_goal_seek(ctx);
+        self.show_scenarios(ctx);
         self.show_duplicates_dialog(ctx);
         self.show_series_dialog(ctx);
         self.show_format_dialog(ctx);
@@ -9804,6 +9907,64 @@ mod tests {
             egui::PointerButton::Primary,
         );
         assert!(app.format_dialog.is_some());
+    }
+
+    #[test]
+    fn scenario_manager_creates_changes_and_summarizes_a_scenario_from_the_ribbon() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 1), "4\t=A1*5").unwrap();
+        app.load(book, "Previsão".into());
+        app.commands = Commands::Dados;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        let edit = |app: &mut App, id: egui::Id, text: &str| {
+            frame(app, &ctx, vec![]);
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            frame(
+                app,
+                &ctx,
+                vec![
+                    shortcut(Key::A, egui::Modifiers::CTRL),
+                    egui::Event::Text(text.into()),
+                ],
+            );
+        };
+        click(&mut app, "Hipóteses");
+        click(&mut app, "Gerenciador de Cenários…");
+        click(&mut app, "Adicionar…");
+        edit(&mut app, egui::Id::new("scenario_name"), "Pico");
+        click(&mut app, "Avançar");
+        edit(&mut app, egui::Id::new(("scenario_value", 0usize)), "7");
+        click(&mut app, "Salvar cenário");
+        finish_job(&mut app, &ctx);
+        let value = |app: &App, sheet, row, col| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(sheet, row, col)
+                .unwrap()
+        };
+        assert_eq!(value(&app, 0, 1, 2), "20");
+        click(&mut app, "Mostrar");
+        finish_job(&mut app, &ctx);
+        assert_eq!(value(&app, 0, 1, 2), "35");
+        click(&mut app, "Resumo…");
+        edit(&mut app, egui::Id::new("scenario_results"), "B1");
+        click(&mut app, "Gerar resumo");
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet, 1);
+        assert_eq!(value(&app, 1, 6, 3), "35");
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet, 0);
+        assert_eq!(app.model.as_ref().unwrap().workbook.worksheets.len(), 1);
     }
 
     #[test]

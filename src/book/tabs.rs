@@ -1,10 +1,10 @@
-use super::{Book, Result, TabStripView};
+use super::{Book, Result, TabStripView, clipboard::ScenarioReport};
 use ironcalc::base::{
     Model,
     types::{Color, SheetState},
 };
 use serde::Deserialize;
-use std::{collections::HashMap, mem};
+use std::{collections::HashMap, mem, sync::Arc};
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -25,6 +25,8 @@ enum TabChange {
     Visibility(u32, SheetState),
     Duplicate(u32, String),
     RemoveDuplicate(u32),
+    CreateScenarioSummary(Arc<ScenarioReport>),
+    RemoveScenarioSummary(u32, Arc<ScenarioReport>),
 }
 
 pub struct TabEdit {
@@ -174,6 +176,18 @@ impl Book {
         }))
     }
 
+    pub fn edit_scenario_summary(&mut self, sheet: u32, results: &[(i32, i32)]) -> Result<TabEdit> {
+        let previous = self.active_tab();
+        let next = self.workbook.worksheets.len() as u32;
+        let report = Arc::new(self.build_scenario_report(sheet, results)?);
+        let inverse = self.apply_tab_change(TabChange::CreateScenarioSummary(report))?;
+        self.active_tab = next;
+        Ok(TabEdit {
+            inverse,
+            other_active: previous,
+        })
+    }
+
     fn validate_tab_name(&self, sheet: u32, name: &str) -> Result<()> {
         if name.is_empty() || name.encode_utf16().count() > 31 {
             return Err("O nome deve ter de 1 a 31 caracteres.".into());
@@ -265,6 +279,7 @@ impl Book {
                 let sort = self.saved_sorts.get(&source).cloned();
                 let print_layout = self.print_layouts.get(&source).cloned();
                 let validations = self.data_validations.get(&source).cloned();
+                let scenarios = self.scenarios.get(&source).cloned();
                 let zoom = self.sheet_zoom(source);
                 let position = self.sheet_position(source);
                 let headings = self.sheet_headings(source);
@@ -281,6 +296,9 @@ impl Book {
                 if let Some(mut validations) = validations {
                     validations.renamed(&source_name, &name);
                     self.data_validations.insert(index, validations);
+                }
+                if let Some(scenarios) = scenarios {
+                    self.scenarios.insert(index, scenarios);
                 }
                 self.set_sheet_zoom(index, zoom)?;
                 self.set_sheet_headings(index, headings)?;
@@ -303,6 +321,29 @@ impl Book {
                     std::cmp::Ordering::Greater => Some(i - 1),
                 });
                 TabChange::Duplicate(index - 1, name)
+            }
+            TabChange::CreateScenarioSummary(report) => {
+                let index = self.workbook.worksheets.len() as u32;
+                self.model.add_sheet(&report.name)?;
+                if let Err(error) = self.fill_scenario_report(index, &report) {
+                    self.model.delete_sheet(index)?;
+                    self.evaluate();
+                    return Err(error);
+                }
+                TabChange::RemoveScenarioSummary(index, report)
+            }
+            TabChange::RemoveScenarioSummary(index, report) => {
+                if self.workbook.worksheet(index)?.name != report.name {
+                    return Err("A aba de resumo mudou desde que foi criada.".into());
+                }
+                self.model.delete_sheet(index)?;
+                self.remap_tab_parts(|i| match i.cmp(&index) {
+                    std::cmp::Ordering::Less => Some(i),
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some(i - 1),
+                });
+                self.evaluate();
+                TabChange::CreateScenarioSummary(report)
             }
         })
     }
@@ -341,6 +382,7 @@ impl Book {
         remap(&mut self.print_layouts, &map);
         remap(&mut self.zoom_scales, &map);
         remap(&mut self.sheet_positions, &map);
+        remap(&mut self.scenarios, &map);
         self.hidden_headings = mem::take(&mut self.hidden_headings)
             .into_iter()
             .filter_map(&map)

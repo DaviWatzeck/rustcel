@@ -10,6 +10,8 @@ mod workbook;
 mod worksheets;
 mod xml;
 
+pub use shared_strings::decode_xlsx_escapes;
+
 use std::{
     collections::HashMap,
     fs,
