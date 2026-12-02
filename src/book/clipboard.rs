@@ -358,19 +358,58 @@ enum WriteValue<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CopyStyle {
     Source,
+    SourceExceptBorders {
+        inherited: i32,
+    },
     Destination {
         inherited: i32,
         number_format_source: Option<i32>,
     },
 }
 
+impl CopyStyle {
+    fn copies_source(self) -> bool {
+        !matches!(self, Self::Destination { .. })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum StyleComponent {
+    NumberFormat(i32),
+    Border(i32),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PasteContent {
     All,
+    AllExceptBorders,
     Values,
     Formulas,
     ValuesAndNumberFormats,
     FormulasAndNumberFormats,
+}
+
+impl PasteContent {
+    fn copies_metadata(self) -> bool {
+        matches!(self, Self::All | Self::AllExceptBorders)
+    }
+
+    fn copy_style(self, inherited: i32, source: i32) -> CopyStyle {
+        match self {
+            Self::All => CopyStyle::Source,
+            Self::AllExceptBorders => CopyStyle::SourceExceptBorders { inherited },
+            Self::Values | Self::Formulas => CopyStyle::Destination {
+                inherited,
+                number_format_source: None,
+            },
+            Self::ValuesAndNumberFormats | Self::FormulasAndNumberFormats => {
+                CopyStyle::Destination {
+                    inherited,
+                    number_format_source: Some(source),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -949,10 +988,6 @@ impl Book {
             content,
             PasteContent::Values | PasteContent::ValuesAndNumberFormats
         );
-        let include_number_formats = matches!(
-            content,
-            PasteContent::FormulasAndNumberFormats | PasteContent::ValuesAndNumberFormats
-        );
         let range = data.target_at(origin, transpose)?;
         let worksheet = self.workbook.worksheet(sheet)?;
         data.check_target(worksheet, range, transpose)?;
@@ -1006,14 +1041,10 @@ impl Book {
                     return None;
                 }
                 let cell = data.cell_at(origin, row, column, transpose);
-                let style = if let Some(styles) = inherited_styles {
-                    CopyStyle::Destination {
-                        inherited: styles.inherited(row, (column - range.left) as usize),
-                        number_format_source: include_number_formats.then_some(cell.style),
-                    }
-                } else {
-                    CopyStyle::Source
-                };
+                let inherited = inherited_styles.map_or(0, |styles| {
+                    styles.inherited(row, (column - range.left) as usize)
+                });
+                let style = content.copy_style(inherited, cell.style);
                 let value = if values_only || cell.is_array() {
                     WriteValue::CopiedValue(cell, style)
                 } else {
@@ -1023,7 +1054,7 @@ impl Book {
             })
         });
         let mut edit = self.write_block(sheet, writes, &appends, &widths)?;
-        if content == PasteContent::All
+        if content.copies_metadata()
             && !edit.is_empty()
             && (data.validations.is_some() || self.data_validations.contains_key(&sheet))
         {
@@ -1045,37 +1076,62 @@ impl Book {
         Ok((edit, range))
     }
 
-    fn apply_copied_number_format(
+    fn apply_copied_style(
         &mut self,
         sheet: u32,
         (row, column): (i32, i32),
-        source: Option<i32>,
-        cache: &mut HashMap<(i32, i32), i32>,
+        component: Option<StyleComponent>,
+        cache: &mut HashMap<(i32, StyleComponent), i32>,
     ) -> Result<()> {
-        let Some(source) = source else { return Ok(()) };
+        let Some(component) = component else {
+            return Ok(());
+        };
         let worksheet = &self.model.workbook.worksheets[sheet as usize];
         let destination = worksheet
             .cell(row, column)
             .ok_or("Célula ausente após a colagem.")?
             .get_style();
         let styles = &mut self.model.workbook.styles.cell_xfs;
-        let number_format = styles
-            .get(source as usize)
-            .ok_or("Formato de origem inválido.")?
-            .num_fmt_id;
         let target = styles
             .get(destination as usize)
             .ok_or("Formato de destino inválido.")?;
-        if target.num_fmt_id == number_format {
-            return Ok(());
-        }
-        let key = (destination, number_format);
+        let replaced = match component {
+            StyleComponent::NumberFormat(source) => {
+                let source = styles
+                    .get(source as usize)
+                    .ok_or("Formato de origem inválido.")?;
+                if target.num_fmt_id == source.num_fmt_id {
+                    return Ok(());
+                }
+                StyleComponent::NumberFormat(source.num_fmt_id)
+            }
+            StyleComponent::Border(original) => {
+                let original = styles
+                    .get(original as usize)
+                    .ok_or("Formato de destino inválido.")?;
+                if target.border_id == original.border_id
+                    && (target.apply_border || target.xf_id == original.xf_id)
+                {
+                    return Ok(());
+                }
+                StyleComponent::Border(original.border_id)
+            }
+        };
+        let key = (destination, replaced);
         let index = if let Some(&index) = cache.get(&key) {
             index
         } else {
             let mut merged = target.clone();
-            merged.num_fmt_id = number_format;
-            merged.apply_number_format = true;
+            match replaced {
+                StyleComponent::NumberFormat(id) => {
+                    merged.num_fmt_id = id;
+                    merged.apply_number_format = true;
+                }
+                StyleComponent::Border(id) => {
+                    merged.border_id = id;
+                    merged.apply_border = true;
+                }
+            }
             let index = intern_cell_format(styles, merged);
             cache.insert(key, index);
             index
@@ -1092,7 +1148,7 @@ impl Book {
         formatting: CopyStyle,
     ) -> Result<()> {
         let s = match formatting {
-            CopyStyle::Source => source.style,
+            CopyStyle::Source | CopyStyle::SourceExceptBorders { .. } => source.style,
             CopyStyle::Destination { inherited, .. } => self
                 .workbook
                 .worksheet(sheet)?
@@ -1140,7 +1196,9 @@ impl Book {
         };
         let worksheet = &mut self.model.workbook.worksheets[sheet as usize];
         worksheet.sheet_data.set_cell(row, column, cell);
-        if let (CopyStyle::Source, Some(link)) = (formatting, &source.link) {
+        if let Some(link) = &source.link
+            && formatting.copies_source()
+        {
             worksheet.links.insert((row, column), link.clone());
         } else {
             worksheet.links.remove(&(row, column));
@@ -1353,7 +1411,7 @@ impl Book {
             }
             self.rebuild_table_parser();
         }
-        let mut number_formats = HashMap::new();
+        let mut copied_styles = HashMap::new();
         let mut unquoted_formats = HashMap::new();
         for (row, column, value) in writes {
             let result = (|| -> Result<()> {
@@ -1373,6 +1431,25 @@ impl Book {
                 }
                 let location = (row, column);
                 let original_link = worksheet.links.get(&location).cloned();
+                let formatting = match &value {
+                    WriteValue::Copied(_, formatting) | WriteValue::CopiedValue(_, formatting) => {
+                        Some(*formatting)
+                    }
+                    WriteValue::Arithmetic(update) => Some(update.formatting),
+                    _ => None,
+                };
+                let component = match formatting {
+                    Some(CopyStyle::Destination {
+                        number_format_source,
+                        ..
+                    }) => number_format_source.map(StyleComponent::NumberFormat),
+                    Some(CopyStyle::SourceExceptBorders { inherited }) => {
+                        Some(StyleComponent::Border(
+                            original.as_ref().map_or(inherited, Cell::get_style),
+                        ))
+                    }
+                    _ => None,
+                };
                 edit.cells.push(HistoryCell {
                     row,
                     column,
@@ -1384,56 +1461,21 @@ impl Book {
                 let appended = appends
                     .iter()
                     .find_map(|append| append.column_at(row, column));
-                let number_format_source = match &value {
-                    WriteValue::Copied(
-                        _,
-                        CopyStyle::Destination {
-                            number_format_source,
-                            ..
-                        },
-                    )
-                    | WriteValue::CopiedValue(
-                        _,
-                        CopyStyle::Destination {
-                            number_format_source,
-                            ..
-                        },
-                    )
-                    | WriteValue::Arithmetic(arithmetic::ArithmeticWrite {
-                        formatting:
-                            CopyStyle::Destination {
-                                number_format_source,
-                                ..
-                            },
-                        ..
-                    }) => *number_format_source,
-                    _ => None,
-                };
                 if let Some(heading) = widths
                     .iter()
                     .find_map(|width| width.heading_at(row, column))
                 {
-                    if let WriteValue::Copied(copied, CopyStyle::Source)
-                    | WriteValue::CopiedValue(copied, CopyStyle::Source) = &value
-                        && let Some(cell) = &copied.value
+                    if let WriteValue::Copied(copied, formatting)
+                    | WriteValue::CopiedValue(copied, formatting) = &value
+                        && formatting.copies_source()
+                        && (copied.value.is_some() || *formatting != CopyStyle::Source)
                     {
                         self.model.workbook.worksheets[sheet as usize]
                             .sheet_data
-                            .set_cell(
-                                row,
-                                column,
-                                Cell::EmptyCell {
-                                    s: cell.get_style(),
-                                },
-                            );
+                            .set_cell(row, column, Cell::EmptyCell { s: copied.style });
                     }
                     self.write_table_heading(sheet, row, column, heading)?;
-                    return self.apply_copied_number_format(
-                        sheet,
-                        location,
-                        number_format_source,
-                        &mut number_formats,
-                    );
+                    return self.apply_copied_style(sheet, location, component, &mut copied_styles);
                 }
                 match value {
                     WriteValue::Input(input) => {
@@ -1503,6 +1545,7 @@ impl Book {
                             self.table_destination(sheet, row, column, source.has_value())?;
                         let s = match formatting {
                             CopyStyle::Source => source.value.as_ref().map_or(0, Cell::get_style),
+                            CopyStyle::SourceExceptBorders { .. } => source.style,
                             CopyStyle::Destination { inherited, .. } => {
                                 if let Some(appended) = appended {
                                     appended.prepare_input(self, sheet, row, column)?;
@@ -1553,13 +1596,15 @@ impl Book {
                             }
                         }
                         let links = &mut self.model.workbook.worksheets[sheet as usize].links;
-                        if let (CopyStyle::Source, Some(link)) = (formatting, &source.link) {
+                        if let Some(link) = &source.link
+                            && formatting.copies_source()
+                        {
                             links.insert(location, link.clone());
                         } else {
                             links.remove(&location);
                         }
                         self.mark_table_data(table);
-                        if formatting == CopyStyle::Source
+                        if formatting.copies_source()
                             && let Some(appended) = appended
                         {
                             appended.format_paste(self, sheet, row, column)?;
@@ -1600,12 +1645,7 @@ impl Book {
                 ) {
                     return Err("A edição em bloco exige fórmulas escalares.".into());
                 }
-                self.apply_copied_number_format(
-                    sheet,
-                    location,
-                    number_format_source,
-                    &mut number_formats,
-                )
+                self.apply_copied_style(sheet, location, component, &mut copied_styles)
             })();
             if let Err(error) = result {
                 edit.swap_states(self);
@@ -2576,6 +2616,211 @@ mod tests {
         assert_eq!(book.workbook.tables["Registros"].reference, "A1:B3");
         edit.swap(&mut book);
         check(&book);
+    }
+
+    #[test]
+    fn all_except_borders_preserves_explicit_and_inherited_edges_after_reopen() {
+        use crate::book::{ListAlert, ListOrigin, ListSettings};
+        use ironcalc::base::{
+            cell::CellValue,
+            types::{Border, BorderItem, BorderStyle, Color},
+        };
+
+        let mut book = crate::book::blank();
+        book.add_sheet("Destino").unwrap();
+        book.update_cell_with_number(0, 1, 1, 2.).unwrap();
+        book.set_user_input(0, 2, 1, "=A1*2".into()).unwrap();
+        let mut source = book.get_style_for_cell(0, 1, 1).unwrap();
+        source.border.top = Some(BorderItem {
+            style: BorderStyle::Double,
+            color: Color::None,
+        });
+        source.font.b = true;
+        source.fill.color = Color::from_rgb("#E2F0D9").unwrap();
+        source.num_fmt = "0.000".into();
+        for row in 1..=2 {
+            book.set_cell_style(0, row, 1, &source).unwrap();
+        }
+        let source_area = GridRange::between((1, 1), (2, 1));
+        book.edit_validation_list(
+            0,
+            source_area,
+            Some(ListSettings {
+                origin: ListOrigin::Values(vec!["Ativo".into()]),
+                allow_blank: true,
+                show_dropdown: true,
+                alert: ListAlert::Warning,
+            }),
+        )
+        .unwrap();
+
+        let bottom = BorderItem {
+            style: BorderStyle::Thin,
+            color: Color::from_rgb("#0033CC").unwrap(),
+        };
+        let diagonal = BorderItem {
+            style: BorderStyle::Dotted,
+            color: Color::None,
+        };
+        book.update_cell_with_number(1, 5, 3, 99.).unwrap();
+        let mut explicit = book.get_style_for_cell(1, 5, 3).unwrap();
+        explicit.border.bottom = Some(bottom.clone());
+        book.set_cell_style(1, 5, 3, &explicit).unwrap();
+        let mut inherited = book.get_style_for_cell(1, 3, 7).unwrap();
+        inherited.border.diagonal = Some(diagonal.clone());
+        inherited.border.diagonal_down = true;
+        book.set_cell_style(1, 3, 7, &inherited).unwrap();
+        let style_index = book.get_cell_style_index(1, 3, 7).unwrap();
+        book.workbook
+            .worksheet_mut(1)
+            .unwrap()
+            .set_column_style(3, style_index)
+            .unwrap();
+        book.evaluate();
+        let copy = book.copy_grid(0, source_area).unwrap();
+        let (mut edit, target) = book
+            .paste_cell_contents(1, (5, 3), &copy, PasteContent::AllExceptBorders, false)
+            .unwrap();
+        assert_eq!(target, GridRange::between((5, 3), (6, 3)));
+        let check = |book: &Book| {
+            let expected = [
+                Border {
+                    bottom: Some(bottom.clone()),
+                    ..Default::default()
+                },
+                Border {
+                    diagonal: Some(diagonal.clone()),
+                    diagonal_down: true,
+                    ..Default::default()
+                },
+            ];
+            for (row, border) in (5..=6).zip(expected) {
+                let style = book.get_style_for_cell(1, row, 3).unwrap();
+                assert_eq!(style.border, border);
+                assert!(style.font.b);
+                assert_eq!(style.fill, source.fill);
+                assert_eq!(style.num_fmt, "0.000");
+                assert_eq!(book.list_choices(1, row, 3).unwrap().items[0].0, "Ativo");
+            }
+            assert_eq!(
+                book.get_cell_formula(1, 6, 3).unwrap().as_deref(),
+                Some("=C5*2")
+            );
+            assert_eq!(
+                book.get_cell_value_by_index(1, 6, 3).unwrap(),
+                CellValue::Number(4.)
+            );
+        };
+        check(&book);
+        edit.swap(&mut book);
+        assert_eq!(
+            book.get_cell_value_by_index(1, 5, 3).unwrap(),
+            CellValue::Number(99.)
+        );
+        assert!(!book.has_list_choices(1, 5, 3));
+        assert!(book.is_empty_cell(1, 6, 3).unwrap());
+        edit.swap(&mut book);
+        check(&book);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exceto-bordas.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let (saved, limits) = crate::book::open(&path).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        check(&saved);
+    }
+
+    #[test]
+    fn all_except_borders_respects_blank_cells_and_their_destination_edges() {
+        use ironcalc::base::types::{BorderItem, BorderStyle, Color};
+
+        let mut book = crate::book::blank();
+        let mut formatting = book.get_style_for_cell(0, 1, 2).unwrap();
+        formatting.font.i = true;
+        formatting.border.top = Some(BorderItem {
+            style: BorderStyle::Thin,
+            color: Color::None,
+        });
+        book.set_cell_style(0, 1, 2, &formatting).unwrap();
+        let mut original = book.get_style_for_cell(0, 3, 4).unwrap();
+        original.border.left = Some(BorderItem {
+            style: BorderStyle::Thick,
+            color: Color::None,
+        });
+        book.update_cell_with_text(0, 3, 4, "Existente").unwrap();
+        book.set_cell_style(0, 3, 4, &original).unwrap();
+        let copy = book
+            .copy_grid(0, GridRange::between((1, 2), (1, 2)))
+            .unwrap();
+        assert!(
+            book.paste_cell_contents(0, (3, 4), &copy, PasteContent::AllExceptBorders, true)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert_eq!(book.get_formatted_cell_value(0, 3, 4).unwrap(), "Existente");
+        book.paste_cell_contents(0, (3, 4), &copy, PasteContent::AllExceptBorders, false)
+            .unwrap();
+        assert!(book.is_empty_cell(0, 3, 4).unwrap());
+        let style = book.get_style_for_cell(0, 3, 4).unwrap();
+        assert!(style.font.i);
+        assert_eq!(style.border, original.border);
+    }
+
+    #[test]
+    fn all_except_borders_combines_arithmetic_and_transposition() {
+        use ironcalc::base::{
+            cell::CellValue,
+            types::{BorderItem, BorderStyle, Color},
+        };
+
+        let mut book = crate::book::blank();
+        book.update_cell_with_number(0, 1, 1, 2.).unwrap();
+        book.update_cell_with_number(0, 2, 1, 3.).unwrap();
+        let mut style = book.get_style_for_cell(0, 1, 1).unwrap();
+        style.font.b = true;
+        style.border.left = Some(BorderItem {
+            style: BorderStyle::Thin,
+            color: Color::None,
+        });
+        book.set_cell_style(0, 1, 1, &style).unwrap();
+        let mut destination = book.get_style_for_cell(0, 5, 7).unwrap();
+        destination.border.right = Some(BorderItem {
+            style: BorderStyle::Double,
+            color: Color::None,
+        });
+        book.update_cell_with_number(0, 5, 7, 10.).unwrap();
+        book.update_cell_with_number(0, 5, 8, 8.).unwrap();
+        book.set_cell_style(0, 5, 7, &destination).unwrap();
+        let data = book
+            .copy_grid(0, GridRange::between((1, 1), (2, 1)))
+            .unwrap();
+        let options = PasteOptions {
+            transpose: true,
+            ..Default::default()
+        };
+        let (_, written) = book
+            .paste_arithmetic(
+                0,
+                GridRange::between((5, 7), (5, 7)),
+                &data,
+                PasteContent::AllExceptBorders,
+                options,
+                PasteOperation::Subtract,
+            )
+            .unwrap();
+        assert_eq!(written, GridRange::between((5, 7), (5, 8)));
+        assert_eq!(
+            book.get_cell_value_by_index(0, 5, 7).unwrap(),
+            CellValue::Number(8.)
+        );
+        assert_eq!(
+            book.get_cell_value_by_index(0, 5, 8).unwrap(),
+            CellValue::Number(5.)
+        );
+        let pasted = book.get_style_for_cell(0, 5, 7).unwrap();
+        assert!(pasted.font.b);
+        assert_eq!(pasted.border, destination.border);
     }
 
     #[test]

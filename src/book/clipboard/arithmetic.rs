@@ -110,10 +110,6 @@ impl Book {
             content,
             PasteContent::Values | PasteContent::ValuesAndNumberFormats
         );
-        let keep_number_formats = matches!(
-            content,
-            PasteContent::ValuesAndNumberFormats | PasteContent::FormulasAndNumberFormats
-        );
         let source_at = |row: i32, column: i32| {
             data.cell_at(
                 origin,
@@ -130,14 +126,10 @@ impl Book {
                     return None;
                 }
                 let source = source_at(row, column);
-                let formatting = if let Some(styles) = inherited {
-                    CopyStyle::Destination {
-                        inherited: styles.inherited(row, (column - target.left) as usize),
-                        number_format_source: keep_number_formats.then_some(source.style),
-                    }
-                } else {
-                    CopyStyle::Source
-                };
+                let inherited = inherited.map_or(0, |styles| {
+                    styles.inherited(row, (column - target.left) as usize)
+                });
+                let formatting = content.copy_style(inherited, source.style);
                 let update = ArithmeticWrite {
                     source,
                     formatting,
@@ -148,7 +140,7 @@ impl Book {
             })
         });
         let mut edit = self.write_block(sheet, writes, &[], &[])?;
-        if content == PasteContent::All
+        if content.copies_metadata()
             && !edit.is_empty()
             && (data.validations.is_some() || self.data_validations.contains_key(&sheet))
         {
@@ -243,7 +235,7 @@ impl Book {
         unquoted: &mut HashMap<i32, i32>,
     ) -> Result<()> {
         let style = match update.formatting {
-            CopyStyle::Source => update.source.style,
+            CopyStyle::Source | CopyStyle::SourceExceptBorders { .. } => update.source.style,
             CopyStyle::Destination { inherited, .. } => target.map_or(inherited, Cell::get_style),
         };
         let formats = &mut self.model.workbook.styles.cell_xfs;
@@ -316,7 +308,9 @@ impl Book {
         } else {
             worksheet.set_cell_style(row, column, style)?;
         }
-        if let (CopyStyle::Source, Some(link)) = (update.formatting, &update.source.link) {
+        if let Some(link) = &update.source.link
+            && update.formatting.copies_source()
+        {
             worksheet.links.insert((row, column), link.clone());
         } else {
             worksheet.links.remove(&(row, column));

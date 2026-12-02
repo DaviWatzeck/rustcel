@@ -389,6 +389,7 @@ fn clipboard_sequence() -> Option<u32> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PasteChoice {
     All,
+    AllExceptBorders,
     Formulas,
     Values,
     FormulasAndNumberFormats,
@@ -404,6 +405,7 @@ impl PasteChoice {
         use book::PasteContent;
         Some(match self {
             Self::All => PasteContent::All,
+            Self::AllExceptBorders => PasteContent::AllExceptBorders,
             Self::Values => PasteContent::Values,
             Self::Formulas => PasteContent::Formulas,
             Self::ValuesAndNumberFormats => PasteContent::ValuesAndNumberFormats,
@@ -2524,6 +2526,8 @@ impl App {
                 *choice = PasteChoice::FormulasAndNumberFormats;
             } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::U)) {
                 *choice = PasteChoice::ValuesAndNumberFormats;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::X)) {
+                *choice = PasteChoice::AllExceptBorders;
             }
             ui.radio_value(choice, PasteChoice::All, "Tudo");
             ui.radio_value(choice, PasteChoice::Formulas, "Fórmulas")
@@ -2536,6 +2540,8 @@ impl App {
                 .on_hover_text("Colar as regras de lista suspensa · N");
             ui.radio_value(choice, PasteChoice::ColumnWidths, "Larguras de coluna")
                 .on_hover_text("Colar somente as larguras das colunas · W");
+            ui.radio_value(choice, PasteChoice::AllExceptBorders, "Tudo, exceto bordas")
+                .on_hover_text("Colar conteúdo e formatação preservando as bordas do destino · X");
             ui.radio_value(
                 choice,
                 PasteChoice::FormulasAndNumberFormats,
@@ -2612,6 +2618,10 @@ impl App {
                             (PasteContent::All, "Seleção transposta")
                         }
                         PasteChoice::All => (PasteContent::All, "Seleção colada"),
+                        PasteChoice::AllExceptBorders => (
+                            PasteContent::AllExceptBorders,
+                            "Seleção colada com as bordas do destino",
+                        ),
                         PasteChoice::Values => (PasteContent::Values, "Valores colados"),
                         PasteChoice::Formulas => (PasteContent::Formulas, "Fórmulas coladas"),
                         PasteChoice::ValuesAndNumberFormats => (
@@ -9854,6 +9864,13 @@ mod tests {
         );
         assert!(visible_label(&dialog, "Valores e formatos de número").is_some());
         assert!(choice(&app) == Some(PasteChoice::ValuesAndNumberFormats));
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::X, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Tudo, exceto bordas").is_some());
+        assert!(choice(&app) == Some(PasteChoice::AllExceptBorders));
         assert!(app.paste_special.as_ref().unwrap().options.skip_blanks);
         assert!(app.paste_special.as_ref().unwrap().options.transpose);
         frame(

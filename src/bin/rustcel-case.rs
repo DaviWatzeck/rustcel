@@ -703,6 +703,62 @@ fn replay_paste_arithmetic() -> book::Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct PasteExceptBordersCase {
+    source_value: f64,
+    destination_value: f64,
+}
+
+fn replay_paste_except_borders() -> book::Result<()> {
+    use ironcalc::base::types::{BorderItem, BorderStyle, Color};
+
+    let case: PasteExceptBordersCase =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.update_cell_with_number(0, 1, 1, case.source_value)?;
+    book.update_cell_with_number(0, 4, 3, case.destination_value)?;
+    let mut source = book.get_style_for_cell(0, 1, 1)?;
+    source.font.b = true;
+    source.border.left = Some(BorderItem {
+        style: BorderStyle::Double,
+        color: Color::None,
+    });
+    book.set_cell_style(0, 1, 1, &source)?;
+    let mut destination = book.get_style_for_cell(0, 4, 3)?;
+    destination.border.bottom = Some(BorderItem {
+        style: BorderStyle::Thick,
+        color: Color::None,
+    });
+    book.set_cell_style(0, 4, 3, &destination)?;
+    let copy = book.copy_grid(0, GridRange::between((1, 1), (1, 1)))?;
+    let previous = cell(&book, 0, 4, 3);
+    let (mut edit, _) = book.paste_cell_contents(
+        0,
+        (4, 3),
+        &copy,
+        book::PasteContent::AllExceptBorders,
+        false,
+    )?;
+    let pasted = book.get_style_for_cell(0, 4, 3)?;
+    let value = cell(&book, 0, 4, 3);
+    edit.swap(&mut book);
+    let restored =
+        book.get_style_for_cell(0, 4, 3)? == destination && cell(&book, 0, 4, 3) == previous;
+    edit.swap(&mut book);
+    let undo_redo =
+        restored && book.get_style_for_cell(0, 4, 3)? == pasted && cell(&book, 0, 4, 3) == value;
+    println!(
+        "{}",
+        json!({
+            "border_preserved": pasted.border == destination.border,
+            "font_copied": pasted.font.b,
+            "undo_redo": undo_redo,
+            "value": value,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1437,6 +1493,7 @@ fn run() -> book::Result<()> {
         Some("paste-skip-blanks") => return replay_paste_skip_blanks(),
         Some("paste-transposed") => return replay_paste_transposed(),
         Some("paste-arithmetic") => return replay_paste_arithmetic(),
+        Some("paste-except-borders") => return replay_paste_except_borders(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

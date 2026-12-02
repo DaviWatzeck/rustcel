@@ -2638,6 +2638,10 @@ impl App {
                             self.paste_copied_cells(ctx, super::PasteChoice::Formats);
                             ui.close();
                         }
+                        if ui.button("Colar tudo, exceto bordas").clicked() {
+                            self.paste_copied_cells(ctx, super::PasteChoice::AllExceptBorders);
+                            ui.close();
+                        }
                         if ui.button("Colar validação").clicked() {
                             self.paste_copied_cells(ctx, super::PasteChoice::Validation);
                             ui.close();
