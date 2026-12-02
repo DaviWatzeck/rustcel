@@ -44,6 +44,10 @@ Use **Página Inicial → Colar → Colar formatos** ou pressione **Ctrl+Alt+V**
 
 Em **Colar especial**, escolha **Tudo, exceto bordas** ou use **Ctrl+Alt+V → X → Enter**. O modo aplica os valores, as fórmulas escalares, as listas de validação e a formatação da origem, mantendo as bordas do destino. A opção combina com **Transpor**, **Ignorar em branco** e as operações de colagem.
 
+### Ir para especial
+
+Abra **Página Inicial → Localizar → Ir para especial…** ou **Ctrl+G → Especial…**. Use **Região atual** para selecionar o bloco de dados ao redor da célula ativa, **Matriz atual** para selecionar a faixa de uma fórmula matricial, ou **Última célula** para ir ao canto inferior direito da área usada, incluindo células formatadas.
+
 ## Colar validação
 
 Copie as células e use **Página Inicial → Colar → Colar validação** ou **Ctrl+Alt+V → N → Enter**. Ao copiar uma única célula, a regra de lista suspensa se aplica a toda a seleção de destino. Ao copiar um bloco, as regras seguem as posições das células copiadas. As células de origem sem regra removem a validação na posição correspondente. Os dados, as fórmulas e a formatação do destino são preservados. Use **Ctrl+Z** para desfazer.

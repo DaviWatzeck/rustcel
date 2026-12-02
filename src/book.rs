@@ -42,6 +42,7 @@ mod conditional;
 mod dimensions;
 mod format;
 mod names;
+mod navigation;
 mod search;
 mod sheet_columns;
 mod sheet_rows;
@@ -63,6 +64,7 @@ pub use names::{
     DefinedNameEdit, NameChange, NameEdges, NamesFromSelection, absolute_name_reference,
     is_name_identifier, is_user_defined_name,
 };
+pub use navigation::SpecialSelection;
 pub use search::{SearchAddress, SearchEdit, SearchIn, SearchOrder, SearchQuery, SearchScope};
 pub use sheet_columns::{ColumnEdit, column_edit};
 pub use sheet_rows::{insertion, selected_row_deletion};

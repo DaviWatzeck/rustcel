@@ -7,7 +7,7 @@ use ironcalc::base::{
 use rustcel::{
     book::{
         self, FillDirection, Filter, FormatPatch, GridRange, Scope, SearchAddress, SearchQuery,
-        SearchScope, SortKey, TabAction, TotalFunction,
+        SearchScope, SortKey, SpecialSelection, TabAction, TotalFunction,
     },
     filter::{
         ColorFilterKind, DateGroup, DynamicFilter, FilterCondition, FilterData, FilterOperator,
@@ -759,6 +759,42 @@ fn replay_paste_except_borders() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_go_to_special() -> book::Result<()> {
+    let [row, column]: [i32; 2] =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (2, 2), "Produto\tValor\nItem\t9")?;
+    book.set_language("en")?;
+    book.set_user_input(0, 6, 2, "=SEQUENCE(3)".to_owned())?;
+    book.evaluate();
+    book.format_grid(
+        0,
+        GridRange::between((row, column), (row, column)),
+        &FormatPatch {
+            bold: Some(true),
+            ..Default::default()
+        },
+    )?;
+    let selection = |active, kind| -> book::Result<[i32; 4]> {
+        let GridRange {
+            top,
+            left,
+            bottom,
+            right,
+        } = book.special_selection(0, active, kind)?;
+        Ok([top, left, bottom, right])
+    };
+    println!(
+        "{}",
+        json!({
+            "array": selection((7, 2), SpecialSelection::CurrentArray)?,
+            "last_cell": selection((3, 3), SpecialSelection::LastCell)?,
+            "region": selection((3, 3), SpecialSelection::CurrentRegion)?,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1494,6 +1530,7 @@ fn run() -> book::Result<()> {
         Some("paste-transposed") => return replay_paste_transposed(),
         Some("paste-arithmetic") => return replay_paste_arithmetic(),
         Some("paste-except-borders") => return replay_paste_except_borders(),
+        Some("go-to-special") => return replay_go_to_special(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

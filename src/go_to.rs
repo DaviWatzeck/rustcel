@@ -3,7 +3,9 @@ use ironcalc::base::{
     expressions::utils::column_to_number,
     types::{DefinedName, SheetState, Table},
 };
-use rustcel::book::{Book, GridRange, Result, is_name_identifier, is_user_defined_name};
+use rustcel::book::{
+    Book, GridRange, Result, SpecialSelection, is_name_identifier, is_user_defined_name,
+};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -309,10 +311,12 @@ pub(crate) struct Dialog {
     draft: String,
     focus: bool,
     error: Option<String>,
+    special: Option<SpecialSelection>,
 }
 
 pub(crate) enum Action {
     Apply(String),
+    ApplySpecial(SpecialSelection),
     Close,
 }
 
@@ -322,12 +326,24 @@ impl Dialog {
             draft,
             focus: true,
             error,
+            special: None,
+        }
+    }
+
+    pub fn special(selection: SpecialSelection, error: Option<String>) -> Self {
+        Self {
+            special: Some(selection),
+            ..Self::new(String::new(), error)
         }
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Action> {
+        if let Some(selection) = self.special {
+            return self.show_special(ctx, selection);
+        }
         let mut apply = false;
         let mut close = false;
+        let mut special = false;
         let modal = egui::Modal::new("go_to".into()).show(ctx, |ui| {
             ui.heading("Ir para");
             ui.label("Referência");
@@ -346,14 +362,67 @@ impl Dialog {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.horizontal(|ui| {
+                special = ui.button("Especial…").clicked();
                 close = ui.button("Cancelar").clicked();
                 apply |= ui.button("Ir").clicked();
             });
         });
-        if apply {
+        if special {
+            *self = Self::special(SpecialSelection::CurrentRegion, None);
+            ctx.request_repaint();
+            None
+        } else if apply {
             Some(Action::Apply(self.draft.clone()))
         } else if close || modal.should_close() {
             Some(Action::Close)
+        } else {
+            None
+        }
+    }
+
+    fn show_special(
+        &mut self,
+        ctx: &egui::Context,
+        mut selection: SpecialSelection,
+    ) -> Option<Action> {
+        let mut apply = false;
+        let mut close = false;
+        let modal = egui::Modal::new("go_to".into()).show(ctx, |ui| {
+            ui.heading("Ir para especial");
+            ui.radio_value(
+                &mut selection,
+                SpecialSelection::CurrentRegion,
+                "Região atual",
+            );
+            ui.radio_value(
+                &mut selection,
+                SpecialSelection::CurrentArray,
+                "Matriz atual",
+            );
+            ui.radio_value(&mut selection, SpecialSelection::LastCell, "Última célula");
+            if self.special == Some(selection) {
+                if let Some(error) = &self.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+            } else {
+                self.error = None;
+            }
+            ui.horizontal(|ui| {
+                close = ui.button("Cancelar").clicked();
+                let button = ui.button("OK");
+                if self.focus {
+                    button.request_focus();
+                    self.focus = false;
+                }
+                apply = button.clicked()
+                    || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter));
+            });
+        });
+        self.special = Some(selection);
+        if close || modal.should_close() {
+            Some(Action::Close)
+        } else if apply {
+            Some(Action::ApplySpecial(selection))
         } else {
             None
         }

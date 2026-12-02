@@ -9,7 +9,7 @@ use ironcalc::base::{
 };
 use rustcel::book::{
     CellBorders, DecimalPlaces, Dimension, FormatPatch, GridRange, MAX_ZOOM, MIN_ZOOM, MergeAction,
-    NumberFormat, NumberPreset,
+    NumberFormat, NumberPreset, SpecialSelection,
 };
 
 const BRAND: Color32 = Color32::from_rgb(26, 87, 61);
@@ -2791,6 +2791,23 @@ impl App {
                     .clicked()
                 {
                     self.open_find_dialog(true);
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add(egui::Button::new("Ir para…").shortcut_text("Ctrl+G"))
+                    .clicked()
+                {
+                    self.address_draft = None;
+                    self.go_to_dialog = Some(super::go_to::Dialog::new(String::new(), None));
+                    ui.close();
+                }
+                if ui.button("Ir para especial…").clicked() {
+                    self.address_draft = None;
+                    self.go_to_dialog = Some(super::go_to::Dialog::special(
+                        SpecialSelection::CurrentRegion,
+                        None,
+                    ));
                     ui.close();
                 }
             });

@@ -2273,6 +2273,26 @@ impl App {
         Ok(())
     }
 
+    fn go_to_special(&mut self, selection: book::SpecialSelection) -> book::Result<()> {
+        let Some(book) = &self.model else {
+            return Err("Abra uma pasta de trabalho primeiro.".into());
+        };
+        let range = book.special_selection(self.sheet, self.active, selection)?;
+        if selection == book::SpecialSelection::LastCell {
+            return self.go_to_target(go_to::Target {
+                sheet: self.sheet,
+                range,
+            });
+        }
+        let start = (range.top, range.left);
+        self.selection_anchor = (self.active != start).then_some(start);
+        self.selection_end = (range.bottom, range.right);
+        self.dragging_selection = false;
+        self.reveal_cell(self.active);
+        self.load_active();
+        Ok(())
+    }
+
     fn show_address_box(&mut self, ui: &mut egui::Ui, display: String, enabled: bool) {
         let editing_address = self.address_draft.is_some();
         let mut draft = self.address_draft.take().unwrap_or_else(|| display.clone());
@@ -2411,6 +2431,12 @@ impl App {
                     .go_to(&address)
                     .err()
                     .map(|error| go_to::Dialog::new(address, Some(error)));
+            }
+            Some(go_to::Action::ApplySpecial(selection)) => {
+                self.go_to_dialog = self
+                    .go_to_special(selection)
+                    .err()
+                    .map(|error| go_to::Dialog::special(selection, Some(error)));
             }
             Some(go_to::Action::Close) => self.go_to_dialog = None,
             None => {}
@@ -10349,6 +10375,74 @@ mod tests {
         assert!(!app.history.is_dirty());
         app.open_delete_dialog();
         assert_eq!(app.delete_dialog.as_ref().unwrap().selected, 1..4);
+    }
+
+    #[test]
+    fn go_to_special_opens_from_the_ribbon_and_address_dialog() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (2, 2), "Produto\tValor\nItem\t9")
+            .unwrap();
+        book.update_cell_with_number(0, 12, 5, 20.).unwrap();
+        app.load(book, "Seleção".into());
+        app.select_cell((3, 3), false);
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let click = |app: &mut App, output: &egui::FullOutput, label| {
+            click_position(
+                app,
+                &ctx,
+                visible_label(output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, &output, "Localizar");
+        frame(&mut app, &ctx, vec![]);
+        let menu = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &menu, "Ir para especial…");
+        let dialog = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&dialog, "Ir para especial").is_some());
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(app.go_to_dialog.is_none());
+        assert_eq!(app.active, (3, 3));
+        assert_eq!(app.selection(), GridRange::between((2, 2), (3, 3)));
+
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::G, egui::Modifiers::CTRL)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        let address = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &address, "Especial…");
+        let dialog = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &dialog, "Matriz atual");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(app.go_to_dialog.is_some());
+        assert_eq!(app.active, (3, 3));
+        assert_eq!(app.selection(), GridRange::between((2, 2), (3, 3)));
+        frame(&mut app, &ctx, vec![]);
+        let error = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&error, "A célula ativa não faz parte de uma matriz.").is_some());
+        click(&mut app, &error, "Última célula");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(app.go_to_dialog.is_none());
+        assert_eq!(app.active, (12, 5));
+        assert_eq!(app.selection(), GridRange::between((12, 5), (12, 5)));
+        assert!(!app.history.is_dirty());
     }
 
     #[test]
