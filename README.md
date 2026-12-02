@@ -78,6 +78,12 @@ Em **Dados → Remover Duplicatas**, escolha as colunas que identificam cada reg
 
 Insira o valor inicial, selecione o intervalo e abra **Página Inicial → Preencher → Série…**. Escolha linhas ou colunas, o tipo de série e o incremento. Para datas, escolha dias, dias úteis, meses ou anos. Para estender uma única célula, informe o limite. **Tendência** projeta valores a partir de dois ou mais dados numéricos. **Autopreencher** continua padrões como `NF-007` e `NF-008`, datas e nomes do calendário, ou repete a sequência inicial com referências relativas ajustadas. **Ctrl+Z** desfaz a operação.
 
+## Formatação condicional
+
+Em **Página Inicial → Formatação Condicional → Valores Duplicados…**, escolha realçar valores duplicados ou exclusivos e selecione a cor. Em **Nova Regra por Fórmula…**, digite uma fórmula começando com `=`. Use referências relativas quando a comparação deve acompanhar cada linha ou coluna. Por exemplo, `=$A2>100` realça a linha correspondente quando o valor da coluna A passa de 100.
+
+Em **Gerenciar regras…**, edite o intervalo, o critério e a prioridade das regras. Use **Ctrl+Z** para desfazer mudanças. As regras são salvas no XLSX.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

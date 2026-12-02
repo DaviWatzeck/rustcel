@@ -191,6 +191,17 @@ impl CellAreas {
         (self.bands.len() == 1 && self.bands[0].columns.len() == 1).then(|| self.first_range())
     }
 
+    pub fn rectangles(&self) -> impl Iterator<Item = GridRange> + '_ {
+        self.bands.iter().flat_map(|band| {
+            band.columns.iter().map(|run| {
+                GridRange::between(
+                    (*band.rows.start(), *run.start()),
+                    (*band.rows.end(), *run.end()),
+                )
+            })
+        })
+    }
+
     pub(super) fn has_matching_columns(&self) -> bool {
         self.bands
             .iter()

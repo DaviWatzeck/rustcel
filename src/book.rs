@@ -59,7 +59,7 @@ pub use clipboard::{
 pub use clipboard::{DateUnit, SeriesKind, SeriesLayout, SeriesOptions};
 pub use clipboard::{MergeAction, MergeEdit, MergeOutcome};
 pub use clipboard::{TextColumnsPlan, TextSplit};
-pub use conditional::{ConditionalEdit, ValueRule};
+pub use conditional::{ConditionalEdit, HighlightCondition, HighlightRule, ValueRule};
 pub use dimensions::{Dimension, DimensionEdit};
 pub use duplicates::DuplicateRemoval;
 pub use format::{CellBorders, DecimalPlaces, FormatPatch, NumberFormat, NumberPreset, StyleEdit};

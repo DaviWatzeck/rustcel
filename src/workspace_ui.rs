@@ -2738,16 +2738,19 @@ impl App {
                 Icon::Conditional,
                 conditional,
                 |ui| {
-                    if ui
-                        .add_enabled(
-                            editable && self.selection_areas.is_none(),
-                            egui::Button::new("Realçar por valor…"),
-                        )
-                        .clicked()
-                    {
-                        self.conditional_dialog =
-                            Some(super::ConditionalDialog::highlight(self.selection()));
-                        ui.close();
+                    for (label, mode) in [
+                        ("Realçar por valor…", super::HighlightMode::Value),
+                        ("Valores Duplicados…", super::HighlightMode::Frequency),
+                        ("Nova Regra por Fórmula…", super::HighlightMode::Formula),
+                    ] {
+                        if ui.add_enabled(editable, egui::Button::new(label)).clicked() {
+                            self.conditional_dialog = Some(super::ConditionalDialog::highlight(
+                                self.selection(),
+                                self.selection_areas.as_deref(),
+                                mode,
+                            ));
+                            ui.close();
+                        }
                     }
                     if ui.button("Gerenciar regras…").clicked() {
                         self.conditional_dialog = Some(super::ConditionalDialog::manage(None));

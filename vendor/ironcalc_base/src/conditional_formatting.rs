@@ -4,6 +4,7 @@ use crate::expressions::utils::parse_reference_a1;
 use crate::formatter::dates::{date_to_serial_number, from_excel_date};
 use crate::number_format::parse_finite_number;
 use crate::{
+    Model,
     calc_result::CalcResult,
     cell::CellValue,
     cf_types::{
@@ -15,8 +16,8 @@ use crate::{
         parser::Node,
         types::{CellReferenceIndex, CellReferenceRC},
     },
+    functions::util::from_wildcard_to_regex,
     types::{Color, Dxf},
-    Model,
 };
 
 use chrono::{Datelike, Duration, Months, NaiveDate};
@@ -136,13 +137,20 @@ fn parse_cf_date_bound(value: &str) -> Option<f64> {
 }
 
 /// Stable string key for a CellValue, used for duplicate detection.
-fn cell_value_key(v: &crate::cell::CellValue) -> Option<String> {
-    use crate::cell::CellValue;
-    match v {
-        CellValue::Number(n) => Some(format!("{n}")),
-        CellValue::String(s) => Some(s.to_lowercase()),
-        CellValue::Boolean(b) => Some(b.to_string()),
-        CellValue::None => None,
+#[derive(Default)]
+struct Frequency {
+    exact: u8,
+    text: u8,
+    wildcard: Option<u8>,
+}
+
+impl Frequency {
+    fn count(&self, is_text: bool) -> u8 {
+        if is_text {
+            self.wildcard.unwrap_or(self.exact)
+        } else {
+            self.exact
+        }
     }
 }
 
@@ -207,8 +215,18 @@ impl<'a> Model<'a> {
             CfRule::DuplicateValues {
                 dxf_id,
                 stop_if_true,
+            }
+            | CfRule::UniqueValues {
+                dxf_id,
+                stop_if_true,
             } => {
-                self.apply_cf_duplicate_values(sheet, *dxf_id, *stop_if_true, ranges);
+                self.apply_cf_frequency(
+                    sheet,
+                    *dxf_id,
+                    *stop_if_true,
+                    ranges,
+                    matches!(rule, CfRule::DuplicateValues { .. }),
+                );
             }
             CfRule::AboveAverage {
                 dxf_id,
@@ -278,12 +296,6 @@ impl<'a> Model<'a> {
                 stop_if_true,
             } => {
                 self.apply_cf_text(sheet, operator, value, *dxf_id, *stop_if_true, ranges);
-            }
-            CfRule::UniqueValues {
-                dxf_id,
-                stop_if_true,
-            } => {
-                self.apply_cf_unique_values(sheet, *dxf_id, *stop_if_true, ranges);
             }
             CfRule::TimePeriod {
                 time_period,
@@ -619,20 +631,25 @@ impl<'a> Model<'a> {
         if let (Some(first), Some(second)) = (first, second) {
             // Literal rules require no formula evaluation. Iterate stored cells instead
             // of visiting every blank in a whole-row or whole-column range.
-            let Ok(worksheet) = self.workbook.worksheet(sheet) else { return };
+            let Ok(worksheet) = self.workbook.worksheet(sheet) else {
+                return;
+            };
             for &(top, left, bottom, right) in ranges {
-                for row in top..=bottom {
-                    for (col, cell) in worksheet.sheet_data.cells_in_row_between(row, left, right) {
-                        let CellValue::Number(value) = cell.value(&self.workbook.shared_strings, self.language) else {
-                            continue;
-                        };
-                        if matches_value(operator, value, first, second) {
-                            let matches = self.cf_cache.entry((sheet, row, col)).or_default();
-                            if stop_if_true {
-                                matches.clear();
-                            }
-                            matches.push(CfCellResult::Dxf(dxf_id));
+                for (row, col, cell) in worksheet
+                    .sheet_data
+                    .cells_in_rectangle(top, left, bottom, right)
+                {
+                    let CellValue::Number(value) =
+                        cell.value(&self.workbook.shared_strings, self.language)
+                    else {
+                        continue;
+                    };
+                    if matches_value(operator, value, first, second) {
+                        let matches = self.cf_cache.entry((sheet, row, col)).or_default();
+                        if stop_if_true {
+                            matches.clear();
                         }
+                        matches.push(CfCellResult::Dxf(dxf_id));
                     }
                 }
             }
@@ -878,46 +895,6 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn apply_cf_unique_values(
-        &mut self,
-        sheet: u32,
-        dxf_id: u32,
-        stop_if_true: bool,
-        ranges: &[(i32, i32, i32, i32)],
-    ) {
-        let mut counts: HashMap<String, u32> = HashMap::new();
-        for &(r1, c1, r2, c2) in ranges {
-            for row in r1..=r2 {
-                for col in c1..=c2 {
-                    if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
-                        if let Some(k) = cell_value_key(&v) {
-                            *counts.entry(k).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
-        }
-        for &(r1, c1, r2, c2) in ranges {
-            for row in r1..=r2 {
-                for col in c1..=c2 {
-                    if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
-                        if let Some(k) = cell_value_key(&v) {
-                            if counts.get(&k).copied().unwrap_or(0) == 1 {
-                                self.update_cf_cache(
-                                    sheet,
-                                    row,
-                                    col,
-                                    CfCellResult::Dxf(dxf_id),
-                                    stop_if_true,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn apply_cf_time_period(
         &mut self,
@@ -1068,43 +1045,74 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn apply_cf_duplicate_values(
+    fn apply_cf_frequency(
         &mut self,
         sheet: u32,
         dxf_id: u32,
         stop_if_true: bool,
         ranges: &[(i32, i32, i32, i32)],
+        duplicates: bool,
     ) {
-        let mut counts: HashMap<String, u32> = HashMap::new();
-        for &(r1, c1, r2, c2) in ranges {
-            for row in r1..=r2 {
-                for col in c1..=c2 {
-                    if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
-                        let key = cell_value_key(&v);
-                        if let Some(k) = key {
-                            *counts.entry(k).or_insert(0) += 1;
-                        }
+        let Some(worksheet) = self.workbook.worksheets.get(sheet as usize) else {
+            return;
+        };
+        let shared = &self.workbook.shared_strings;
+        let mut indices = HashMap::new();
+        let mut counts = Vec::<Frequency>::new();
+        let mut entries = Vec::new();
+        for &(top, left, bottom, right) in ranges {
+            for (row, column, cell) in worksheet
+                .sheet_data
+                .cells_in_rectangle(top, left, bottom, right)
+            {
+                let (key, text) = match cell.value(shared, self.language) {
+                    CellValue::None => continue,
+                    CellValue::String(value) => (value.to_lowercase(), true),
+                    CellValue::Number(value) => {
+                        ((if value == 0. { 0. } else { value }).to_string(), false)
                     }
-                }
+                    CellValue::Boolean(value) => (value.to_string(), false),
+                };
+                let index = *indices.entry(key).or_insert_with(|| {
+                    let index = counts.len();
+                    counts.push(Frequency::default());
+                    index
+                });
+                entries.push(((row, column), index, text));
             }
         }
-        for &(r1, c1, r2, c2) in ranges {
-            for row in r1..=r2 {
-                for col in c1..=c2 {
-                    if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
-                        if let Some(k) = cell_value_key(&v) {
-                            if counts.get(&k).copied().unwrap_or(0) > 1 {
-                                self.update_cf_cache(
-                                    sheet,
-                                    row,
-                                    col,
-                                    CfCellResult::Dxf(dxf_id),
-                                    stop_if_true,
-                                );
-                            }
-                        }
-                    }
-                }
+        if ranges.len() > 1 {
+            entries.sort_unstable_by_key(|entry| entry.0);
+            entries.dedup_by_key(|entry| entry.0);
+        }
+        for &(_, index, text) in &entries {
+            let count = &mut counts[index];
+            count.exact = (count.exact + 1).min(2);
+            count.text = (count.text + u8::from(text)).min(2);
+        }
+        for (key, &index) in &indices {
+            if counts[index].text == 0 || !key.contains(['*', '?', '~']) {
+                continue;
+            }
+            if let Ok(pattern) = from_wildcard_to_regex(key, true) {
+                let matches = indices
+                    .iter()
+                    .filter(|(candidate, other)| {
+                        counts[**other].text > 0 && pattern.is_match(candidate)
+                    })
+                    .map(|(_, &other)| counts[other].text)
+                    .try_fold(0_u8, |total, count| {
+                        let combined = total + count;
+                        if combined >= 2 { Err(2) } else { Ok(combined) }
+                    })
+                    .unwrap_or_else(|count| count);
+                counts[index].wildcard = Some(matches);
+            }
+        }
+        for ((row, column), index, text) in entries {
+            let count = counts[index].count(text);
+            if if duplicates { count > 1 } else { count == 1 } {
+                self.update_cf_cache(sheet, row, column, CfCellResult::Dxf(dxf_id), stop_if_true);
             }
         }
     }
@@ -1229,7 +1237,7 @@ impl<'a> Model<'a> {
                     icon: None,
                     data_bar: None,
                     rating: None,
-                })
+                });
             }
         };
         let mut style = base;

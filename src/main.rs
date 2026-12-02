@@ -22,7 +22,7 @@ use cell_editor::{
     AfterEdit, CellEditor, EditorCommand, EditorOrigin, EditorSelection, EditorStart,
     SelectedReference,
 };
-use conditional_ui::{ConditionalAction, ConditionalDialog};
+use conditional_ui::{ConditionalAction, ConditionalDialog, HighlightMode};
 use duplicates_ui::{DuplicatesAction, DuplicatesDialog};
 use eframe::egui::{
     self, Align, Color32, Key, Layout, RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2,
@@ -113,7 +113,12 @@ enum Finished {
     ),
     SelectionNamesPreview(Book, book::Result<book::NamesFromSelection>),
     SelectionNamesApplied(Book, Option<DefinedNameEdit>, usize, usize),
-    Conditional(Book, book::Result<Option<ConditionalEdit>>, &'static str),
+    Conditional(
+        Book,
+        book::Result<Option<ConditionalEdit>>,
+        &'static str,
+        Option<ConditionalDialog>,
+    ),
     Merged(Book, book::Result<MergeOutcome>, GridRange, MergeAction),
     ColumnFitted(Book, i32, book::Result<Option<f32>>),
     ColumnWidthsPasted(Book, book::Result<Option<DimensionEdit>>),
@@ -1299,7 +1304,7 @@ impl App {
                     self.status = "Os nomes existentes foram mantidos.".into();
                 }
             }
-            Finished::Conditional(model, result, description) => {
+            Finished::Conditional(model, result, description, draft) => {
                 self.model = Some(model);
                 match result {
                     Ok(Some(edit)) => {
@@ -1307,7 +1312,13 @@ impl App {
                         self.status = format!("{description} · Ctrl+Z para desfazer");
                     }
                     Ok(None) => self.status = "A regra foi mantida.".into(),
-                    Err(error) => self.status = error,
+                    Err(error) => {
+                        if let Some(mut draft) = draft {
+                            draft.report_error(error.clone());
+                            self.conditional_dialog = Some(draft);
+                        }
+                        self.status = error;
+                    }
                 }
             }
             Finished::Merged(model, result, range, action) => {
@@ -4521,12 +4532,12 @@ impl App {
             return;
         };
         if let ConditionalAction::OpenEdit(index) = action {
-            if editable && let Some(rule) = book.value_conditional_rule(self.sheet, index) {
+            if editable && let Some(rule) = book.highlight_rule(self.sheet, index) {
                 self.conditional_dialog = Some(ConditionalDialog::edit(index, rule));
             }
             return;
         }
-        self.conditional_dialog = match (&action, dialog) {
+        let next = match (&action, dialog) {
             (ConditionalAction::Save(index, ..) | ConditionalAction::Move(index, _), _) => {
                 Some(ConditionalDialog::manage(Some(*index)))
             }
@@ -4536,9 +4547,16 @@ impl App {
             }
             _ => None,
         };
+        let previous = std::mem::replace(&mut self.conditional_dialog, next);
         if !editable || matches!(action, ConditionalAction::Close) {
             return;
         }
+        let draft = matches!(
+            action,
+            ConditionalAction::Apply(..) | ConditionalAction::Save(..)
+        )
+        .then_some(previous)
+        .flatten();
         let mut book = self.model.take().unwrap();
         let sheet = self.sheet;
         self.start(
@@ -4547,11 +4565,11 @@ impl App {
             move || {
                 let (result, description) = match action {
                     ConditionalAction::Apply(rule, colors) => (
-                        book.add_value_rule(sheet, rule, colors),
+                        book.add_highlight_rule(sheet, rule, colors),
                         "Regra de formatação aplicada.",
                     ),
                     ConditionalAction::Save(index, rule, colors) => (
-                        book.edit_value_rule(sheet, index, rule, colors),
+                        book.edit_highlight_rule(sheet, index, rule, colors),
                         "Regra de formatação atualizada.",
                     ),
                     ConditionalAction::Move(index, up) => (
@@ -4564,7 +4582,7 @@ impl App {
                     ),
                     ConditionalAction::OpenEdit(_) | ConditionalAction::Close => unreachable!(),
                 };
-                Finished::Conditional(book, result, description)
+                Finished::Conditional(book, result, description, draft)
             },
         );
     }
@@ -9786,6 +9804,121 @@ mod tests {
         assert!(limitations.is_empty(), "{limitations:?}");
         assert_eq!(fill(&saved, 2), green);
         assert_eq!(saved.get_localized_cell_content(0, 2, 1).unwrap(), "=A1*2");
+    }
+
+    #[test]
+    fn duplicate_highlight_from_ribbon_can_be_changed_to_unique_and_undone() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.paste_text(0, (1, 1), "Ana\nana\nBia").unwrap();
+        app.load(model, "Registros".into());
+        app.select_cell((1, 1), false);
+        app.select_cell((4, 1), true);
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Can’t find {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        let highlighted = |app: &App, row| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_extended_style_for_cell(0, row, 1)
+                .unwrap()
+                .style
+                .fill
+                .color
+                == Color::from_rgb("#F5E1DE").unwrap()
+        };
+        click(&mut app, "Condicional");
+        click(&mut app, "Valores Duplicados…");
+        click(&mut app, "Aplicar regra");
+        finish_job(&mut app, &ctx);
+        assert!(highlighted(&app, 1) && highlighted(&app, 2));
+        assert!(!highlighted(&app, 3) && !highlighted(&app, 4));
+
+        click(&mut app, "Condicional");
+        click(&mut app, "Gerenciar regras…");
+        click(&mut app, "Editar regra");
+        click(&mut app, "Exclusivos");
+        click(&mut app, "Salvar regra");
+        finish_job(&mut app, &ctx);
+        assert!(highlighted(&app, 3));
+        assert!(!highlighted(&app, 1) && !highlighted(&app, 4));
+        click(&mut app, "Fechar");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Z, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert!(highlighted(&app, 1) && !highlighted(&app, 3));
+    }
+
+    #[test]
+    fn formula_highlight_from_ribbon_preserves_an_invalid_draft_and_updates_on_edit() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.paste_text(0, (1, 1), "10\tAna\n20\tBia").unwrap();
+        app.load(model, "Valores".into());
+        app.select_cell((1, 2), false);
+        app.select_cell((2, 2), true);
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Can’t find {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Condicional");
+        click(&mut app, "Nova Regra por Fórmula…");
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("=1+*".into())]);
+        click(&mut app, "Aplicar regra");
+        finish_job(&mut app, &ctx);
+        let result = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&result, "Aplicar regra").is_some());
+        assert!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_conditional_formatting_list(0)
+                .unwrap()
+                .is_empty()
+        );
+        click(&mut app, "Cancelar");
+
+        click(&mut app, "Condicional");
+        click(&mut app, "Nova Regra por Fórmula…");
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("=$A1>15".into())]);
+        click(&mut app, "Aplicar regra");
+        finish_job(&mut app, &ctx);
+        let highlighted = |app: &App, row| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_extended_style_for_cell(0, row, 2)
+                .unwrap()
+                .style
+                .fill
+                .color
+                == Color::from_rgb("#E0F0E6").unwrap()
+        };
+        assert!(!highlighted(&app, 1) && highlighted(&app, 2));
+        app.select_cell((1, 1), false);
+        assert!(app.edit_cell("30".into()));
+        assert!(highlighted(&app, 1));
     }
 
     #[test]

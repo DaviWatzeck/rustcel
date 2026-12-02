@@ -1065,6 +1065,64 @@ fn replay_fill_series() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_conditional_highlight() -> book::Result<()> {
+    use book::{HighlightCondition, HighlightRule};
+    use ironcalc::base::types::Color;
+
+    let input: String =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (1, 1), &input)?;
+    let color = Color::from_rgb("#E0F0E6")?;
+    let palette = (color.clone(), Color::from_rgb("#204D35")?);
+    book.add_highlight_rule(
+        0,
+        HighlightRule {
+            range: "A1:A4".into(),
+            condition: HighlightCondition::Duplicate,
+            stop_if_true: false,
+        },
+        palette.clone(),
+    )?;
+    book.add_highlight_rule(
+        0,
+        HighlightRule {
+            range: "C1:C4".into(),
+            condition: HighlightCondition::Formula("=$B1>=20".into()),
+            stop_if_true: true,
+        },
+        palette,
+    )?;
+    let marked = |book: &book::Book, col| -> book::Result<Vec<_>> {
+        (1..=4)
+            .map(|row| {
+                let style = book.get_extended_style_for_cell(0, row, col)?.style;
+                Ok(style.fill.color == color)
+            })
+            .collect()
+    };
+    let duplicates = marked(&book, 1)?;
+    let mut rule = book
+        .highlight_rule(0, 0)
+        .ok_or("A regra de realce não foi criada.")?;
+    rule.condition = HighlightCondition::Unique;
+    let mut edit = book
+        .edit_highlight_rule(0, 0, rule, None)?
+        .ok_or("A regra não foi editada.")?;
+    let unique = marked(&book, 1)?;
+    edit.swap(&mut book)?;
+    println!(
+        "{}",
+        json!({
+            "duplicates": duplicates,
+            "formula": marked(&book, 3)?,
+            "undo": marked(&book, 1)?,
+            "unique": unique,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1808,6 +1866,7 @@ fn run() -> book::Result<()> {
         Some("ctrl-enter") => return replay_ctrl_enter(),
         Some("remove-duplicates") => return replay_remove_duplicates(),
         Some("fill-series") => return replay_fill_series(),
+        Some("conditional-highlight") => return replay_conditional_highlight(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {
