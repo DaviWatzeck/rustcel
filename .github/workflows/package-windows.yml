@@ -1,0 +1,74 @@
+name: Package verified Windows versions
+
+on:
+  push:
+    branches: [ci/package-windows-3.13-3.14]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package RUSTCEL ${{ matrix.version }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '3.13.0'
+            ref: bcc972a2ad20f5802dc19f4373167d7f8f066dad
+          - version: '3.14.0'
+            ref: 5c21a0240f6d5c3898ca43b03d526ff7bbb02854
+    env:
+      EXPECTED_VERSION: ${{ matrix.version }}
+      EXPECTED_REF: ${{ matrix.ref }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Verify source revision
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne $env:EXPECTED_REF) {
+            throw 'Unexpected source commit.'
+          }
+          $metadata = cargo +1.100.0 metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata.packages | Where-Object name -eq rustcel).version
+          if ($version -cne $env:EXPECTED_VERSION) { throw 'Unexpected package version.' }
+      - name: Test desktop and spreadsheet behavior
+        run: cargo +1.100.0 test --locked
+      - name: Build optimized executable
+        run: cargo +1.100.0 build --release --locked --bin RUSTCEL
+      - name: Stage and verify Windows executable
+        shell: pwsh
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP 'rustcel-package'
+          New-Item -ItemType Directory -Path $directory | Out-Null
+          $name = "RUSTCEL-$env:EXPECTED_VERSION.exe"
+          $exe = Join-Path $directory $name
+          Copy-Item -LiteralPath 'target/release/RUSTCEL.exe' -Destination $exe
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $pe = [BitConverter]::ToInt32($bytes, 60)
+          if ($bytes[0] -ne 77 -or $bytes[1] -ne 90 -or
+              [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) {
+            throw 'Expected a Windows x64 executable.'
+          }
+          $sum = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sum  $name" | Set-Content -LiteralPath "$exe.sha256" -Encoding ascii
+          $env:EXPECTED_REF | Set-Content -LiteralPath (Join-Path $directory 'commit.txt') -Encoding ascii
+          Copy-Item -LiteralPath 'LICENSE','THIRD-PARTY-LICENSES.txt','THIRD-PARTY.md' -Destination $directory
+          "SHA256 $sum" | Write-Output
+      - name: Upload Windows x64 package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: RUSTCEL-${{ matrix.version }}-Windows-x64
+          path: ${{ runner.temp }}/rustcel-package
+          if-no-files-found: error
+          compression-level: 3
+          retention-days: 30
