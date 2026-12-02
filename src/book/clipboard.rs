@@ -25,6 +25,7 @@ mod arithmetic;
 mod consolidate;
 mod entry;
 mod fill;
+mod goal_seek;
 mod merging;
 mod series;
 mod text_columns;
@@ -35,6 +36,7 @@ pub use consolidate::{
     ConsolidationFunction, ConsolidationOptions, ConsolidationPlan, ConsolidationSource,
 };
 pub use fill::FillDirection;
+pub use goal_seek::{GoalEstimate, GoalSeekPlan, GoalSeekRequest};
 pub use merging::{MergeAction, MergeEdit, MergeOutcome};
 use series::SeriesValue;
 pub use series::{DateUnit, SeriesKind, SeriesLayout, SeriesOptions};

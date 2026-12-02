@@ -9,6 +9,7 @@ mod find_ui;
 mod format_ui;
 mod formula_names_ui;
 mod go_to;
+mod goal_seek_ui;
 mod grid_style;
 mod names_ui;
 mod save_dialog;
@@ -102,6 +103,8 @@ enum Finished {
     AdvancedFiltered(Book, book::Result<AdvancedOutcome>),
     ConsolidationPrepared(Book, book::Result<book::ConsolidationPlan>),
     ConsolidationApplied(Book, book::Result<(BlockEdit, GridRange)>),
+    GoalSearched(Book, book::Result<book::GoalSeekPlan>),
+    GoalApplied(Book, book::Result<(BlockEdit, GridRange)>),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
     AutoFilter(Book, book::Result<(bool, FilterEdit)>),
     FilterValues(Book, book::Result<FilterPane>),
@@ -689,6 +692,7 @@ struct App {
     sort_dialog: Option<SortDialog>,
     advanced_filter_dialog: Option<advanced_filter_ui::Dialog>,
     consolidate_dialog: Option<consolidate_ui::Dialog>,
+    goal_seek_dialog: Option<goal_seek_ui::Dialog>,
     duplicates_dialog: Option<DuplicatesDialog>,
     series_dialog: Option<SeriesDialog>,
     format_dialog: Option<FormatDialog>,
@@ -835,6 +839,7 @@ impl App {
             sort_dialog: None,
             advanced_filter_dialog: None,
             consolidate_dialog: None,
+            goal_seek_dialog: None,
             duplicates_dialog: None,
             series_dialog: None,
             format_dialog: None,
@@ -1114,6 +1119,29 @@ impl App {
                     }
                     Err(error) => {
                         if let Some(dialog) = &mut self.consolidate_dialog {
+                            dialog.error = Some(error);
+                        }
+                    }
+                }
+            }
+            Finished::GoalSearched(model, result) => {
+                self.model = Some(model);
+                if let Some(dialog) = &mut self.goal_seek_dialog {
+                    match result {
+                        Ok(plan) => dialog.plan = Some(plan),
+                        Err(error) => dialog.error = Some(error),
+                    }
+                }
+            }
+            Finished::GoalApplied(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok((edit, range)) => {
+                        self.goal_seek_dialog = None;
+                        self.finish_block_edit(edit, Some(range), "Valor da meta aplicado");
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.goal_seek_dialog {
                             dialog.error = Some(error);
                         }
                     }
@@ -1778,6 +1806,7 @@ impl App {
         self.sort_dialog = None;
         self.advanced_filter_dialog = None;
         self.consolidate_dialog = None;
+        self.goal_seek_dialog = None;
         self.duplicates_dialog = None;
         self.series_dialog = None;
         self.format_dialog = None;
@@ -2028,6 +2057,45 @@ impl App {
                 Finished::ConsolidationApplied(model, result)
             },
         );
+    }
+
+    fn open_goal_seek(&mut self) {
+        if let Some(model) = &self.model {
+            self.goal_seek_dialog = Some(goal_seek_ui::Dialog::new(
+                self.sheet,
+                self.active,
+                model.get_locale(),
+            ));
+        }
+    }
+
+    fn show_goal_seek(&mut self, ctx: &egui::Context) {
+        use goal_seek_ui::Action;
+        let Some(dialog) = &mut self.goal_seek_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.is_none()) {
+            Some(Action::Close) => self.goal_seek_dialog = None,
+            Some(Action::Search(request)) => {
+                let Some(model) = self.model.take() else {
+                    return;
+                };
+                self.start(ctx.clone(), "Buscando valor para a meta…", move || {
+                    let result = model.plan_goal_seek(request);
+                    Finished::GoalSearched(model, result)
+                });
+            }
+            Some(Action::Apply(plan)) => {
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                self.start(ctx.clone(), "Aplicando o valor sugerido…", move || {
+                    let result = model.apply_goal_seek(plan);
+                    Finished::GoalApplied(model, result)
+                });
+            }
+            None => {}
+        }
     }
 
     fn clear_sheet_filters(&mut self, ctx: &egui::Context) {
@@ -5960,6 +6028,7 @@ impl App {
             && self.sort_dialog.is_none()
             && self.advanced_filter_dialog.is_none()
             && self.consolidate_dialog.is_none()
+            && self.goal_seek_dialog.is_none()
             && self.format_dialog.is_none()
             && self.conditional_dialog.is_none()
             && self.dimension_dialog.is_none()
@@ -7378,6 +7447,7 @@ impl App {
         self.show_sort_dialog(ctx);
         self.show_advanced_filter(ctx);
         self.show_consolidation(ctx);
+        self.show_goal_seek(ctx);
         self.show_duplicates_dialog(ctx);
         self.show_series_dialog(ctx);
         self.show_format_dialog(ctx);
@@ -9734,6 +9804,58 @@ mod tests {
             egui::PointerButton::Primary,
         );
         assert!(app.format_dialog.is_some());
+    }
+
+    #[test]
+    fn goal_seek_ribbon_previews_applies_and_undoes_a_hypothesis() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.paste_text(0, (1, 1), "4\t=A1*5").unwrap();
+        app.load(model, "Hipóteses".into());
+        app.select_cell((1, 2), false);
+        app.commands = Commands::Dados;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        let search = |app: &mut App| {
+            click(app, "Hipóteses");
+            click(app, "Atingir Meta…");
+            for (id, text) in [("goal_seek_target", "50"), ("goal_seek_input", "A1")] {
+                frame(app, &ctx, vec![]);
+                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(id)));
+                frame(app, &ctx, vec![egui::Event::Text(text.into())]);
+            }
+            click(app, "Buscar valor");
+            finish_job(app, &ctx);
+        };
+        let value = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_cell_value_by_index(0, 1, 1)
+                .unwrap()
+        };
+        search(&mut app);
+        let preview = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&preview, "Meta atingida").is_some());
+        assert_eq!(value(&app), ironcalc::base::cell::CellValue::Number(4.));
+        click(&mut app, "Fechar");
+        assert!(!app.history.is_dirty());
+        search(&mut app);
+        click(&mut app, "Aplicar valor");
+        finish_job(&mut app, &ctx);
+        let ironcalc::base::cell::CellValue::Number(applied) = value(&app) else {
+            panic!("invalid input")
+        };
+        assert!((applied - 10.).abs() < 1e-7);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(value(&app), ironcalc::base::cell::CellValue::Number(4.));
     }
 
     #[test]

@@ -1244,6 +1244,35 @@ fn replay_consolidation() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_goal_seek() -> book::Result<()> {
+    let target: f64 =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (1, 1), "2\t=A1*A1\t=B1+1")?;
+    let plan = book.plan_goal_seek(book::GoalSeekRequest {
+        sheet: 0,
+        input: (1, 1),
+        formula: (1, 3),
+        target,
+    })?;
+    let found = plan.estimate.ok_or("Meta sem proposta")?;
+    let before = cell(&book, 0, 1, 1);
+    let (mut edit, _) = book.apply_goal_seek(plan)?;
+    let CellValue::Number(result) = book.get_cell_value_by_index(0, 1, 3)? else {
+        return Err("A fórmula não retornou um número".into());
+    };
+    let on_target = (result - target).abs() < 1e-7 && found.reached;
+    let CellValue::Number(applied) = book.get_cell_value_by_index(0, 1, 1)? else {
+        return Err("A entrada não recebeu um número".into());
+    };
+    edit.swap(&mut book);
+    println!(
+        "{}",
+        json!({ "before": before, "input": applied.round() as i64, "on_target": on_target, "undo": cell(&book, 0, 1, 1) })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1991,6 +2020,7 @@ fn run() -> book::Result<()> {
         Some("sort-appearance") => return replay_sort_appearance(),
         Some("advanced-filter") => return replay_advanced_filter(),
         Some("consolidation") => return replay_consolidation(),
+        Some("goal-seek") => return replay_goal_seek(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

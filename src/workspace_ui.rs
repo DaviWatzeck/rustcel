@@ -310,6 +310,7 @@ pub(super) enum Icon {
     Validation,
     TextColumns,
     Consolidate,
+    WhatIf,
     RemoveDuplicates,
     DecimalsMore,
     DecimalsLess,
@@ -1084,6 +1085,12 @@ fn paint_icon_sized(
             line(&[(-6., 2.), (0., 2.), (0., 6.), (-6., 6.), (-6., 2.)]);
             line(&[(2., 0.), (6., 0.)]);
             line(&[(4., -2.), (6., 0.), (4., 2.)]);
+        }
+        Icon::WhatIf => {
+            line(&[(-5., 6.), (-5., 1.), (0., 1.), (0., -5.), (5., -5.)]);
+            line(&[(0., 1.), (5., 1.)]);
+            line(&[(3., -7.), (5., -5.), (3., -3.)]);
+            line(&[(3., -1.), (5., 1.), (3., 3.)]);
         }
         Icon::RemoveDuplicates => {
             line(&[(-6., 5.), (-6., -6.), (-2., -6.), (-2., 5.), (-6., 5.)]);
@@ -3668,7 +3675,7 @@ impl App {
                         .galley(rect.min + Vec2::new(7., 2.), text, MUTED);
                 }
             });
-            ribbon_group(ui, "Ferramentas de Dados", 176., None, |ui| {
+            ribbon_group(ui, "Ferramentas de Dados", 206., None, |ui| {
                 let height = if ui.ctx().content_rect().width() < 900. {
                     14.
                 } else {
@@ -3682,18 +3689,51 @@ impl App {
                     (Icon::Validation, "Validação de Dados"),
                     (Icon::TextColumns, "Texto para Colunas"),
                     (Icon::RemoveDuplicates, "Remover Duplicatas"),
-                    (Icon::Consolidate, "Consolidar"),
                 ] {
                     if ribbon_action_row_at_height(ui, true, icon, label, false, height).clicked() {
                         match icon {
                             Icon::Validation => self.open_validation_setup(),
                             Icon::TextColumns => self.open_text_columns(),
                             Icon::RemoveDuplicates => self.open_duplicates_dialog(ctx),
-                            Icon::Consolidate => self.open_consolidation(),
                             _ => unreachable!(),
                         }
                     }
                 }
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(88., height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            if ribbon_action_row_at_height(
+                                ui,
+                                true,
+                                Icon::Consolidate,
+                                "Consolidar",
+                                false,
+                                height,
+                            )
+                            .clicked()
+                            {
+                                self.open_consolidation();
+                            }
+                        },
+                    );
+                    let hypotheses = ribbon_action_row_at_height(
+                        ui,
+                        true,
+                        Icon::WhatIf,
+                        "Hipóteses",
+                        true,
+                        height,
+                    )
+                    .on_hover_text("Análise de Hipóteses");
+                    egui::Popup::menu(&hypotheses).show(|ui| {
+                        if ui.button("Atingir Meta…").clicked() {
+                            self.open_goal_seek();
+                            ui.close();
+                        }
+                    });
+                });
             });
         });
     }

@@ -46,6 +46,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::calc_result::CalcResult;
+use crate::cell::CellValue;
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::Node;
 use crate::expressions::token::Error;
@@ -584,6 +585,25 @@ impl<'a> Model<'a> {
         self.evaluate_cached_subset(dirty, None);
     }
 
+    /// Run numeric trials in a working model, reusing the dependency plan for each value.
+    /// The model must have current formula values and retains the last trial's input.
+    pub fn with_numeric_trials<T>(
+        &mut self,
+        input: CellReferenceIndex,
+        output: CellReferenceIndex,
+        run: impl FnOnce(&mut dyn FnMut(f64) -> Option<f64>) -> T,
+    ) -> T {
+        let mut plan = visibility::plan(self, &[key(input)], None);
+        run(&mut |value| {
+            self.update_cell_with_number(input.sheet, input.row, input.column, value).ok()?;
+            plan = self.recalculate_selection(plan.take());
+            match self.get_cell_value_by_index(output.sheet, output.row, output.column).ok()? {
+                CellValue::Number(value) if value.is_finite() => Some(value),
+                _ => None,
+            }
+        })
+    }
+
     fn evaluate_cached_subset(&mut self, dirty: &[CellKey], affected_sheet: Option<u32>) {
         let started = std::time::Instant::now();
         let plan = visibility::plan(self, dirty, affected_sheet);
@@ -598,8 +618,15 @@ impl<'a> Model<'a> {
                 started.elapsed().as_secs_f64()
             );
         }
+        self.recalculate_selection(plan);
+    }
+
+    fn recalculate_selection(
+        &mut self,
+        plan: Option<HashSet<CellKey, KeyBuild>>,
+    ) -> Option<HashSet<CellKey, KeyBuild>> {
         match plan {
-            Some(positions) if positions.is_empty() => {}
+            Some(positions) if positions.is_empty() => Some(positions),
             Some(positions) => {
                 self.evaluation.scalar_dimensions = self
                     .workbook
@@ -609,13 +636,17 @@ impl<'a> Model<'a> {
                     .collect();
                 self.evaluation.subset = Some(positions);
                 self.evaluate();
-                self.evaluation.subset = None;
+                let positions = self.evaluation.subset.take();
                 self.evaluation.scalar_dimensions.clear();
                 self.evaluation.criterion_columns.clear();
                 self.evaluation.subtotal_visibility.clear();
                 self.evaluation.cells.clear();
+                positions
             }
-            None => self.evaluate(),
+            None => {
+                self.evaluate();
+                None
+            }
         }
     }
 

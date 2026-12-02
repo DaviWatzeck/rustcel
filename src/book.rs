@@ -62,6 +62,7 @@ pub use clipboard::{
     ConsolidationFunction, ConsolidationOptions, ConsolidationPlan, ConsolidationSource,
 };
 pub use clipboard::{DateUnit, SeriesKind, SeriesLayout, SeriesOptions};
+pub use clipboard::{GoalEstimate, GoalSeekPlan, GoalSeekRequest};
 pub use clipboard::{MergeAction, MergeEdit, MergeOutcome};
 pub use clipboard::{TextColumnsPlan, TextSplit};
 pub use conditional::{ConditionalEdit, HighlightCondition, HighlightRule, ValueRule};
@@ -1887,13 +1888,7 @@ impl Book {
 
     fn sync_worksheet_filters(&mut self) {
         self.model
-            .set_worksheet_filter_intervals(self.saved_filters.iter().filter_map(
-                |(&sheet, filter)| {
-                    filter
-                        .column
-                        .map(|_| (sheet, (filter.top + 1, filter.bottom)))
-                },
-            ));
+            .set_worksheet_filter_intervals(worksheet_filter_intervals(&self.saved_filters));
     }
 
     fn recalculate_filter_dependents(&mut self, sheet: u32) {
@@ -2005,6 +2000,16 @@ fn locale() -> &'static str {
         .into_iter()
         .find(|id| ironcalc::base::locale::get_locale(id).is_ok())
         .unwrap()
+}
+
+fn worksheet_filter_intervals(
+    filters: &HashMap<u32, SavedFilter>,
+) -> impl Iterator<Item = (u32, (i32, i32))> + '_ {
+    filters.iter().filter_map(|(&sheet, filter)| {
+        filter
+            .column
+            .map(|_| (sheet, (filter.top + 1, filter.bottom)))
+    })
 }
 
 fn language() -> &'static str {

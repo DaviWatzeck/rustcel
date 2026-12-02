@@ -104,6 +104,12 @@ Selecione a primeira célula do resultado e abra **Dados → Consolidar**. Escol
 
 **Criar vínculos com os dados de origem** produz fórmulas que acompanham os valores dos intervalos em outras abas da mesma pasta de trabalho. Se houver dados no destino, a consolidação pede confirmação. **Ctrl+Z** desfaz a alteração.
 
+## Atingir Meta
+
+Abra **Dados → Hipóteses → Atingir Meta…**. Indique a fórmula em **Definir célula**, o resultado desejado em **Até o valor** e a célula de entrada em **Alterando a célula**. A entrada pode estar vazia ou conter um número fixo. É possível digitar metas como `125,50` e `1,5%`.
+
+**Buscar valor** mostra uma prévia da solução ou da melhor aproximação encontrada. A planilha recebe o número sugerido quando você clica em **Aplicar valor**. Use **Ctrl+Z** para restaurar a entrada anterior.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.
