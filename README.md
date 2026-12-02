@@ -74,6 +74,10 @@ Copie células que abrangem as colunas de origem, selecione o destino e use **P�
 
 Em **Dados → Remover Duplicatas**, escolha as colunas que identificam cada registro e indique se a primeira linha contém cabeçalhos. O RUSTCEL compara os valores exibidos, mantém a primeira ocorrência e compacta os registros dentro do intervalo ou da tabela. Ao concluir, o diálogo mostra quantos registros foram removidos e quantos permaneceram. **Ctrl+Z** desfaz toda a operação.
 
+## Preencher uma série
+
+Insira o valor inicial, selecione o intervalo e abra **Página Inicial → Preencher → Série…**. Escolha linhas ou colunas, o tipo de série e o incremento. Para datas, escolha dias, dias úteis, meses ou anos. Para estender uma única célula, informe o limite. **Tendência** projeta valores a partir de dois ou mais dados numéricos. **Autopreencher** continua padrões como `NF-007` e `NF-008`, datas e nomes do calendário, ou repete a sequência inicial com referências relativas ajustadas. **Ctrl+Z** desfaz a operação.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

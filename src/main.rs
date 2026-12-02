@@ -12,6 +12,7 @@ mod names_ui;
 mod save_dialog;
 mod selection_names_ui;
 mod selection_summary;
+mod series_ui;
 mod text_columns_ui;
 mod ui_preferences;
 mod validation_ui;
@@ -54,6 +55,7 @@ use rustcel::{
     filter_picker::FilterPicker,
 };
 use selection_names_ui::SelectionNamesDialog;
+use series_ui::{SeriesAction, SeriesDialog};
 use std::{
     collections::{HashMap, VecDeque},
     ops::Range,
@@ -102,6 +104,7 @@ enum Finished {
     TextColumns(Book, book::Result<TextColumnsPlan>),
     DuplicateOptions(Book, book::Result<DuplicatesDialog>),
     DuplicatesRemoved(Book, book::Result<book::DuplicateRemoval>),
+    SeriesFilled(Book, book::Result<(BlockEdit, Option<GridRange>)>),
     Names(
         Book,
         book::Result<Option<DefinedNameEdit>>,
@@ -707,6 +710,7 @@ struct App {
     conditions: Option<ConditionDialog>,
     sort_dialog: Option<SortDialog>,
     duplicates_dialog: Option<DuplicatesDialog>,
+    series_dialog: Option<SeriesDialog>,
     format_dialog: Option<FormatDialog>,
     conditional_dialog: Option<ConditionalDialog>,
     dimension_dialog: Option<DimensionDialog>,
@@ -850,6 +854,7 @@ impl App {
             conditions: None,
             sort_dialog: None,
             duplicates_dialog: None,
+            series_dialog: None,
             format_dialog: None,
             conditional_dialog: None,
             dimension_dialog: None,
@@ -1224,6 +1229,21 @@ impl App {
                     }
                     Err(error) => {
                         if let Some(dialog) = &mut self.duplicates_dialog {
+                            dialog.error = Some(error.clone());
+                        }
+                        self.status = error;
+                    }
+                }
+            }
+            Finished::SeriesFilled(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok((edit, range)) => {
+                        self.series_dialog = None;
+                        self.finish_block_edit(edit, range, "Série preenchida");
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.series_dialog {
                             dialog.error = Some(error.clone());
                         }
                         self.status = error;
@@ -1690,6 +1710,7 @@ impl App {
         self.conditions = None;
         self.sort_dialog = None;
         self.duplicates_dialog = None;
+        self.series_dialog = None;
         self.format_dialog = None;
         self.conditional_dialog = None;
         self.find_dialog = None;
@@ -2928,6 +2949,40 @@ impl App {
                 .map(|edit| (edit, None));
             Finished::BlockEdited(model, result, "Seleção preenchida")
         });
+    }
+
+    fn open_series_dialog(&mut self) {
+        if !self.limitations.is_empty() || !self.require_single_area() {
+            return;
+        }
+        let Some(model) = &self.model else { return };
+        let range = self.selection();
+        match model.series_starts_with_date(self.sheet, range.top, range.left) {
+            Ok(date) => self.series_dialog = Some(SeriesDialog::new(range, date)),
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn show_series_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.series_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.is_none()) {
+            Some(SeriesAction::Close) => self.series_dialog = None,
+            Some(SeriesAction::Fill(options)) => {
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                let selection = dialog.selection;
+                dialog.error = None;
+                let sheet = self.sheet;
+                self.start(ctx.clone(), "Preenchendo série…", move || {
+                    let result = model.fill_series(sheet, selection, options);
+                    Finished::SeriesFilled(model, result)
+                });
+            }
+            None => {}
+        }
     }
 
     fn autosum(&mut self, ctx: &egui::Context) {
@@ -7169,6 +7224,7 @@ impl App {
         self.show_tab_dialog(ctx);
         self.show_sort_dialog(ctx);
         self.show_duplicates_dialog(ctx);
+        self.show_series_dialog(ctx);
         self.show_format_dialog(ctx);
         self.show_conditional_dialog(ctx);
         self.show_dimension_dialog(ctx);
@@ -10727,6 +10783,49 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    #[test]
+    fn home_ribbon_series_fills_and_undoes_the_selected_cells() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.paste_text(0, (1, 1), "5\n9").unwrap();
+        app.load(model, "Série".into());
+        app.select_cell((1, 1), false);
+        app.select_cell((4, 1), true);
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Can’t find {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Preencher");
+        click(&mut app, "Série…");
+        assert!(app.series_dialog.is_some());
+        click(&mut app, "Preencher série");
+        finish_job(&mut app, &ctx);
+        let shown = |app: &App, row| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, row, 1)
+                .unwrap()
+        };
+        assert_eq!(shown(&app, 2), "6");
+        assert_eq!(shown(&app, 4), "8");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Z, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(shown(&app, 2), "9");
+        assert_eq!(shown(&app, 4), "");
     }
 
     #[test]

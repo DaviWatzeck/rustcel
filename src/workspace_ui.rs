@@ -2786,6 +2786,11 @@ impl App {
                         ui.close();
                     }
                 }
+                ui.separator();
+                if ui.button("Série…").clicked() {
+                    self.open_series_dialog();
+                    ui.close();
+                }
             });
             ribbon_menu_row(ui, true, Icon::Search, "Localizar", |ui| {
                 if ui

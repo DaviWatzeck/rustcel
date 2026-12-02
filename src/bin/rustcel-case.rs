@@ -1018,6 +1018,53 @@ fn replay_remove_duplicates() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_fill_series() -> book::Result<()> {
+    let input: String =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (1, 1), &input)?;
+    let options = book::SeriesOptions {
+        layout: book::SeriesLayout::Columns,
+        kind: book::SeriesKind::Growth,
+        step: 2.,
+        stop: None,
+        trend: false,
+    };
+    let col = |column| GridRange::between((1, column), (4, column));
+    book.fill_series(0, col(1), options)?;
+    let (mut dates, _) = book.fill_series(
+        0,
+        col(2),
+        book::SeriesOptions {
+            kind: book::SeriesKind::Date(book::DateUnit::Month),
+            step: 1.,
+            ..options
+        },
+    )?;
+    book.fill_series(
+        0,
+        col(3),
+        book::SeriesOptions {
+            kind: book::SeriesKind::Auto,
+            ..options
+        },
+    )?;
+    let snapshot = (1..=4)
+        .map(|r| (1..=3).map(|c| cell(&book, 0, r, c)).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let date_format = book.series_starts_with_date(0, 4, 2)?;
+    dates.swap(&mut book);
+    println!(
+        "{}",
+        json!({
+            "date_format": date_format,
+            "series": snapshot,
+            "undo_dates": (1..=4).map(|r| cell(&book, 0, r, 2)).collect::<Vec<_>>()
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1760,6 +1807,7 @@ fn run() -> book::Result<()> {
         Some("special-differences") => return replay_special_differences(),
         Some("ctrl-enter") => return replay_ctrl_enter(),
         Some("remove-duplicates") => return replay_remove_duplicates(),
+        Some("fill-series") => return replay_fill_series(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

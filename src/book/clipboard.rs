@@ -25,12 +25,15 @@ mod arithmetic;
 mod entry;
 mod fill;
 mod merging;
+mod series;
 mod text_columns;
 mod width;
 use append::{TableAppend, TableExtent, TableRowShift};
 pub use arithmetic::PasteOperation;
 pub use fill::FillDirection;
 pub use merging::{MergeAction, MergeEdit, MergeOutcome};
+use series::SeriesValue;
+pub use series::{DateUnit, SeriesKind, SeriesLayout, SeriesOptions};
 pub use text_columns::{TextColumnsPlan, TextSplit};
 use width::{TableWidth, TableWidthEdit};
 
@@ -354,6 +357,7 @@ enum WriteValue<'a> {
     Copied(&'a RichCell, CopyStyle),
     CopiedValue(&'a RichCell, CopyStyle),
     Arithmetic(arithmetic::ArithmeticWrite<'a>),
+    Series(SeriesValue<'a>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1456,6 +1460,7 @@ impl Book {
         }
         let mut copied_styles = HashMap::new();
         let mut unquoted_formats = HashMap::new();
+        let mut series_styles = HashMap::new();
         for (row, column, value) in writes {
             let result = (|| -> Result<()> {
                 let worksheet = self.workbook.worksheet(sheet)?;
@@ -1677,6 +1682,45 @@ impl Book {
                             locale,
                             &mut unquoted_formats,
                         )?;
+                        self.mark_table_data(table);
+                    }
+                    WriteValue::Series(value) => {
+                        let table = self.table_destination(sheet, row, column, true)?;
+                        match value {
+                            SeriesValue::Number(number, format) => {
+                                self.model
+                                    .update_cell_with_number(sheet, row, column, number)?;
+                                if let Some(format) = format {
+                                    let style =
+                                        self.model.get_cell_style_index(sheet, row, column)?;
+                                    let key = (style, format);
+                                    if let Some(&cached) = series_styles.get(&key) {
+                                        self.model.workbook.worksheets[sheet as usize]
+                                            .set_cell_style(row, column, cached)?;
+                                    } else {
+                                        let mut format_style =
+                                            self.model.get_style_for_cell(sheet, row, column)?;
+                                        format_style.num_fmt = format.into();
+                                        self.model.set_cell_style(
+                                            sheet,
+                                            row,
+                                            column,
+                                            &format_style,
+                                        )?;
+                                        let cached =
+                                            self.model.get_cell_style_index(sheet, row, column)?;
+                                        series_styles.insert(key, cached);
+                                    }
+                                }
+                            }
+                            SeriesValue::Text(text) => {
+                                self.model
+                                    .update_cell_with_text(sheet, row, column, &text)?;
+                            }
+                        }
+                        self.model.workbook.worksheets[sheet as usize]
+                            .links
+                            .remove(&location);
                         self.mark_table_data(table);
                     }
                 }

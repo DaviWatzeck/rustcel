@@ -56,6 +56,7 @@ pub use crate::xlsx_filter::SheetPosition;
 pub use clipboard::{
     BlockEdit, ClipboardBlock, FillDirection, GridRange, PasteContent, PasteOperation, PasteOptions,
 };
+pub use clipboard::{DateUnit, SeriesKind, SeriesLayout, SeriesOptions};
 pub use clipboard::{MergeAction, MergeEdit, MergeOutcome};
 pub use clipboard::{TextColumnsPlan, TextSplit};
 pub use conditional::{ConditionalEdit, ValueRule};
