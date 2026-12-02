@@ -15,7 +15,7 @@ pub struct DataTableOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::{blank, insertion, open, save};
+    use crate::book::{blank, column_edit, insertion, open, save};
     use ironcalc::base::cell::CellValue;
     use std::{fs::File, io::Read};
 
@@ -125,6 +125,18 @@ mod tests {
         let mut edit = insertion(&book, 0, 2, 2).unwrap();
         edit.swap(&mut book).unwrap();
         assert_eq!(values(&book, 4), [8., 5., 14., 8.].map(CellValue::Number));
+        edit.swap(&mut book).unwrap();
+        assert_eq!(values(&book, 3), [8., 5., 14., 8.].map(CellValue::Number));
+        let mut edit = column_edit(&book, 0, 1, 1, true).unwrap();
+        edit.swap(&mut book).unwrap();
+        assert_eq!(
+            book.data_table_at(0, (3, 6)).unwrap().options.column_input,
+            Some((1, 2))
+        );
+        assert_eq!(
+            book.get_cell_value_by_index(0, 4, 7).unwrap(),
+            CellValue::Number(8.)
+        );
         edit.swap(&mut book).unwrap();
         assert_eq!(values(&book, 3), [8., 5., 14., 8.].map(CellValue::Number));
     }
@@ -497,11 +509,21 @@ impl Book {
                 continue;
             };
             let Some((new_row, new_col)) = transform.map_cell(sheet, row, col) else {
-                continue;
+                if transform.map_validation_area(table.body).is_empty() {
+                    continue;
+                }
+                return Err(
+                    "A alteração separaria parte dos resultados da Tabela de Dados.".into(),
+                );
             };
             let layout = table.options.range;
             let (dr, dc) = (new_row - row, new_col - col);
             let preserves = |r, c| transform.map_cell(sheet, r, c) == Some((r + dr, c + dc));
+            if !preserves(table.body.bottom, table.body.right) {
+                return Err(
+                    "A alteração separaria parte dos resultados da Tabela de Dados.".into(),
+                );
+            }
             for column in layout.left..=layout.right {
                 if !preserves(layout.top, column) {
                     return Err(

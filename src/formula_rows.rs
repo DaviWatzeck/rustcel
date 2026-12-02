@@ -3,7 +3,7 @@ use crate::{
     xlsx_filter::TableFormulaKind,
 };
 use ironcalc::base::{
-    Model,
+    DataTableDefinition, DataTableInput, Model,
     expressions::{
         parser::{
             Node, Parser, new_parser_english,
@@ -520,6 +520,14 @@ struct FormulaChange {
     updated: Option<Cell>,
 }
 
+struct DataTableSpillChange {
+    sheet: u32,
+    before: (i32, i32),
+    after: (i32, i32),
+    old_anchor: (i32, i32),
+    new_anchor: (i32, i32),
+}
+
 struct DefinedNameChange {
     index: usize,
     original: String,
@@ -604,6 +612,7 @@ fn prepare_defined_names(
 #[derive(Default)]
 pub(crate) struct FormulaEdits {
     changes: Vec<FormulaChange>,
+    data_table_spills: Vec<DataTableSpillChange>,
     names: Vec<DefinedNameChange>,
     conditional: Vec<conditional::ConditionalEdit>,
     recalculate: bool,
@@ -699,6 +708,7 @@ impl FormulaEdits {
             language,
         );
         let mut changes = Vec::new();
+        let mut data_table_spills = Vec::new();
         let mut recalculate = book.has_conditional_rules();
         let first_deleted = match transform {
             GridTransform::Delete(rows) if rows.placeholder.is_none() => {
@@ -735,26 +745,64 @@ impl FormulaEdits {
                 let Some(destination) = transform.map_cell(sheet, row, column) else {
                     continue;
                 };
-                let Cell::CellFormula { f, .. } = cell else {
-                    return Err(
-                        "A edição de linhas e colunas exige fórmulas escalares, sem matrizes."
-                            .into(),
-                    );
-                };
-                let (original, _) = templates
-                    .and_then(|formulas| formulas.get(*f as usize))
-                    .ok_or("Fórmula original ausente.")?;
-                let mut shifted = original.as_ref().clone();
-                rewrite(&mut shifted, (row, column), destination, transform)?;
-                if &shifted == original.as_ref() {
+                if let Cell::SpillCell { a, .. } = cell
+                    && book.data_table_at(sheet, (row, column)).is_some()
+                {
+                    let new_anchor = transform
+                        .map_cell(sheet, a.0, a.1)
+                        .ok_or("A alteração separaria os resultados da Tabela de Dados.")?;
+                    if new_anchor != *a {
+                        data_table_spills.push(DataTableSpillChange {
+                            sheet,
+                            before: (row, column),
+                            after: destination,
+                            old_anchor: *a,
+                            new_anchor,
+                        });
+                    }
                     continue;
                 }
+                let f = cell.get_formula().ok_or(
+                    "A edição de linhas e colunas exige fórmulas escalares ou de Tabela de Dados.",
+                )?;
+                let (original, _) = templates
+                    .and_then(|formulas| formulas.get(f as usize))
+                    .ok_or("Fórmula original ausente.")?;
                 let context = CellReferenceRC {
                     sheet: worksheet.name.clone(),
                     row: destination.0,
                     column: destination.1,
                 };
-                let body = to_localized_string(&shifted, &context, locale, language);
+                let body = if let Cell::ArrayFormula { .. } = cell {
+                    let table = DataTableDefinition::from_formula(original)
+                        .ok_or("A edição de linhas e colunas exige fórmulas escalares ou de Tabela de Dados.")?;
+                    let map = |input| match input {
+                        DataTableInput::Cell(r, c) => transform
+                            .map_cell(sheet, r, c)
+                            .map_or(DataTableInput::Deleted, |(r, c)| DataTableInput::Cell(r, c)),
+                        other => other,
+                    };
+                    let updated = DataTableDefinition {
+                        row: map(table.row),
+                        column: map(table.column),
+                    };
+                    if updated == table {
+                        continue;
+                    }
+                    let separator = if locale.numbers.symbols.decimal == "." {
+                        ','
+                    } else {
+                        ';'
+                    };
+                    updated.formula(separator)[1..].to_owned()
+                } else {
+                    let mut shifted = original.as_ref().clone();
+                    rewrite(&mut shifted, (row, column), destination, transform)?;
+                    if &shifted == original.as_ref() {
+                        continue;
+                    }
+                    to_localized_string(&shifted, &context, locale, language)
+                };
                 let replacement = parser.parse(&body, &context);
                 if matches!(replacement, Node::ParseErrorKind { .. }) {
                     return Err(format!(
@@ -774,6 +822,7 @@ impl FormulaEdits {
         }
         Ok(Self {
             changes,
+            data_table_spills,
             names,
             conditional,
             recalculate,
@@ -820,9 +869,12 @@ impl FormulaEdits {
                 let index =
                     model.register_shared_formula(change.sheet, change.replacement.clone())?;
                 let worksheet = model.workbook.worksheet_mut(change.sheet)?;
-                if self.cached_row_updates.is_some() {
+                if self.cached_row_updates.is_some()
+                    || matches!(change.original, Cell::ArrayFormula { .. })
+                {
                     let mut cached = change.original.clone();
-                    if let Cell::CellFormula { f, .. } = &mut cached {
+                    if let Cell::CellFormula { f, .. } | Cell::ArrayFormula { f, .. } = &mut cached
+                    {
                         *f = index;
                     }
                     worksheet
@@ -840,6 +892,20 @@ impl FormulaEdits {
                     .sheet_data
                     .cell(change.after.0, change.after.1)
                     .map(|cell| cell.into_owned());
+            }
+        }
+        for change in &self.data_table_spills {
+            let ((row, column), anchor) = if undo {
+                (change.before, change.old_anchor)
+            } else {
+                (change.after, change.new_anchor)
+            };
+            if let Some(Cell::SpillCell { a, .. }) = model.workbook.worksheets
+                [change.sheet as usize]
+                .sheet_data
+                .cell_mut(row, column)
+            {
+                *a = anchor;
             }
         }
         if !self.names.is_empty() {
