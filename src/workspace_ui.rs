@@ -2612,6 +2612,10 @@ impl App {
                             self.paste_copied_cells(ctx, super::PasteChoice::Formats);
                             ui.close();
                         }
+                        if ui.button("Colar validação").clicked() {
+                            self.paste_copied_cells(ctx, super::PasteChoice::Validation);
+                            ui.close();
+                        }
                         if ui
                             .button("Colar especial…")
                             .on_hover_text("Ctrl+Alt+V")

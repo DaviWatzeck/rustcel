@@ -95,6 +95,7 @@ enum Finished {
     SortOptions(Book, book::Result<SortDialog>),
     Sorted(Book, book::Result<SortEdit>, Instant),
     Styled(Book, book::Result<(StyleEdit, Option<GridRange>)>),
+    ValidationPasted(Book, book::Result<(Option<ListValidationEdit>, GridRange)>),
     TextColumns(Book, book::Result<TextColumnsPlan>),
     Names(
         Book,
@@ -390,6 +391,7 @@ enum PasteChoice {
     Formulas,
     Values,
     Formats,
+    Validation,
 }
 
 enum PasteSource {
@@ -1088,6 +1090,20 @@ impl App {
                     }
                     Ok(_) => self.status = "O formato selecionado já está aplicado.".into(),
                     Err(err) => self.status = err,
+                }
+            }
+            Finished::ValidationPasted(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok((Some(edit), range)) => {
+                        self.history.record(Some(SheetEdit::Validation(edit)));
+                        self.select_cell((range.top, range.left), false);
+                        self.select_cell((range.bottom, range.right), true);
+                        self.load_active();
+                        self.status = "Validação colada · Ctrl+Z para desfazer".into();
+                    }
+                    Ok((None, _)) => self.status = "A validação foi mantida.".into(),
+                    Err(error) => self.status = error,
                 }
             }
             Finished::TextColumns(model, result) => {
@@ -2428,6 +2444,8 @@ impl App {
                 *choice = PasteChoice::Formulas;
             } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::T)) {
                 *choice = PasteChoice::Formats;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::N)) {
+                *choice = PasteChoice::Validation;
             }
             ui.radio_value(choice, PasteChoice::All, "Tudo");
             ui.radio_value(choice, PasteChoice::Formulas, "Fórmulas")
@@ -2436,6 +2454,8 @@ impl App {
                 .on_hover_text("Colar os valores calculados com a formatação do destino · V");
             ui.radio_value(choice, PasteChoice::Formats, "Formatos")
                 .on_hover_text("Aplicar a formatação de origem às células selecionadas · T");
+            ui.radio_value(choice, PasteChoice::Validation, "Validação")
+                .on_hover_text("Colar as regras de lista suspensa · N");
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let apply =
@@ -2479,6 +2499,10 @@ impl App {
                         .paste_formats(sheet, origin, &block)
                         .map(|(edit, range)| (edit, Some(range)));
                     return Finished::Styled(model, result);
+                }
+                PasteSource::Cells(block, PasteChoice::Validation) => {
+                    let result = model.paste_validation(sheet, range, &block);
+                    return Finished::ValidationPasted(model, result);
                 }
                 PasteSource::Text(text) => {
                     (model.paste_text(sheet, origin, &text), "Seleção colada")
@@ -9397,6 +9421,48 @@ mod tests {
     }
 
     #[test]
+    fn paste_validation_uses_the_selected_range_and_records_history() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        let source = GridRange::between((2, 1), (2, 1));
+        book.edit_validation_list(
+            0,
+            source,
+            Some(book::ListSettings {
+                origin: book::ListOrigin::Values(vec!["Pendente".into(), "Concluído".into()]),
+                allow_blank: true,
+                show_dropdown: true,
+                alert: book::ListAlert::Stop,
+            }),
+        )
+        .unwrap();
+        book.set_user_input(0, 5, 4, "=2+3".into()).unwrap();
+        let copy = book.copy_grid(0, source).unwrap();
+        app.load(book, "Colagem".into());
+        app.go_to("D5:D8").unwrap();
+        app.start_paste(
+            &ctx,
+            PasteSource::Cells(Arc::new(copy), PasteChoice::Validation),
+        );
+        finish_job(&mut app, &ctx);
+        let has_list = |app: &App, row| app.model.as_ref().unwrap().has_list_choices(0, row, 4);
+        assert_eq!(app.selection(), GridRange::between((5, 4), (8, 4)));
+        assert!(has_list(&app, 5) && has_list(&app, 8));
+        assert!(!has_list(&app, 9));
+        assert_eq!(app.input, "=2+3");
+        assert!(app.status.starts_with("Validação colada"));
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(!has_list(&app, 5) && !has_list(&app, 8));
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert!(has_list(&app, 5) && has_list(&app, 8));
+        assert_eq!(app.input, "=2+3");
+    }
+
+    #[test]
     fn paste_special_shortcuts_select_modes_and_escape_keeps_the_selection() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
@@ -9426,6 +9492,13 @@ mod tests {
         );
         assert!(visible_label(&dialog, "Formatos").is_some());
         assert!(app.paste_special == Some(PasteChoice::Formats));
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::N, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Validação").is_some());
+        assert!(app.paste_special == Some(PasteChoice::Validation));
         frame(
             &mut app,
             &ctx,

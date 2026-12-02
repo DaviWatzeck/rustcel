@@ -132,6 +132,16 @@ pub struct ListValidationEdit {
 }
 
 impl ListValidationEdit {
+    pub(super) fn apply(book: &mut Book, sheet: u32, next: DataValidations) -> Option<Self> {
+        let other = (!next.is_empty()).then_some(next);
+        if book.data_validations.get(&sheet) == other.as_ref() {
+            return None;
+        }
+        let mut edit = Self { sheet, other };
+        edit.swap(book);
+        Some(edit)
+    }
+
     pub fn swap(&mut self, book: &mut Book) {
         let current = book.data_validations.remove(&self.sheet);
         if let Some(previous) = std::mem::replace(&mut self.other, current) {
@@ -197,13 +207,7 @@ impl Book {
         settings: Option<ListSettings>,
     ) -> Result<Option<ListValidationEdit>> {
         self.workbook.worksheet(sheet)?;
-        if !(1..=area.bottom).contains(&area.top)
-            || area.bottom > 1_048_576
-            || !(1..=area.right).contains(&area.left)
-            || area.right > 16_384
-        {
-            return Err("O intervalo ultrapassa os limites da planilha.".into());
-        }
+        area.validate()?;
         let empty = DataValidations::default();
         let current = self.data_validations.get(&sheet).unwrap_or(&empty);
         let next = if let Some(settings) = settings {
@@ -236,15 +240,7 @@ impl Book {
         } else {
             current.without_area(area)
         };
-        if next == *current {
-            return Ok(None);
-        }
-        let mut edit = ListValidationEdit {
-            sheet,
-            other: (!next.is_empty()).then_some(next),
-        };
-        edit.swap(self);
-        Ok(Some(edit))
+        Ok(ListValidationEdit::apply(self, sheet, next))
     }
 
     fn validation_origin(&self, sheet: u32, text: &str) -> Result<ListSource> {

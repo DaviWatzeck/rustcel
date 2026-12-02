@@ -22,6 +22,10 @@ Use **Página Inicial → Colar → Colar fórmulas** ou pressione **Ctrl+Alt+V*
 
 Use **Página Inicial → Colar → Colar formatos** ou pressione **Ctrl+Alt+V**, **T** e **Enter** após copiar células no RUSTCEL. O comando aplica fontes, preenchimentos, bordas, alinhamentos e formatos numéricos dentro da mesma pasta de trabalho. Valores, fórmulas, regras de validação e regras de formatação condicional do destino são preservados.
 
+## Colar validação
+
+Copie as células e use **Página Inicial → Colar → Colar validação** ou **Ctrl+Alt+V → N → Enter**. Ao copiar uma única célula, a regra de lista suspensa se aplica a toda a seleção de destino. Ao copiar um bloco, as regras seguem as posições das células copiadas. As células de origem sem regra removem a validação na posição correspondente. Os dados, as fórmulas e a formatação do destino são preservados. Use **Ctrl+Z** para desfazer.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

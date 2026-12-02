@@ -362,6 +362,66 @@ fn replay_paste_formats() -> book::Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct ValidationPasteCase {
+    options: Vec<String>,
+    destination_inputs: [String; 2],
+}
+
+fn replay_paste_validation() -> book::Result<()> {
+    use book::{ListAlert, ListOrigin, ListSettings};
+
+    let case: ValidationPasteCase =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    let source = GridRange::between((1, 1), (1, 1));
+    let target = GridRange::between((3, 3), (4, 3));
+    book.edit_validation_list(
+        0,
+        source,
+        Some(ListSettings {
+            origin: ListOrigin::Values(case.options),
+            allow_blank: true,
+            show_dropdown: true,
+            alert: ListAlert::Stop,
+        }),
+    )?;
+    for (row, input) in [3, 4].into_iter().zip(case.destination_inputs) {
+        book.set_user_input(0, row, 3, input)?;
+    }
+    book.evaluate();
+    let before = [3, 4].map(|row| cell(&book, 0, row, 3));
+    let formula = book.get_cell_formula(0, 3, 3)?;
+    let copy = book.copy_grid(0, source)?;
+    let (edit, selection) = book.paste_validation(0, target, &copy)?;
+    let mut edit = edit.ok_or("Nenhuma regra de lista foi colada.")?;
+    let choices = |book: &book::Book, row| -> book::Result<Vec<_>> {
+        Ok(book
+            .list_choices(0, row, 3)?
+            .items
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect())
+    };
+    let lists = [choices(&book, 3)?, choices(&book, 4)?];
+    edit.swap(&mut book);
+    let restored = [3, 4]
+        .into_iter()
+        .all(|row| !book.has_list_choices(0, row, 3));
+    edit.swap(&mut book);
+    println!(
+        "{}",
+        json!({
+            "contents_preserved": [3, 4].map(|row| cell(&book, 0, row, 3)) == before
+                && book.get_cell_formula(0, 3, 3)? == formula,
+            "lists": lists,
+            "selected_range": [selection.top, selection.left, selection.bottom, selection.right],
+            "undo_redo": restored && [choices(&book, 3)?, choices(&book, 4)?] == lists,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1089,6 +1149,7 @@ fn run() -> book::Result<()> {
         Some("paste-values") => return replay_paste(false),
         Some("paste-formulas") => return replay_paste(true),
         Some("paste-formats") => return replay_paste_formats(),
+        Some("paste-validation") => return replay_paste_validation(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

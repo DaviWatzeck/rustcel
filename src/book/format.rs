@@ -324,13 +324,7 @@ impl Book {
         range: GridRange,
         patch: &FormatPatch,
     ) -> Result<StyleEdit> {
-        if !(1..=range.bottom).contains(&range.top)
-            || range.bottom > 1_048_576
-            || !(1..=range.right).contains(&range.left)
-            || range.right > 16_384
-        {
-            return Err("O intervalo ultrapassa os limites da planilha.".into());
-        }
+        range.validate()?;
         if patch
             .font_size
             .is_some_and(|size| !(6..=72).contains(&size))

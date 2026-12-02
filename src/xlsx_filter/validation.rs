@@ -205,16 +205,26 @@ impl DataValidations {
         next
     }
 
-    pub fn pasted(&self, destination: GridRange, source: Option<&Self>) -> Self {
+    pub fn pasted(
+        &self,
+        destination: GridRange,
+        source: Option<&Self>,
+        repeat_single_cell: bool,
+    ) -> Self {
         let mut next = self.without_area(destination);
         if let Some(source) = source {
             next.rules
                 .extend(source.rules.iter().cloned().map(|mut rule| {
-                    for area in &mut rule.areas {
-                        area.top += destination.top - 1;
-                        area.bottom += destination.top - 1;
-                        area.left += destination.left - 1;
-                        area.right += destination.left - 1;
+                    if repeat_single_cell {
+                        rule.areas.clear();
+                        rule.areas.push(destination);
+                    } else {
+                        for area in &mut rule.areas {
+                            area.top += destination.top - 1;
+                            area.bottom += destination.top - 1;
+                            area.left += destination.left - 1;
+                            area.right += destination.left - 1;
+                        }
                     }
                     rule
                 }));

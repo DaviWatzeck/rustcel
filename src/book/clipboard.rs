@@ -1,4 +1,7 @@
-use super::{Book, Result, StyleEdit, ValidationConfirmation, ValueEntry, format::GridStyles};
+use super::{
+    Book, ListValidationEdit, Result, StyleEdit, ValidationConfirmation, ValueEntry,
+    format::GridStyles,
+};
 use crate::xlsx_filter::DataValidations;
 use ironcalc::base::{
     expressions::{
@@ -61,6 +64,17 @@ impl GridRange {
 
     pub(crate) fn contains(self, row: i32, column: i32) -> bool {
         (self.top..=self.bottom).contains(&row) && (self.left..=self.right).contains(&column)
+    }
+
+    pub(super) fn validate(self) -> Result<()> {
+        if !(1..=self.bottom).contains(&self.top)
+            || self.bottom > MAX_ROW
+            || !(1..=self.right).contains(&self.left)
+            || self.right > MAX_COLUMN
+        {
+            return Err("O intervalo ultrapassa os limites da planilha.".into());
+        }
+        Ok(())
     }
 }
 
@@ -602,6 +616,34 @@ impl Book {
         Ok((edit, range))
     }
 
+    pub fn paste_validation(
+        &mut self,
+        sheet: u32,
+        selection: GridRange,
+        data: &ClipboardBlock,
+    ) -> Result<(Option<ListValidationEdit>, GridRange)> {
+        self.workbook.worksheet(sheet)?;
+        selection.validate()?;
+        let height = data.cells.len();
+        let width = data.cells[0].len();
+        let single = height == 1 && width == 1;
+        let destination = if single {
+            selection
+        } else {
+            GridRange::for_block((selection.top, selection.left), height, width)?
+        };
+        let current = self.data_validations.get(&sheet);
+        if data.validations.is_none() && current.is_none_or(|rules| !rules.overlaps(destination)) {
+            return Ok((None, destination));
+        }
+        let next = current.unwrap_or(&DataValidations::default()).pasted(
+            destination,
+            data.validations.as_ref(),
+            single,
+        );
+        Ok((ListValidationEdit::apply(self, sheet, next), destination))
+    }
+
     fn paste_copied_grid(
         &mut self,
         sheet: u32,
@@ -663,7 +705,7 @@ impl Book {
                 .get(&sheet)
                 .cloned()
                 .unwrap_or_default();
-            let updated = prior.pasted(range, data.validations.as_ref());
+            let updated = prior.pasted(range, data.validations.as_ref(), false);
             if updated != prior {
                 self.replace_block_rules(&mut edit, updated);
             }
@@ -1262,6 +1304,124 @@ mod tests {
             saved.get_cell_value_by_index(1, 4, 2).unwrap(),
             CellValue::String("0012".into())
         );
+    }
+
+    #[test]
+    fn validation_paste_repeats_one_rule_and_preserves_cells_after_reopening() {
+        use crate::book::{ListAlert, ListOrigin, ListSettings};
+        use ironcalc::base::cell::CellValue;
+
+        let mut book = crate::book::blank();
+        book.add_sheet("Destino").unwrap();
+        book.add_sheet("Opções").unwrap();
+        book.update_cell_with_text(2, 1, 1, "Pendente").unwrap();
+        book.update_cell_with_text(2, 2, 1, "Concluído").unwrap();
+        let source = GridRange::between((2, 2), (2, 2));
+        let target = GridRange::between((5, 3), (6, 4));
+        let surrounding = GridRange::between((4, 3), (7, 4));
+        let rule = ListSettings {
+            origin: ListOrigin::Reference("Opções!$A$1:$A$2".into()),
+            allow_blank: false,
+            show_dropdown: true,
+            alert: ListAlert::Warning,
+        };
+        let old = ListSettings {
+            origin: ListOrigin::Values(vec!["Anterior".into()]),
+            ..rule.clone()
+        };
+        book.edit_validation_list(0, source, Some(rule)).unwrap();
+        book.edit_validation_list(1, surrounding, Some(old))
+            .unwrap();
+        book.set_user_input(1, 5, 3, "=1/4".into()).unwrap();
+        book.update_cell_with_text(1, 6, 4, "Já preenchido")
+            .unwrap();
+        let mut style = book.get_style_for_cell(1, 5, 3).unwrap();
+        style.num_fmt = "0.0%".into();
+        book.set_cell_style(1, 5, 3, &style).unwrap();
+        book.evaluate();
+
+        let clipboard = book.copy_grid(0, source).unwrap();
+        let (edit, affected) = book.paste_validation(1, target, &clipboard).unwrap();
+        let mut edit = edit.unwrap();
+        assert_eq!(affected, target);
+        let options = |book: &Book, row, column| -> Vec<String> {
+            book.list_choices(1, row, column)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect()
+        };
+        assert_eq!(options(&book, 5, 3), ["Pendente", "Concluído"]);
+        assert_eq!(options(&book, 4, 3), ["Anterior"]);
+        edit.swap(&mut book);
+        assert_eq!(options(&book, 5, 3), ["Anterior"]);
+        edit.swap(&mut book);
+        assert_eq!(options(&book, 5, 3), ["Pendente", "Concluído"]);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("validacao-colada.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let (reopened, limitations) = crate::book::open(&path).unwrap();
+        assert!(limitations.is_empty(), "{limitations:?}");
+        assert!(reopened.list_settings(1, target) == book.list_settings(1, target));
+        for (row, column) in [(5, 3), (5, 4), (6, 3), (6, 4)] {
+            assert_eq!(options(&reopened, row, column), ["Pendente", "Concluído"]);
+        }
+        assert_eq!(options(&reopened, 7, 4), ["Anterior"]);
+        assert_eq!(
+            reopened.get_cell_formula(1, 5, 3).unwrap().as_deref(),
+            Some("=1/4")
+        );
+        assert_eq!(
+            reopened.get_style_for_cell(1, 5, 3).unwrap().num_fmt,
+            "0.0%"
+        );
+        assert_eq!(
+            reopened.get_cell_value_by_index(1, 6, 4).unwrap(),
+            CellValue::String("Já preenchido".into())
+        );
+    }
+
+    #[test]
+    fn validation_paste_maps_rules_and_clears_only_unruled_positions() {
+        use crate::book::{ListAlert, ListOrigin, ListSettings};
+
+        let mut book = crate::book::blank();
+        let list = |label: &str| ListSettings {
+            origin: ListOrigin::Values(vec![label.into()]),
+            allow_blank: true,
+            show_dropdown: true,
+            alert: ListAlert::Stop,
+        };
+        for (row, label) in [(1, "Primeiro"), (3, "Último")] {
+            book.edit_validation_list(0, GridRange::between((row, 1), (row, 1)), Some(list(label)))
+                .unwrap();
+        }
+        book.edit_validation_list(
+            0,
+            GridRange::between((5, 4), (8, 4)),
+            Some(list("Anterior")),
+        )
+        .unwrap();
+        let copy = book
+            .copy_grid(0, GridRange::between((1, 1), (3, 1)))
+            .unwrap();
+        let (edit, affected) = book
+            .paste_validation(0, GridRange::between((5, 4), (5, 4)), &copy)
+            .unwrap();
+        let mut edit = edit.unwrap();
+        assert_eq!(affected, GridRange::between((5, 4), (7, 4)));
+        assert_eq!(book.list_choices(0, 5, 4).unwrap().items[0].0, "Primeiro");
+        assert!(!book.has_list_choices(0, 6, 4));
+        assert_eq!(book.list_choices(0, 7, 4).unwrap().items[0].0, "Último");
+        assert_eq!(book.list_choices(0, 8, 4).unwrap().items[0].0, "Anterior");
+        edit.swap(&mut book);
+        assert_eq!(book.list_choices(0, 6, 4).unwrap().items[0].0, "Anterior");
+
+        let beyond_sheet = GridRange::between((MAX_ROW - 1, MAX_COLUMN), (MAX_ROW - 1, MAX_COLUMN));
+        assert!(book.paste_validation(0, beyond_sheet, &copy).is_err());
+        assert_eq!(book.list_choices(0, 5, 4).unwrap().items[0].0, "Anterior");
     }
 
     #[test]
