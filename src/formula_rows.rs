@@ -763,7 +763,7 @@ impl FormulaEdits {
                     continue;
                 }
                 let f = cell.get_formula().ok_or(
-                    "A edição de linhas e colunas exige fórmulas escalares ou de Tabela de Dados.",
+                    "A edição de linhas e colunas exige fórmulas escalares, sem matrizes.",
                 )?;
                 let (original, _) = templates
                     .and_then(|formulas| formulas.get(f as usize))
@@ -774,8 +774,9 @@ impl FormulaEdits {
                     column: destination.1,
                 };
                 let body = if let Cell::ArrayFormula { .. } = cell {
-                    let table = DataTableDefinition::from_formula(original)
-                        .ok_or("A edição de linhas e colunas exige fórmulas escalares ou de Tabela de Dados.")?;
+                    let table = DataTableDefinition::from_formula(original).ok_or(
+                        "A edição de linhas e colunas exige fórmulas escalares, sem matrizes.",
+                    )?;
                     let map = |input| match input {
                         DataTableInput::Cell(r, c) => transform
                             .map_cell(sheet, r, c)
