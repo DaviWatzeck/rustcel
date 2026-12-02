@@ -399,14 +399,35 @@ enum PasteChoice {
     Link,
 }
 
+impl PasteChoice {
+    fn arithmetic_content(self) -> Option<book::PasteContent> {
+        use book::PasteContent;
+        Some(match self {
+            Self::All => PasteContent::All,
+            Self::Values => PasteContent::Values,
+            Self::Formulas => PasteContent::Formulas,
+            Self::ValuesAndNumberFormats => PasteContent::ValuesAndNumberFormats,
+            Self::FormulasAndNumberFormats => PasteContent::FormulasAndNumberFormats,
+            _ => return None,
+        })
+    }
+}
+
 enum PasteSource {
     Text(String),
     Cells(Arc<ClipboardBlock>, PasteChoice, book::PasteOptions),
+    Arithmetic(
+        Arc<ClipboardBlock>,
+        book::PasteContent,
+        book::PasteOptions,
+        book::PasteOperation,
+    ),
 }
 
 struct PasteSpecial {
     choice: PasteChoice,
     options: book::PasteOptions,
+    operation: Option<book::PasteOperation>,
 }
 
 struct FilterPane {
@@ -2445,6 +2466,7 @@ impl App {
             self.paste_special = Some(PasteSpecial {
                 choice: PasteChoice::All,
                 options: book::PasteOptions::default(),
+                operation: None,
             });
         } else {
             self.status = "Copie células no RUSTCEL para usar Colar especial.".into();
@@ -2452,7 +2474,7 @@ impl App {
     }
 
     fn paste_copied_cells(&mut self, ctx: &egui::Context, choice: PasteChoice) {
-        self.paste_copied_cells_with(ctx, choice, book::PasteOptions::default());
+        self.paste_copied_cells_with(ctx, choice, book::PasteOptions::default(), None);
     }
 
     fn paste_copied_cells_with(
@@ -2460,16 +2482,28 @@ impl App {
         ctx: &egui::Context,
         choice: PasteChoice,
         options: book::PasteOptions,
+        operation: Option<book::PasteOperation>,
     ) {
         if let Some(block) = self.current_clipboard_block().cloned() {
-            self.start_paste(ctx, PasteSource::Cells(block, choice, options));
+            let source = match (choice.arithmetic_content(), operation) {
+                (Some(content), Some(operation)) => {
+                    PasteSource::Arithmetic(block, content, options, operation)
+                }
+                _ => PasteSource::Cells(block, choice, options),
+            };
+            self.start_paste(ctx, source);
         } else {
             self.status = "Copie células no RUSTCEL para usar Colar especial.".into();
         }
     }
 
     fn show_paste_special(&mut self, ctx: &egui::Context) {
-        let Some(PasteSpecial { choice, options }) = &mut self.paste_special else {
+        let Some(PasteSpecial {
+            choice,
+            options,
+            operation,
+        }) = &mut self.paste_special
+        else {
             return;
         };
         let modal = egui::Modal::new("paste_special".into()).show(ctx, |ui| {
@@ -2515,6 +2549,22 @@ impl App {
             )
             .on_hover_text("Colar os resultados calculados e os formatos numéricos · U");
             ui.separator();
+            ui.add_enabled_ui(choice.arithmetic_content().is_some(), |ui| {
+                ui.label("Operação");
+                ui.horizontal_wrapped(|ui| {
+                    use book::PasteOperation;
+                    for (value, label) in [
+                        (None, "Nenhuma"),
+                        (Some(PasteOperation::Add), "Somar"),
+                        (Some(PasteOperation::Subtract), "Subtrair"),
+                        (Some(PasteOperation::Multiply), "Multiplicar"),
+                        (Some(PasteOperation::Divide), "Dividir"),
+                    ] {
+                        ui.radio_value(operation, value, label);
+                    }
+                });
+            });
+            ui.separator();
             ui.add_enabled(
                 *choice != PasteChoice::ColumnWidths,
                 egui::Checkbox::new(&mut options.skip_blanks, "Ignorar em branco"),
@@ -2540,7 +2590,7 @@ impl App {
             self.paste_copied_cells(ctx, PasteChoice::Link);
         } else if modal.inner.0 {
             let options = self.paste_special.take().unwrap();
-            self.paste_copied_cells_with(ctx, options.choice, options.options);
+            self.paste_copied_cells_with(ctx, options.choice, options.options, options.operation);
         }
     }
 
@@ -2600,6 +2650,10 @@ impl App {
                         message,
                     )
                 }
+                PasteSource::Arithmetic(block, content, options, operation) => (
+                    model.paste_arithmetic(sheet, range, &block, content, options, operation),
+                    "Operação de colagem aplicada",
+                ),
                 PasteSource::Text(text) => {
                     (model.paste_text(sheet, origin, &text), "Seleção colada")
                 }
@@ -9686,6 +9740,43 @@ mod tests {
     }
 
     #[test]
+    fn paste_arithmetic_applies_to_the_selected_range_in_one_history_entry() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        book.update_cell_with_number(0, 1, 1, 2.).unwrap();
+        book.paste_text(0, (5, 4), "10\t12\n14\t16").unwrap();
+        let block = book
+            .copy_grid(0, GridRange::between((1, 1), (1, 1)))
+            .unwrap();
+        app.load(book, "Operação".into());
+        app.go_to("D5:E6").unwrap();
+        let selection = app.selection();
+        app.start_paste(
+            &ctx,
+            PasteSource::Arithmetic(
+                Arc::new(block),
+                book::PasteContent::Values,
+                book::PasteOptions::default(),
+                book::PasteOperation::Subtract,
+            ),
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.selection(), selection);
+        let corners = |app: &App| {
+            let book = app.model.as_ref().unwrap();
+            [(5, 4), (6, 5)].map(|(row, col)| book.get_formatted_cell_value(0, row, col).unwrap())
+        };
+        assert_eq!(corners(&app), ["8", "14"]);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(corners(&app), ["10", "16"]);
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(corners(&app), ["8", "14"]);
+    }
+
+    #[test]
     fn paste_special_shortcuts_select_modes_and_escape_keeps_the_selection() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
@@ -9695,6 +9786,7 @@ mod tests {
         app.paste_special = Some(PasteSpecial {
             choice: PasteChoice::All,
             options: book::PasteOptions::default(),
+            operation: None,
         });
         let choice = |app: &App| app.paste_special.as_ref().map(|options| options.choice);
         frame(&mut app, &ctx, vec![]);
@@ -9712,6 +9804,13 @@ mod tests {
         let transpose = visible_label(&current, "Transpor").unwrap();
         click_position(&mut app, &ctx, transpose, egui::PointerButton::Primary);
         assert!(app.paste_special.as_ref().unwrap().options.transpose);
+        let current = frame(&mut app, &ctx, vec![]);
+        let multiply = visible_label(&current, "Multiplicar").unwrap();
+        click_position(&mut app, &ctx, multiply, egui::PointerButton::Primary);
+        assert_eq!(
+            app.paste_special.as_ref().unwrap().operation,
+            Some(book::PasteOperation::Multiply)
+        );
         let dialog = frame(
             &mut app,
             &ctx,

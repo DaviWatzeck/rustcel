@@ -289,6 +289,40 @@ impl DataValidations {
         next
     }
 
+    pub fn tiled(&self, height: i32, width: i32, rows: i32, columns: i32) -> Self {
+        let mut next = self.clone();
+        for rule in &mut next.rules {
+            rule.areas = rule
+                .areas
+                .iter()
+                .flat_map(|area| {
+                    let mut area = *area;
+                    let vertical = if area.top == 1 && area.bottom == height {
+                        area.bottom = height * rows;
+                        1
+                    } else {
+                        rows
+                    };
+                    let horizontal = if area.left == 1 && area.right == width {
+                        area.right = width * columns;
+                        1
+                    } else {
+                        columns
+                    };
+                    (0..vertical).flat_map(move |row| {
+                        (0..horizontal).map(move |column| GridRange {
+                            top: area.top + row * height,
+                            bottom: area.bottom + row * height,
+                            left: area.left + column * width,
+                            right: area.right + column * width,
+                        })
+                    })
+                })
+                .collect();
+        }
+        next
+    }
+
     pub fn filled(
         &self,
         source: GridRange,

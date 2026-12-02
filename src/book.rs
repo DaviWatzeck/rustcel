@@ -52,7 +52,7 @@ mod totals;
 mod validation;
 pub use crate::xlsx_filter::SheetPosition;
 pub use clipboard::{
-    BlockEdit, ClipboardBlock, FillDirection, GridRange, PasteContent, PasteOptions,
+    BlockEdit, ClipboardBlock, FillDirection, GridRange, PasteContent, PasteOperation, PasteOptions,
 };
 pub use clipboard::{MergeAction, MergeEdit, MergeOutcome};
 pub use clipboard::{TextColumnsPlan, TextSplit};

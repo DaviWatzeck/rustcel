@@ -21,11 +21,13 @@ use std::{
 };
 
 mod append;
+mod arithmetic;
 mod fill;
 mod merging;
 mod text_columns;
 mod width;
 use append::{TableAppend, TableExtent, TableRowShift};
+pub use arithmetic::PasteOperation;
 pub use fill::FillDirection;
 pub use merging::{MergeAction, MergeEdit, MergeOutcome};
 pub use text_columns::{TextColumnsPlan, TextSplit};
@@ -350,6 +352,7 @@ enum WriteValue<'a> {
     TableHeading(String),
     Copied(&'a RichCell, CopyStyle),
     CopiedValue(&'a RichCell, CopyStyle),
+    Arithmetic(arithmetic::ArithmeticWrite<'a>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1351,6 +1354,7 @@ impl Book {
             self.rebuild_table_parser();
         }
         let mut number_formats = HashMap::new();
+        let mut unquoted_formats = HashMap::new();
         for (row, column, value) in writes {
             let result = (|| -> Result<()> {
                 let worksheet = self.workbook.worksheet(sheet)?;
@@ -1394,7 +1398,15 @@ impl Book {
                             number_format_source,
                             ..
                         },
-                    ) => *number_format_source,
+                    )
+                    | WriteValue::Arithmetic(arithmetic::ArithmeticWrite {
+                        formatting:
+                            CopyStyle::Destination {
+                                number_format_source,
+                                ..
+                            },
+                        ..
+                    }) => *number_format_source,
                     _ => None,
                 };
                 if let Some(heading) = widths
@@ -1560,6 +1572,23 @@ impl Book {
                             appended.prepare_input(self, sheet, row, column)?;
                         }
                         self.write_copied_value(sheet, row, column, source, formatting)?;
+                        self.mark_table_data(table);
+                    }
+                    WriteValue::Arithmetic(update) => {
+                        let table = self.table_destination(sheet, row, column, true)?;
+                        let target = edit
+                            .cells
+                            .last()
+                            .and_then(|entry| entry.previous.cell.as_ref());
+                        self.write_arithmetic(
+                            sheet,
+                            location,
+                            target,
+                            update,
+                            language,
+                            locale,
+                            &mut unquoted_formats,
+                        )?;
                         self.mark_table_data(table);
                     }
                 }

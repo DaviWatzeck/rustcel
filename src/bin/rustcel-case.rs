@@ -655,6 +655,54 @@ fn replay_paste_transposed() -> book::Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct PasteArithmeticCase {
+    operand: f64,
+    destination: [f64; 2],
+}
+
+fn replay_paste_arithmetic() -> book::Result<()> {
+    use book::{PasteContent, PasteOperation, PasteOptions};
+    let case: PasteArithmeticCase =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.update_cell_with_number(0, 1, 1, case.operand)?;
+    for (row, value) in (4..=5).zip(case.destination) {
+        book.update_cell_with_number(0, row, 3, value)?;
+    }
+    let copy = book.copy_grid(0, GridRange::between((1, 1), (1, 1)))?;
+    let area = GridRange::between((4, 3), (5, 3));
+    let values = |book: &book::Book| [4, 5].map(|row| cell(book, 0, row, 3));
+    let original = values(&book);
+    let mut scenario = serde_json::Map::new();
+    let mut undo_redo = true;
+    for (label, operation) in [
+        ("add", PasteOperation::Add),
+        ("subtract", PasteOperation::Subtract),
+        ("multiply", PasteOperation::Multiply),
+        ("divide", PasteOperation::Divide),
+    ] {
+        let (mut edit, _) = book.paste_arithmetic(
+            0,
+            area,
+            &copy,
+            PasteContent::Values,
+            PasteOptions::default(),
+            operation,
+        )?;
+        let result = values(&book);
+        edit.swap(&mut book);
+        let undo = values(&book) == original;
+        edit.swap(&mut book);
+        undo_redo &= undo && values(&book) == result;
+        edit.swap(&mut book);
+        scenario.insert(label.into(), json!(result));
+    }
+    scenario.insert("undo_redo".into(), json!(undo_redo));
+    println!("{}", Value::Object(scenario));
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1388,6 +1436,7 @@ fn run() -> book::Result<()> {
         Some("paste-number-formats") => return replay_paste_number_formats(),
         Some("paste-skip-blanks") => return replay_paste_skip_blanks(),
         Some("paste-transposed") => return replay_paste_transposed(),
+        Some("paste-arithmetic") => return replay_paste_arithmetic(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

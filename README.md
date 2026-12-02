@@ -30,6 +30,12 @@ Marque **Ignorar em branco** no diálogo **Colar especial** para preservar as po
 
 Copie uma faixa no RUSTCEL e use **Página Inicial → Colar → Transpor**, ou marque **Transpor** em **Colar especial**. A faixa de destino começa na célula selecionada e troca a ordem dos eixos da origem. O comando pode combinar transposição com **Ignorar em branco**, formatos e validações. As fórmulas escalares seguem as regras normais de referências relativas e absolutas na nova posição. No modo **Tudo**, os resultados matriciais são colados como valores com o estilo da origem.
 
+## Operações em Colar especial
+
+Copie um número ou uma faixa, selecione o destino e abra **Ctrl+Alt+V**. Escolha **Somar**, **Subtrair**, **Multiplicar** ou **Dividir**. Um único operando copiado é aplicado à seleção inteira. Um bloco também se repete quando suas dimensões cabem um número inteiro de vezes na seleção. Copiar 2 e escolher **Subtrair** sobre 10 produz 8.
+
+Em **Valores**, os resultados viram valores fixos e mantêm os formatos do destino. Os modos de fórmulas combinam expressões escalares e ajustam as referências relativas da origem. **Ignorar em branco** e **Transpor** podem ser usadas com as operações. Uma divisão por zero gera um erro de célula. Use **Ctrl+Z** para desfazer a alteração inteira.
+
 ## Colar formatos
 
 Use **Página Inicial → Colar → Colar formatos** ou pressione **Ctrl+Alt+V**, **T** e **Enter** após copiar células no RUSTCEL. O comando aplica fontes, preenchimentos, bordas, alinhamentos e formatos numéricos dentro da mesma pasta de trabalho. Valores, fórmulas, regras de validação e regras de formatação condicional do destino são preservados.

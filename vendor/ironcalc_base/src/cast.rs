@@ -58,7 +58,8 @@ pub(crate) fn array_node_to_string(node: &ArrayNode) -> Result<String, Error> {
 }
 
 impl<'a> Model<'a> {
-    pub(crate) fn cast_number(&self, s: &str) -> Option<f64> {
+    /// Converts text using the same numeric coercion as spreadsheet formulas.
+    pub fn cast_number(&self, s: &str) -> Option<f64> {
         match parse_finite_number(s.trim()) {
             Some(f) => Some(f),
             None => {
