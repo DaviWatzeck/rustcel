@@ -318,6 +318,22 @@ impl Book {
 mod tests {
     use super::*;
     use crate::book::{blank, open, save};
+    use ironcalc::base::{Function, language::get_language, locale::get_locale};
+
+    fn formula(book: &Book, function: Function, args: &[&str]) -> String {
+        let language = get_language(&book.get_language()).unwrap();
+        let locale = get_locale(&book.get_locale()).unwrap();
+        let separator = if locale.numbers.symbols.decimal == "." {
+            ","
+        } else {
+            ";"
+        };
+        format!(
+            "={}({})",
+            function.to_localized_name(language),
+            args.join(separator)
+        )
+    }
 
     fn request(target: f64) -> GoalSeekRequest {
         GoalSeekRequest {
@@ -393,8 +409,9 @@ mod tests {
         assert_eq!(GoalSeekRequest::parse_target("1,5%").unwrap(), 0.015);
         assert!(GoalSeekRequest::parse_target("1e500").is_err());
         let mut book = blank();
-        book.paste_text(0, (1, 2), "100000\n180\n\n=PMT(B3/12,B2,B1)")
-            .unwrap();
+        book.paste_text(0, (1, 2), "100000\n180").unwrap();
+        let payment = formula(&book, Function::Pmt, &["B3/12", "B2", "B1"]);
+        book.update_cell_with_formula(0, 4, 2, payment).unwrap();
         let request = GoalSeekRequest {
             sheet: 0,
             formula: (4, 2),
@@ -428,7 +445,9 @@ mod tests {
     #[test]
     fn distinguishes_an_approximation_no_change_and_invalid_input_cells() {
         let mut book = blank();
-        book.paste_text(0, (1, 1), "1\t\t=MIN(A1,10)").unwrap();
+        book.paste_text(0, (1, 1), "1").unwrap();
+        let minimum = formula(&book, Function::Min, &["A1", "10"]);
+        book.update_cell_with_formula(0, 1, 3, minimum).unwrap();
         let estimate = book.plan_goal_seek(request(20.)).unwrap().estimate.unwrap();
         assert_eq!(estimate.output, 10.);
         assert!(!estimate.reached);
