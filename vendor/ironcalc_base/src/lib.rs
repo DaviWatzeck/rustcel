@@ -55,6 +55,7 @@ mod constants;
 mod cut_paste;
 mod data_table;
 mod evaluation;
+mod formula_audit;
 mod functions;
 mod implicit_intersection;
 pub mod links;

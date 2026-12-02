@@ -122,6 +122,14 @@ Selecione o bloco com os valores de teste, as fórmulas e a área de resultados.
 
 Informe as células de entrada e clique em **Calcular tabela**. A Tabela de Dados compara os resultados sem substituir as entradas originais. O cálculo é atualizado quando a pasta é recalculada, e o XLSX conserva a fórmula nativa da tabela. Selecione um resultado para reabrir o diálogo e editar ou remover a tabela inteira. Use **Ctrl+Z** para desfazer.
 
+## Auditoria de fórmulas
+
+Selecione uma célula e abra **Fórmulas → Auditoria de fórmulas**. **Rastrear precedentes** aponta para a fórmula a partir das células que ela usa. **Rastrear dependentes** parte da célula ativa e aponta para as fórmulas que a usam. Clique novamente no mesmo comando para avançar um nível.
+
+Use o ícone de planilha na grade ou **Referências rastreadas…** para ir a uma célula ou faixa, inclusive em outra aba. **Remover setas** limpa todos os vínculos ou remove um nível de uma direção. Alterações na pasta limpam o rastreamento da tela.
+
+O rastreamento cobre endereços, intervalos, nomes que apontam para intervalos, referências de tabelas e fórmulas despejadas. Quando a fórmula calcula um endereço com **INDIRETO** ou **DESLOC**, o RUSTCEL avisa que a lista pode ser parcial. Cada nível mostra até 512 vínculos.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

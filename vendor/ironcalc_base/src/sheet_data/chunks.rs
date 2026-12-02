@@ -230,7 +230,8 @@ impl SheetData {
         })
     }
 
-    pub(crate) fn cells_in_rectangle(
+    /// The stored cells inside the inclusive rectangle, in worksheet order.
+    pub fn cells_in_rectangle(
         &self,
         first_row: i32,
         first_column: i32,

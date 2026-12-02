@@ -8,6 +8,7 @@ mod duplicates_ui;
 mod filter_ui;
 mod find_ui;
 mod format_ui;
+mod formula_audit_ui;
 mod formula_names_ui;
 mod go_to;
 mod goal_seek_ui;
@@ -109,6 +110,7 @@ enum Finished {
     GoalApplied(Book, book::Result<(BlockEdit, GridRange)>),
     DataTablePrepared(Book, book::Result<book::DataTablePlan>),
     DataTableChanged(Book, book::Result<(BlockEdit, GridRange)>, &'static str),
+    FormulaAudited(Book, book::FormulaAudit, book::AuditStep),
     ScenarioChanged(Book, book::Result<book::ScenarioEdit>, &'static str),
     ScenarioSummary(Book, book::Result<TabEdit>, u32),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
@@ -705,6 +707,7 @@ struct App {
     consolidate_dialog: Option<consolidate_ui::Dialog>,
     goal_seek_dialog: Option<goal_seek_ui::Dialog>,
     data_table_dialog: Option<data_table_ui::Dialog>,
+    formula_audit: formula_audit_ui::AuditView,
     scenarios_dialog: Option<scenarios_ui::Dialog>,
     duplicates_dialog: Option<DuplicatesDialog>,
     series_dialog: Option<SeriesDialog>,
@@ -854,6 +857,7 @@ impl App {
             consolidate_dialog: None,
             goal_seek_dialog: None,
             data_table_dialog: None,
+            formula_audit: formula_audit_ui::AuditView::default(),
             scenarios_dialog: None,
             duplicates_dialog: None,
             series_dialog: None,
@@ -1185,6 +1189,10 @@ impl App {
                         }
                     }
                 }
+            }
+            Finished::FormulaAudited(model, trace, step) => {
+                self.model = Some(model);
+                self.finish_formula_audit(trace, step);
             }
             Finished::ScenarioChanged(model, result, status) => {
                 let selected = model.selected_scenario(self.sheet);
@@ -1885,6 +1893,7 @@ impl App {
         self.consolidate_dialog = None;
         self.goal_seek_dialog = None;
         self.data_table_dialog = None;
+        self.formula_audit = formula_audit_ui::AuditView::default();
         self.scenarios_dialog = None;
         self.duplicates_dialog = None;
         self.series_dialog = None;
@@ -6182,6 +6191,7 @@ impl App {
 impl App {
     fn update_view(&mut self, ctx: &egui::Context) {
         self.receive(ctx);
+        self.formula_audit.sync(self.history.current);
         if self.header_resize.is_some()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
         {
@@ -7029,6 +7039,8 @@ impl App {
                     area = area.vertical_scroll_offset((pos * zoom - frozen_height).max(0.));
                 }
                 let sheet = self.sheet;
+                let draw_audit = self.formula_audit.visible_at(self.history.current) && !editing;
+                let mut audit_rows = Vec::new();
                 let formula_reference = self
                     .cell_editor
                     .as_ref()
@@ -7054,6 +7066,16 @@ impl App {
                 let mut render_row = |ui: &mut egui::Ui, index: usize, merges: &VisibleMerges| {
                     let row = self.row_at(index);
                     let height = self.row_heights.height(index, ROW) * zoom;
+                    if draw_audit {
+                        let top = ui.cursor().min.y;
+                        let visible = egui::Rangef::new(
+                            top.max(ui.clip_rect().top()),
+                            (top + height).min(ui.clip_rect().bottom()),
+                        );
+                        if visible.min < visible.max {
+                            audit_rows.push((row, visible));
+                        }
+                    }
                     let inherited = self.row_styles.get(&row).copied();
                     ui.allocate_ui_with_layout(
                         Vec2::new(ui.available_width(), height),
@@ -7472,6 +7494,14 @@ impl App {
                         Stroke::new(1.5_f32, ACCENT),
                     );
                 }
+                if draw_audit {
+                    let clip = egui::Rect::from_min_max(
+                        grid_origin + Vec2::new(row_header_width, header_size.y),
+                        body.inner_rect.right_bottom(),
+                    );
+                    self.formula_audit
+                        .draw(ui, sheet, clip, &audit_rows, &column_bounds);
+                }
                 if let Some(drag) = header_resize {
                     self.header_resize = Some(drag);
                 }
@@ -7666,6 +7696,7 @@ impl App {
         self.show_find_dialog(ctx);
         self.show_names(ctx);
         self.show_formula_names(ctx);
+        self.show_formula_audit(ctx);
         self.show_selection_names(ctx);
         self.show_go_to_dialog(ctx);
         self.show_table_dialog(ctx);
@@ -10012,6 +10043,55 @@ mod tests {
             egui::PointerButton::Primary,
         );
         assert!(app.format_dialog.is_some());
+    }
+
+    #[test]
+    fn formula_audit_ribbon_draws_arrows_navigates_and_clears_on_edit() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.add_sheet("Resumo").unwrap();
+        book.paste_text(0, (1, 1), "4\t=A1*2").unwrap();
+        book.paste_text(1, (1, 1), "=Planilha1!B1").unwrap();
+        app.load(book, "Auditoria".into());
+        app.select_cell((1, 1), false);
+        app.commands = Commands::Formulas;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        click(&mut app, "Rastrear dependentes");
+        finish_job(&mut app, &ctx);
+        assert!(app.status.ends_with("Nível 1"));
+        let painted = frame(&mut app, &ctx, vec![]);
+        assert!(
+            painted.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Circle(circle)
+                if circle.fill == Color32::from_rgb(42, 100, 173))
+            }),
+            "expected a blue origin marker in the grid"
+        );
+        click(&mut app, "Rastrear dependentes");
+        finish_job(&mut app, &ctx);
+        assert!(app.status.ends_with("Nível 2"));
+        click(&mut app, "Remover setas");
+        click(&mut app, "Remover setas dependentes");
+        click(&mut app, "Rastrear dependentes");
+        finish_job(&mut app, &ctx);
+        assert!(app.status.ends_with("Nível 2"));
+        assert!(!app.history.is_dirty());
+        click(&mut app, "Referências rastreadas…");
+        click(&mut app, "Resumo!A1");
+        assert_eq!((app.sheet, app.active), (1, (1, 1)));
+        click(&mut app, "Rastrear precedentes");
+        finish_job(&mut app, &ctx);
+        assert!(app.formula_audit.visible_at(app.history.current));
+        app.edit_cell("12".into());
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.formula_audit.visible_at(app.history.current));
     }
 
     #[test]

@@ -51,7 +51,7 @@ use width::{TableWidth, TableWidthEdit};
 const MAX_ROW: i32 = 1_048_576;
 const MAX_COLUMN: i32 = 16_384;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GridRange {
     pub top: i32,
     pub left: i32,

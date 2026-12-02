@@ -293,6 +293,9 @@ pub(super) enum Icon {
     Delete,
     Function,
     Formula,
+    TraceIn,
+    TraceOut,
+    TraceRemove,
     Names,
     Filter,
     Filtered,
@@ -1022,6 +1025,35 @@ fn paint_icon_sized(
             if matches!(icon, Icon::ClearFilter) {
                 line(&[(-6., -6.), (6., 6.)]);
             }
+        }
+        Icon::TraceIn | Icon::TraceOut => {
+            let direction = if matches!(icon, Icon::TraceIn) {
+                1.
+            } else {
+                -1.
+            };
+            line(&[
+                (2. * direction, -5.),
+                (6. * direction, -5.),
+                (6. * direction, 5.),
+                (2. * direction, 5.),
+                (2. * direction, 3.),
+            ]);
+            line(&[
+                (-6. * direction, 2.),
+                (-4. * direction, -1.),
+                (4. * direction, -1.),
+            ]);
+            line(&[
+                (1. * direction, -4.),
+                (4. * direction, -1.),
+                (1. * direction, 2.),
+            ]);
+        }
+        Icon::TraceRemove => {
+            line(&[(-6., 3.), (-2., -2.), (6., -2.), (3., -5.)]);
+            line(&[(3., 0.), (7., 5.)]);
+            line(&[(7., 0.), (3., 5.)]);
         }
         Icon::GoTo => line(&[(-6., -1.), (6., -5.), (2., 6.), (0., 1.), (-6., -1.)]),
         Icon::Rows | Icon::Columns | Icon::Totals => {
@@ -3444,6 +3476,68 @@ impl App {
                     self.open_formula_names(ctx);
                 }
             });
+        });
+        ribbon_group(ui, "Auditoria de fórmulas", 187., None, |ui| {
+            use rustcel::book::AuditDirection;
+            let height = if ui.ctx().content_rect().width() < 900. {
+                13.
+            } else {
+                16.
+            };
+            ui.spacing_mut().item_spacing.y = 0.;
+            ui.spacing_mut().interact_size.y = height;
+            ui.spacing_mut().button_padding.y = 0.;
+            for (icon, label, direction) in [
+                (
+                    Icon::TraceIn,
+                    "Rastrear precedentes",
+                    AuditDirection::Precedents,
+                ),
+                (
+                    Icon::TraceOut,
+                    "Rastrear dependentes",
+                    AuditDirection::Dependents,
+                ),
+            ] {
+                if ribbon_action_row_at_height(ui, enabled, icon, label, false, height).clicked() {
+                    self.trace_formula(ctx, direction);
+                }
+            }
+            let available = enabled && self.formula_audit.visible_at(self.history.current);
+            let remove = ribbon_action_row_at_height(
+                ui,
+                available,
+                Icon::TraceRemove,
+                "Remover setas",
+                true,
+                height,
+            );
+            egui::Popup::menu(&remove).show(|ui| {
+                if ui.button("Remover todas as setas").clicked() {
+                    self.formula_audit.remove(None);
+                    ui.close();
+                }
+                if ui.button("Remover setas precedentes").clicked() {
+                    self.formula_audit.remove(Some(AuditDirection::Precedents));
+                    ui.close();
+                }
+                if ui.button("Remover setas dependentes").clicked() {
+                    self.formula_audit.remove(Some(AuditDirection::Dependents));
+                    ui.close();
+                }
+            });
+            if ribbon_action_row_at_height(
+                ui,
+                available,
+                Icon::GoTo,
+                "Referências rastreadas…",
+                false,
+                height,
+            )
+            .clicked()
+            {
+                self.formula_audit.open_links();
+            }
         });
         ribbon_group(ui, "Edição de fórmulas", 211., Some(178.), |ui| {
             if ribbon_tile(ui, editable, Icon::Formula, "Editar fórmula", ACCENT)

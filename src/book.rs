@@ -43,6 +43,7 @@ mod conditional;
 mod dimensions;
 mod duplicates;
 mod format;
+mod formula_audit;
 mod names;
 mod navigation;
 mod search;
@@ -72,6 +73,7 @@ pub use conditional::{ConditionalEdit, HighlightCondition, HighlightRule, ValueR
 pub use dimensions::{Dimension, DimensionEdit};
 pub use duplicates::DuplicateRemoval;
 pub use format::{CellBorders, DecimalPlaces, FormatPatch, NumberFormat, NumberPreset, StyleEdit};
+pub use formula_audit::{AuditArea, AuditDirection, AuditEdge, AuditStep, FormulaAudit};
 pub use names::{
     DefinedNameEdit, NameChange, NameEdges, NamesFromSelection, absolute_name_reference,
     is_name_identifier, is_user_defined_name,

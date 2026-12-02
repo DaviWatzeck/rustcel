@@ -1336,6 +1336,67 @@ fn replay_data_table() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_formula_audit() -> book::Result<()> {
+    use book::{AuditDirection, FormulaAudit};
+    let base: i32 =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.add_sheet("Resumo")?;
+    book.paste_text(0, (2, 1), &format!("{base}\t=A2*2\t=SUM(A2:B2)"))?;
+    book.paste_text(1, (1, 1), "=Planilha1!C2*3")?;
+    let mut precedents = FormulaAudit::new(
+        SearchAddress {
+            sheet: 1,
+            row: 1,
+            column: 1,
+        },
+        AuditDirection::Precedents,
+    );
+    let mut dependents = FormulaAudit::new(
+        SearchAddress {
+            sheet: 0,
+            row: 2,
+            column: 2,
+        },
+        AuditDirection::Dependents,
+    );
+    let collect = |trace: &FormulaAudit| {
+        trace
+            .levels()
+            .iter()
+            .map(|level| {
+                level
+                    .iter()
+                    .map(|edge| {
+                        let area = edge.precedent.range;
+                        let target = edge.dependent;
+                        json!([
+                            [
+                                edge.precedent.sheet as i32,
+                                area.top,
+                                area.left,
+                                area.bottom,
+                                area.right
+                            ],
+                            [target.sheet as i32, target.row, target.column]
+                        ])
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..4 {
+        precedents.advance(&book);
+        dependents.advance(&book);
+    }
+    println!(
+        "{}",
+        json!({"precedents": collect(&precedents), "dependents": collect(&dependents),
+        "result": cell(&book, 1, 1, 1)})
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2086,6 +2147,7 @@ fn run() -> book::Result<()> {
         Some("goal-seek") => return replay_goal_seek(),
         Some("scenarios") => return replay_scenarios(),
         Some("data-table") => return replay_data_table(),
+        Some("formula-audit") => return replay_formula_audit(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {
