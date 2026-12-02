@@ -104,6 +104,14 @@ pub(crate) fn resolve_color(color: &Color, theme: &Theme, fallback: Color32) -> 
 }
 
 #[derive(Clone)]
+struct DiagonalStroke {
+    stroke: Stroke,
+    dotted: bool,
+    up: bool,
+    down: bool,
+}
+
+#[derive(Clone)]
 pub(crate) struct CellAppearance {
     fill: Color32,
     has_fill: bool,
@@ -114,6 +122,7 @@ pub(crate) struct CellAppearance {
     strike: bool,
     alignment: Alignment,
     borders: [Stroke; 4],
+    diagonal: Option<DiagonalStroke>,
 }
 
 impl CellAppearance {
@@ -190,6 +199,14 @@ impl CellAppearance {
                     border_stroke(&border.right),
                     border_stroke(&border.bottom),
                 ]
+            }),
+            diagonal: border.and_then(|border| {
+                border.diagonal.as_ref().map(|part| DiagonalStroke {
+                    stroke: border_stroke(&border.diagonal),
+                    dotted: part.style == BorderStyle::Dotted,
+                    up: border.diagonal_up,
+                    down: border.diagonal_down,
+                })
             }),
         }
     }
@@ -414,6 +431,25 @@ impl GridCell<'_> {
                     [edge[0] - offset, edge[1] - offset],
                     Stroke::new(1_f32, grid_color),
                 );
+            }
+        }
+        if let Some(diagonal) = &self.style.diagonal {
+            for (enabled, edge) in [
+                (diagonal.up, [rect.left_bottom(), rect.right_top()]),
+                (diagonal.down, [rect.left_top(), rect.right_bottom()]),
+            ] {
+                if enabled {
+                    if diagonal.dotted {
+                        painter.extend(egui::Shape::dotted_line(
+                            &edge,
+                            diagonal.stroke.color,
+                            2.5,
+                            0.5,
+                        ));
+                    } else {
+                        painter.line_segment(edge, diagonal.stroke);
+                    }
+                }
             }
         }
         if self.in_selection && !self.selection_edges.iter().all(|&selected| selected) {

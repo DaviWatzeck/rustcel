@@ -61,6 +61,7 @@ fn get_border(
             Some("medium") => BorderStyle::Medium,
             Some("thick") => BorderStyle::Thick,
             Some("double") => BorderStyle::Double,
+            Some("dotted") => BorderStyle::Dotted,
             Some("slantdashdot") => BorderStyle::SlantDashDot,
             Some("mediumdashed") => BorderStyle::MediumDashed,
             Some("mediumdashdot") => BorderStyle::MediumDashDot,
@@ -85,6 +86,18 @@ fn get_border(
         return Ok(None);
     }
     Ok(Some(BorderItem { style, color }))
+}
+
+fn read_border(node: &XmlNode, theme: &Theme, indexed: Option<&[String]>) -> Result<Border, XlsxError> {
+    Ok(Border {
+        diagonal_up: get_bool_false(node, "diagonalUp"),
+        diagonal_down: get_bool_false(node, "diagonalDown"),
+        left: get_border(node, "left", theme, indexed)?,
+        right: get_border(node, "right", theme, indexed)?,
+        top: get_border(node, "top", theme, indexed)?,
+        bottom: get_border(node, "bottom", theme, indexed)?,
+        diagonal: get_border(node, "diagonal", theme, indexed)?,
+    })
 }
 
 pub(super) fn load_styles<R: Read + std::io::Seek>(
@@ -252,22 +265,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .filter(|n| n.has_tag_name("borders"))
         .collect::<Vec<&XmlNode>>()[0];
     for border in border_nodes.children() {
-        let diagonal_up = get_bool_false(border, "diagonal_up");
-        let diagonal_down = get_bool_false(border, "diagonal_down");
-        let left = get_border(border, "left", theme, indexed)?;
-        let right = get_border(border, "right", theme, indexed)?;
-        let top = get_border(border, "top", theme, indexed)?;
-        let bottom = get_border(border, "bottom", theme, indexed)?;
-        let diagonal = get_border(border, "diagonal", theme, indexed)?;
-        borders.push(Border {
-            diagonal_up,
-            diagonal_down,
-            left,
-            right,
-            top,
-            bottom,
-            diagonal,
-        });
+        borders.push(read_border(border, theme, indexed)?);
     }
 
     let mut cell_style_xfs = Vec::new();
@@ -521,20 +519,7 @@ pub(super) fn parse_dxf(
                 }
             }
             "border" => {
-                let left = get_border(child, "left", theme, indexed)?;
-                let right = get_border(child, "right", theme, indexed)?;
-                let top = get_border(child, "top", theme, indexed)?;
-                let bottom = get_border(child, "bottom", theme, indexed)?;
-                let diagonal = get_border(child, "diagonal", theme, indexed)?;
-                border = Some(Border {
-                    diagonal_up: false,
-                    diagonal_down: false,
-                    left,
-                    right,
-                    top,
-                    bottom,
-                    diagonal,
-                });
+                border = Some(read_border(child, theme, indexed)?);
             }
             "numFmt" => {
                 let num_fmt_id = get_number(child, "numFmtId");

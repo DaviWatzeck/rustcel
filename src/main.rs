@@ -9787,6 +9787,41 @@ mod tests {
     }
 
     #[test]
+    fn grid_renders_both_dotted_diagonal_borders() {
+        use ironcalc::base::types::{BorderItem, BorderStyle, Color};
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        book.update_cell_with_text(0, 2, 2, "Dados").unwrap();
+        let mut style = book.get_style_for_cell(0, 2, 2).unwrap();
+        style.border.diagonal = Some(BorderItem {
+            style: BorderStyle::Dotted,
+            color: Color::from_rgb("#6B29D2").unwrap(),
+        });
+        style.border.diagonal_up = true;
+        style.border.diagonal_down = true;
+        book.set_cell_style(0, 2, 2, &style).unwrap();
+        app.load(book, "Bordas".into());
+        let screen = frame(&mut app, &ctx, vec![]);
+        let color = Color32::from_rgb(107, 41, 210);
+        let dots: Vec<_> = screen
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if circle.fill == color => Some(circle.center),
+                _ => None,
+            })
+            .collect();
+        let slopes = || {
+            dots.iter()
+                .flat_map(|a| dots.iter().map(move |b| (a.x - b.x) * (a.y - b.y)))
+        };
+        assert!(slopes().any(|slope| slope > 0.));
+        assert!(slopes().any(|slope| slope < 0.));
+    }
+
+    #[test]
     fn paste_special_shortcuts_select_modes_and_escape_keeps_the_selection() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
