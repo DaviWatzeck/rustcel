@@ -156,10 +156,25 @@ struct DeletedResult {
 }
 
 struct DeleteDialog {
-    selected: Range<usize>,
+    selected: DeletionRows,
     selection_only: bool,
     scope: Scope,
     keep_filter: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DeletionRows {
+    Span(Range<usize>),
+    Exact(Vec<i32>),
+}
+
+impl DeletionRows {
+    fn as_slice<'a>(&'a self, visible: &'a [i32]) -> &'a [i32] {
+        match self {
+            Self::Span(range) => visible.get(range.clone()).unwrap_or_default(),
+            Self::Exact(rows) => rows,
+        }
+    }
 }
 
 struct MergeConfirmation {
@@ -1114,8 +1129,11 @@ impl App {
             Finished::SpecialSelected(model, result, options) => {
                 self.model = Some(model);
                 match result {
-                    Ok(areas) => self.select_areas(areas),
+                    Ok(areas) => {
+                        self.select_areas(areas, options.mode == go_to::SpecialMode::Visible)
+                    }
                     Err(error) => {
+                        self.status = error.clone();
                         self.go_to_dialog = Some(go_to::Dialog::special_with(options, Some(error)));
                     }
                 }
@@ -2333,14 +2351,33 @@ impl App {
         Ok(())
     }
 
-    fn select_areas(&mut self, areas: book::CellAreas) {
+    fn select_areas(&mut self, areas: book::CellAreas, keep_active: bool) {
         let count = areas.count();
         let range = areas.first_range();
+        let previous = self.active;
+        let keep_active = keep_active && areas.contains(previous.0, previous.1);
         self.select_cell((range.top, range.left), false);
         if range.top != range.bottom || range.left != range.right {
             self.select_cell((range.bottom, range.right), true);
         }
-        if areas.rectangle().is_none() {
+        if keep_active && self.active != previous {
+            self.selection_anchor = Some((range.top, range.left));
+            self.active = previous;
+        }
+        let needs_areas = areas.rectangle().is_none_or(|rectangle| {
+            self.merged_cells().iter().any(|merge| {
+                merge.intersects(
+                    rectangle.top,
+                    rectangle.left,
+                    rectangle.right - rectangle.left + 1,
+                    rectangle.bottom - rectangle.top + 1,
+                ) && (merge.row < rectangle.top
+                    || merge.column < rectangle.left
+                    || merge.last_row() > rectangle.bottom
+                    || merge.last_column() > rectangle.right)
+            })
+        });
+        if needs_areas {
             self.selection_areas = Some(Arc::new(areas));
         }
         self.selection_summary = None;
@@ -2503,30 +2540,43 @@ impl App {
                                 Some(go_to::Dialog::special_with(options, Some(error)));
                         }
                     }
-                    go_to::SpecialMode::ByType(criteria) => {
-                        let sheet = self.sheet;
-                        let range = (!self.single_selection()).then(|| self.selection());
-                        let areas = self.selection_areas.clone();
-                        let Some(mut model) = self.model.take() else {
-                            return;
-                        };
-                        self.start(ctx.clone(), "Localizando células…", move || {
-                            use book::CellScope;
-                            let scope = if let Some(areas) = &areas {
-                                CellScope::Areas(areas)
-                            } else {
-                                range.map_or(CellScope::Sheet, CellScope::Range)
-                            };
-                            let result =
-                                model.select_by_type(sheet, scope, criteria, options.kinds);
-                            Finished::SpecialSelected(model, result, options)
-                        });
+                    go_to::SpecialMode::ByType(_) | go_to::SpecialMode::Visible => {
+                        self.start_special_search(ctx, options);
                     }
                 }
             }
             Some(go_to::Action::Close) => self.go_to_dialog = None,
             None => {}
         }
+    }
+
+    fn start_special_search(&mut self, ctx: &egui::Context, options: go_to::SpecialOptions) {
+        let sheet = self.sheet;
+        let range = self.selection();
+        let search_sheet =
+            self.single_selection() && matches!(options.mode, go_to::SpecialMode::ByType(_));
+        let areas = self.selection_areas.clone();
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        self.start(ctx.clone(), "Localizando células…", move || {
+            use book::CellScope;
+            let scope = if let Some(areas) = &areas {
+                CellScope::Areas(areas)
+            } else if search_sheet {
+                CellScope::Sheet
+            } else {
+                CellScope::Range(range)
+            };
+            let result = match options.mode {
+                go_to::SpecialMode::ByType(criteria) => {
+                    model.select_by_type(sheet, scope, criteria, options.kinds)
+                }
+                go_to::SpecialMode::Visible => model.select_visible_cells(sheet, scope),
+                go_to::SpecialMode::Range(_) => unreachable!(),
+            };
+            Finished::SpecialSelected(model, result, options)
+        });
     }
 
     fn copy_cells(&mut self, ctx: &egui::Context, range: GridRange, visible_only: bool) {
@@ -4598,9 +4648,6 @@ impl App {
     }
 
     fn open_delete_dialog(&mut self) {
-        if !self.require_single_area() {
-            return;
-        }
         let Some(target) = self.filter_at_selection() else {
             return;
         };
@@ -4612,16 +4659,26 @@ impl App {
             let rows = self.model.as_ref().unwrap().visible_filter_rows(&target);
             self.filter = Some((target, rows));
         }
-        let Some((_, rows)) = &self.filter else {
+        let Some((filter, rows)) = &self.filter else {
             return;
         };
         if rows.is_empty() {
             return;
         }
         let span = self.selection();
+        let selected = if let Some(areas) = &self.selection_areas {
+            let rows = self
+                .model
+                .as_ref()
+                .unwrap()
+                .visible_filter_rows_in_areas(filter, rows, areas);
+            DeletionRows::Exact(rows)
+        } else {
+            DeletionRows::Span(book::visible_row_span(rows, span.top, span.bottom))
+        };
         let selection_only = !self.single_selection();
         self.delete_dialog = Some(DeleteDialog {
-            selected: book::visible_row_span(rows, span.top, span.bottom),
+            selected,
             selection_only,
             scope: self.default_delete_scope(),
             keep_filter: selection_only,
@@ -4658,7 +4715,8 @@ impl App {
                     area.range,
                 ));
             }
-            let selected = dialog.selected.len();
+            let selected_rows = dialog.selected.as_slice(rows);
+            let selected = selected_rows.len();
             if ui
                 .radio_value(
                     &mut dialog.selection_only,
@@ -4697,7 +4755,7 @@ impl App {
                 "Manter filtro aplicado após excluir",
             );
             let chosen = if dialog.selection_only {
-                &rows[dialog.selected.clone()]
+                selected_rows
             } else {
                 rows.as_slice()
             };
@@ -4756,17 +4814,19 @@ impl App {
         &mut self,
         ctx: &egui::Context,
         scope: Scope,
-        selected: Option<Range<usize>>,
+        selected: Option<DeletionRows>,
         keep_filter: bool,
     ) {
         let started = Instant::now();
         let Some((filter, visible)) = &self.filter else {
             return;
         };
-        let range = selected.clone().unwrap_or(0..visible.len());
-        let Some(rows) = visible.get(range.clone()).filter(|rows| !rows.is_empty()) else {
+        let rows = selected
+            .as_ref()
+            .map_or(visible.as_slice(), |selected| selected.as_slice(visible));
+        if rows.is_empty() {
             return;
-        };
+        }
         let count = rows.len();
         let anchor = if selected.is_some() {
             (rows[0], self.active.1)
@@ -4778,17 +4838,17 @@ impl App {
         };
         let (filter, visible) = self.filter.take().unwrap();
         self.start(ctx.clone(), "Excluindo linhas visíveis…", move || {
-            let result =
-                book::deletion_with_filter(&model, &filter, &visible[range], scope, keep_filter)
-                    .and_then(|mut edit| {
-                        edit.swap(&mut model)?;
-                        let view = keep_filter
-                            .then(|| {
-                                model.saved_view_at(filter.sheet, filter.first - 1, filter.column)
-                            })
-                            .flatten();
-                        Ok(DeletedResult { edit, view, anchor })
-                    });
+            let rows = selected
+                .as_ref()
+                .map_or(visible.as_slice(), |selected| selected.as_slice(&visible));
+            let result = book::deletion_with_filter(&model, &filter, rows, scope, keep_filter)
+                .and_then(|mut edit| {
+                    edit.swap(&mut model)?;
+                    let view = keep_filter
+                        .then(|| model.saved_view_at(filter.sheet, filter.first - 1, filter.column))
+                        .flatten();
+                    Ok(DeletedResult { edit, view, anchor })
+                });
             Finished::Deleted(model, result, count, started)
         });
     }
@@ -5540,6 +5600,16 @@ impl App {
             {
                 self.address_draft = None;
                 self.go_to_dialog = Some(go_to::Dialog::new(String::new(), None));
+            } else if self.find_dialog.is_none()
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::ALT, Key::Semicolon))
+            {
+                self.start_special_search(
+                    ctx,
+                    go_to::SpecialOptions {
+                        mode: go_to::SpecialMode::Visible,
+                        kinds: book::CellKinds::default(),
+                    },
+                );
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::F)) {
                 self.open_find_dialog(false);
@@ -6396,7 +6466,10 @@ impl App {
                                         (range.top..=range.bottom).contains(&row)
                                             && (range.left..=range.right).contains(&col)
                                     },
-                                    |areas| areas.contains(anchor.0, anchor.1),
+                                    |areas| {
+                                        areas.contains(anchor.0, anchor.1)
+                                            || areas.contains(row, col)
+                                    },
                                 );
                                 let (slot, response) = ui.allocate_exact_size(
                                     Vec2::new(width, height),
@@ -10625,6 +10698,96 @@ mod tests {
     }
 
     #[test]
+    fn selects_only_visible_cells_from_the_dialog_and_shortcut_then_deletes_matching_rows() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(
+                0,
+                (1, 1),
+                "ID\tEstado\tCódigo\n1\tNAO\tA\n2\tSIM\tB\n3\tNAO\tC\n4\tSIM\tD\n5\tNAO\tE",
+            )
+            .unwrap();
+        let filter = model.filter_target(0, 1, 2).unwrap();
+        model
+            .apply_filter_values(filter, vec!["NAO".into()])
+            .unwrap();
+        model.set_column_hidden(0, 2, true).unwrap();
+        app.load(model, "Visíveis".into());
+        let select_range = |app: &mut App| {
+            app.select_cell((2, 1), false);
+            app.select_cell((5, 3), true);
+        };
+        select_range(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::G, egui::Modifiers::CTRL)],
+        );
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Especial…");
+        click(&mut app, "Somente células visíveis");
+        click(&mut app, "OK");
+        finish_job(&mut app, &ctx);
+        let expected = [(2, 1), (2, 3), (4, 1), (4, 3)];
+        assert_eq!(
+            app.selection_areas
+                .as_ref()
+                .unwrap()
+                .coordinates()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(!app.history.is_dirty());
+
+        select_range(&mut app);
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Semicolon, egui::Modifiers::ALT)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.selection_areas
+                .as_ref()
+                .unwrap()
+                .coordinates()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        app.open_delete_dialog();
+        let dialog = app.delete_dialog.as_ref().unwrap();
+        assert_eq!(dialog.selected, DeletionRows::Exact(vec![2, 4]));
+        assert!(dialog.selection_only && dialog.keep_filter);
+        click(&mut app, "Excluir");
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        let ids = |model: &Book, last| {
+            (2..=last)
+                .map(|row| model.get_formatted_cell_value(0, row, 1).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(model, 4), ["2", "4", "5"]);
+        assert_eq!(model.saved_view_at(0, 1, 2).unwrap().1, [4]);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        assert_eq!(ids(model, 6), ["1", "2", "3", "4", "5"]);
+        assert_eq!(model.saved_view_at(0, 1, 2).unwrap().1, [2, 4, 6]);
+    }
+
+    #[test]
     fn go_to_special_formats_and_clears_only_the_matching_formulas() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
@@ -10930,7 +11093,7 @@ mod tests {
         frame(&mut app, &ctx, vec![shortcut(Key::ArrowDown, extend)]);
         app.open_delete_dialog();
         let dialog = app.delete_dialog.as_ref().unwrap();
-        assert_eq!(dialog.selected, 1..4);
+        assert_eq!(dialog.selected, DeletionRows::Span(1..4));
         assert!(dialog.selection_only && dialog.keep_filter);
     }
 
@@ -11655,7 +11818,7 @@ mod tests {
         app.apply_exact_filter(&ctx);
         finish_job(&mut app, &ctx);
         assert_eq!(app.filter.as_ref().unwrap().1, [2, 4]);
-        app.delete(&ctx, Scope::Table, Some(1..2), true);
+        app.delete(&ctx, Scope::Table, Some(DeletionRows::Span(1..2)), true);
         finish_job(&mut app, &ctx);
         assert_eq!(app.filter.as_ref().unwrap().1, [2]);
         app.clear_filter(&ctx);
@@ -11739,7 +11902,7 @@ mod tests {
         app.open_delete_dialog();
         let dialog = app.delete_dialog.take().unwrap();
         assert_eq!(dialog.scope, Scope::Table);
-        assert_eq!(dialog.selected, 0..1);
+        assert_eq!(dialog.selected, DeletionRows::Span(0..1));
         app.delete(&ctx, dialog.scope, Some(dialog.selected), true);
         finish_job(&mut app, &ctx);
         let model = app.model.as_ref().unwrap();
@@ -11790,7 +11953,7 @@ mod tests {
         app.select_cell((6, 2), true);
         app.open_delete_dialog();
         let dialog = app.delete_dialog.as_ref().unwrap();
-        assert_eq!(dialog.selected, 1..3);
+        assert_eq!(dialog.selected, DeletionRows::Span(1..3));
         assert!(dialog.selection_only && dialog.keep_filter);
 
         frame(&mut app, &ctx, vec![]);

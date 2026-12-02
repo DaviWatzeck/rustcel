@@ -839,6 +839,49 @@ fn replay_special_cell_types() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_visible_special_cells() -> book::Result<()> {
+    let grid: String =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (1, 1), &grid)?;
+    let target = book.filter_target(0, 1, 2)?;
+    book.apply_filter_values(target, vec!["NAO".into()])?;
+    book.set_column_hidden(0, 2, true)?;
+    let rect = GridRange::between((2, 1), (6, 3));
+    let visible = book.select_visible_cells(0, CellScope::Range(rect))?;
+    let copied = book.copy_cell_areas(0, &visible, false)?.text;
+    let marked = book.select_by_type(
+        0,
+        CellScope::Range(GridRange::between((2, 3), (6, 3))),
+        SpecialCriteria::Constants,
+        CellKinds {
+            numbers: false,
+            text: true,
+            logical: false,
+            errors: false,
+        },
+    )?;
+    let marked_visible = book.select_visible_cells(0, CellScope::Areas(&marked))?;
+    let (filter, rows) = book.saved_view_at(0, 1, 2).ok_or("Filtro ausente.")?;
+    let selected = book.visible_filter_rows_in_areas(&filter, &rows, &marked_visible);
+    let mut edit = book::deletion_with_filter(&book, &filter, &selected, Scope::Sheet, true)?;
+    edit.swap(&mut book)?;
+    let survivors: Vec<_> = (2..=4).map(|row| cell(&book, 0, row, 1)).collect();
+    edit.swap(&mut book)?;
+    let restored: Vec<_> = (2..=6).map(|row| cell(&book, 0, row, 1)).collect();
+    println!(
+        "{}",
+        json!({
+            "copied": copied,
+            "removed_rows": selected,
+            "restored": restored,
+            "survivors": survivors,
+            "visible_count": visible.count(),
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1576,6 +1619,7 @@ fn run() -> book::Result<()> {
         Some("paste-except-borders") => return replay_paste_except_borders(),
         Some("go-to-special") => return replay_go_to_special(),
         Some("special-cell-types") => return replay_special_cell_types(),
+        Some("visible-special-cells") => return replay_visible_special_cells(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

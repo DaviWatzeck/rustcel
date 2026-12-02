@@ -1,6 +1,6 @@
 use super::{Book, GridRange, LAST_COLUMN, LAST_ROW, Result, sort::current_region};
 use ironcalc::base::types::{Cell, FormulaValue, Worksheet};
-use std::ops::RangeInclusive;
+use std::{ops::RangeInclusive, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecialSelection {
@@ -19,6 +19,22 @@ pub enum CellScope<'a> {
     Sheet,
     Range(GridRange),
     Areas(&'a CellAreas),
+}
+
+impl CellScope<'_> {
+    fn bounds(&self, worksheet: &Worksheet) -> GridRange {
+        match self {
+            Self::Sheet => {
+                let extent = worksheet.dimension();
+                GridRange::between(
+                    (extent.min_row, extent.min_column),
+                    (extent.max_row, extent.max_column),
+                )
+            }
+            Self::Range(range) => *range,
+            Self::Areas(areas) => areas.bounds(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,14 +59,14 @@ impl Default for CellKinds {
 #[derive(Debug)]
 struct RowBand {
     rows: RangeInclusive<i32>,
-    columns: Vec<RangeInclusive<i32>>,
+    columns: Arc<[RangeInclusive<i32>]>,
 }
 
 /// A selection represented by column runs shared by consecutive rows.
 #[derive(Debug)]
 pub struct CellAreas {
     bands: Vec<RowBand>,
-    count: usize,
+    count: u64,
     columns: Vec<bool>,
     bounds: GridRange,
 }
@@ -58,16 +74,10 @@ pub struct CellAreas {
 impl CellAreas {
     fn from_sorted_cells(cells: impl Iterator<Item = (i32, i32)>) -> Option<Self> {
         let mut bands: Vec<RowBand> = Vec::new();
-        let mut selected_columns = vec![false; LAST_COLUMN as usize + 1];
-        let mut count = 0;
         let mut cells = cells.peekable();
         while let Some((row, column)) = cells.next() {
-            count += 1;
-            selected_columns[column as usize] = true;
             let mut columns = vec![column..=column];
             while let Some((_, column)) = cells.next_if(|&(next_row, _)| next_row == row) {
-                count += 1;
-                selected_columns[column as usize] = true;
                 let run = columns.last_mut().unwrap();
                 if *run.end() + 1 == column {
                     *run = *run.start()..=column;
@@ -77,18 +87,38 @@ impl CellAreas {
             }
             if let Some(last) = bands.last_mut()
                 && *last.rows.end() + 1 == row
-                && last.columns == columns
+                && last.columns.as_ref() == columns.as_slice()
             {
                 last.rows = *last.rows.start()..=row;
             } else {
                 bands.push(RowBand {
                     rows: row..=row,
-                    columns,
+                    columns: columns.into(),
                 });
             }
         }
+        Self::from_bands(bands)
+    }
+
+    fn from_bands(bands: Vec<RowBand>) -> Option<Self> {
         let first = bands.first()?;
         let last = bands.last()?;
+        let mut selected_columns = vec![false; LAST_COLUMN as usize + 1];
+        let mut previous = None;
+        let mut width = 0;
+        let mut count = 0;
+        for band in &bands {
+            if previous.is_none_or(|prev| !Arc::ptr_eq(prev, &band.columns)) {
+                width = 0;
+                for run in band.columns.iter() {
+                    let (left, right) = (*run.start() as usize, *run.end() as usize);
+                    selected_columns[left..=right].fill(true);
+                    width += (right - left + 1) as u64;
+                }
+                previous = Some(&band.columns);
+            }
+            count += u64::from((*band.rows.end() - *band.rows.start() + 1) as u32) * width;
+        }
         let left = selected_columns
             .iter()
             .position(|&selected| selected)
@@ -106,7 +136,7 @@ impl CellAreas {
         })
     }
 
-    pub fn count(&self) -> usize {
+    pub fn count(&self) -> u64 {
         self.count
     }
 
@@ -115,7 +145,7 @@ impl CellAreas {
         self.bands
             .get(index)
             .filter(|band| band.rows.contains(&row))
-            .map_or(&[], |band| band.columns.as_slice())
+            .map_or(&[], |band| band.columns.as_ref())
     }
 
     pub fn contains(&self, row: i32, column: i32) -> bool {
@@ -126,6 +156,12 @@ impl CellAreas {
 
     pub fn has_row(&self, row: i32) -> bool {
         !self.columns_at(row).is_empty()
+    }
+
+    pub(super) fn intersects_row(&self, row: i32, left: i32, right: i32) -> bool {
+        let runs = self.columns_at(row);
+        let index = runs.partition_point(|run| *run.end() < left);
+        runs.get(index).is_some_and(|run| *run.start() <= right)
     }
 
     pub fn has_column(&self, column: i32) -> bool {
@@ -171,6 +207,31 @@ impl CellAreas {
             })
         })
     }
+}
+
+fn intersect_runs(
+    runs: &[RangeInclusive<i32>],
+    visible: &[RangeInclusive<i32>],
+) -> Arc<[RangeInclusive<i32>]> {
+    let mut columns = Vec::new();
+    let mut index = 0;
+    for run in runs {
+        while let Some(shown) = visible.get(index) {
+            if shown.start() > run.end() {
+                break;
+            }
+            let left = (*run.start()).max(*shown.start());
+            let right = (*run.end()).min(*shown.end());
+            if left <= right {
+                columns.push(left..=right);
+            }
+            if shown.end() >= run.end() {
+                break;
+            }
+            index += 1;
+        }
+    }
+    columns.into()
 }
 
 impl Book {
@@ -234,14 +295,7 @@ impl Book {
             self.evaluate();
         }
         let worksheet: &Worksheet = self.workbook.worksheet(sheet)?;
-        let area = match scope {
-            CellScope::Sheet => {
-                let d = worksheet.dimension();
-                GridRange::between((d.min_row, d.min_column), (d.max_row, d.max_column))
-            }
-            CellScope::Range(range) => range,
-            CellScope::Areas(areas) => areas.bounds(),
-        };
+        let area = scope.bounds(worksheet);
         let includes = |row, column| match scope {
             CellScope::Areas(areas) => areas.contains(row, column),
             _ => true,
@@ -288,12 +342,127 @@ impl Book {
         };
         selected.ok_or_else(|| "Nenhuma célula atende aos critérios selecionados.".into())
     }
+
+    pub fn select_visible_cells(&self, sheet: u32, scope: CellScope<'_>) -> Result<CellAreas> {
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let area = scope.bounds(worksheet);
+        area.validate()?;
+
+        let mut shown = vec![true; (area.right - area.left + 1) as usize];
+        // The worksheet uses the first matching column definition.
+        for column in worksheet.cols.iter().rev() {
+            let left = column.min.max(area.left);
+            let right = column.max.min(area.right);
+            if left <= right {
+                shown[(left - area.left) as usize..=(right - area.left) as usize]
+                    .fill(!column.hidden);
+            }
+        }
+        let mut start = area.left;
+        let columns: Vec<_> = shown
+            .chunk_by(|left, right| left == right)
+            .filter_map(|run| {
+                let first = start;
+                start += run.len() as i32;
+                run[0].then_some(first..=start - 1)
+            })
+            .collect();
+        let mut hidden: Vec<_> = worksheet
+            .rows
+            .iter()
+            .filter(|row| row.hidden && (area.top..=area.bottom).contains(&row.r))
+            .map(|row| row.r)
+            .collect();
+        hidden.sort_unstable();
+        hidden.dedup();
+
+        let rectangle = [RowBand {
+            rows: area.top..=area.bottom,
+            columns: Arc::from([area.left..=area.right]),
+        }];
+        let selected = match scope {
+            CellScope::Areas(areas) => areas.bands.as_slice(),
+            _ => &rectangle,
+        };
+        let mut bands: Vec<RowBand> = Vec::new();
+        for band in selected {
+            let columns = intersect_runs(&band.columns, &columns);
+            if columns.is_empty() {
+                continue;
+            }
+            let mut first = *band.rows.start();
+            let last = *band.rows.end();
+            let start = hidden.partition_point(|&row| row < first);
+            for row in hidden[start..]
+                .iter()
+                .copied()
+                .take_while(|&row| row <= last)
+                .chain(std::iter::once(last + 1))
+            {
+                if first < row {
+                    if let Some(previous) = bands.last_mut()
+                        && *previous.rows.end() + 1 == first
+                        && previous.columns.as_ref() == columns.as_ref()
+                    {
+                        previous.rows = *previous.rows.start()..=row - 1;
+                    } else {
+                        bands.push(RowBand {
+                            rows: first..=row - 1,
+                            columns: columns.clone(),
+                        });
+                    }
+                }
+                first = row + 1;
+            }
+        }
+        CellAreas::from_bands(bands).ok_or_else(|| "A seleção não contém células visíveis.".into())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::book::{FormatPatch, blank};
+
+    #[test]
+    fn visible_cells_keep_the_selected_shape_and_compress_large_ranges() {
+        let mut book = blank();
+        book.set_row_hidden(0, 2, true).unwrap();
+        book.set_column_hidden(0, 2, true).unwrap();
+        let area = GridRange::between((1, 1), (LAST_ROW, LAST_COLUMN));
+        let selected = book
+            .select_visible_cells(0, CellScope::Range(area))
+            .unwrap();
+        assert_eq!(
+            selected.count(),
+            (LAST_ROW as u64 - 1) * (LAST_COLUMN as u64 - 1)
+        );
+        assert_eq!(selected.bands.len(), 2);
+        assert!(Arc::ptr_eq(
+            &selected.bands[0].columns,
+            &selected.bands[1].columns
+        ));
+        assert!(selected.contains(LAST_ROW, LAST_COLUMN));
+        assert!(!selected.contains(2, 1));
+        assert!(!selected.contains(3, 2));
+        let hidden = GridRange::between((1, 2), (4, 2));
+        assert!(
+            book.select_visible_cells(0, CellScope::Range(hidden))
+                .is_err()
+        );
+
+        let original =
+            CellAreas::from_sorted_cells([(1, 1), (1, 2), (2, 1), (3, 4)].into_iter()).unwrap();
+        let selected = book
+            .select_visible_cells(0, CellScope::Areas(&original))
+            .unwrap();
+        assert_eq!(
+            selected.coordinates().collect::<Vec<_>>(),
+            vec![(1, 1), (3, 4)]
+        );
+        assert!(!selected.intersects_row(3, 1, 3));
+        assert!(selected.intersects_row(3, 3, 5));
+    }
 
     #[test]
     fn special_cell_types_follow_results_and_the_scope_of_the_selection() {

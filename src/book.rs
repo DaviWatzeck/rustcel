@@ -1328,6 +1328,28 @@ impl Book {
         Some(self.describe_filter(sheet, table, saved))
     }
 
+    pub fn visible_filter_rows_in_areas(
+        &self,
+        filter: &Filter,
+        visible: &[i32],
+        areas: &CellAreas,
+    ) -> Vec<i32> {
+        let Some((_, saved)) = self
+            .active_filters(filter.sheet)
+            .find(|(_, saved)| filter.matches_saved(saved))
+        else {
+            return Vec::new();
+        };
+        let bounds = areas.bounds();
+        let start = visible.partition_point(|&row| row < bounds.top);
+        visible[start..]
+            .iter()
+            .copied()
+            .take_while(|&row| row <= bounds.bottom)
+            .filter(|&row| areas.intersects_row(row, saved.left, saved.right))
+            .collect()
+    }
+
     pub fn visible_filter_rows(&self, filter: &Filter) -> Vec<i32> {
         if filter.first > filter.last {
             return Vec::new();

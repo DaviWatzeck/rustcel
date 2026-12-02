@@ -50,6 +50,8 @@ Abra **Página Inicial → Localizar → Ir para especial…** ou **Ctrl+G → E
 
 Em **Fórmulas** e **Constantes**, marque **Números**, **Texto**, **Valores lógicos** ou **Erros**. Selecione uma faixa para limitar a busca. Com uma única célula ativa, a busca abrange a planilha. **Delete** e a formatação atuam nas células encontradas. A cópia de áreas separadas funciona quando todas as linhas da seleção têm as mesmas colunas.
 
+Selecione uma faixa e use **Somente células visíveis** ou `Alt+;` para retirar da seleção as linhas e colunas ocultas, inclusive pelas regras de um filtro. **Ctrl+C** copia a faixa visível. Em um filtro ativo, **Excluir linhas visíveis → Na seleção** exclui somente os registros correspondentes e permite desfazer.
+
 ## Colar validação
 
 Copie as células e use **Página Inicial → Colar → Colar validação** ou **Ctrl+Alt+V → N → Enter**. Ao copiar uma única célula, a regra de lista suspensa se aplica a toda a seleção de destino. Ao copiar um bloco, as regras seguem as posições das células copiadas. As células de origem sem regra removem a validação na posição correspondente. Os dados, as fórmulas e a formatação do destino são preservados. Use **Ctrl+Z** para desfazer.

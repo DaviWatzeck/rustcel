@@ -325,6 +325,7 @@ pub(crate) struct SpecialOptions {
 pub(crate) enum SpecialMode {
     Range(SpecialSelection),
     ByType(SpecialCriteria),
+    Visible,
 }
 
 pub(crate) enum Action {
@@ -447,6 +448,13 @@ impl Dialog {
                     Range(SpecialSelection::LastCell),
                     "Última célula",
                 );
+                ranges
+                    .radio_value(
+                        &mut options.mode,
+                        SpecialMode::Visible,
+                        "Somente células visíveis",
+                    )
+                    .on_hover_text("Alt+;");
             });
             if self.special == Some(options) {
                 if let Some(error) = &self.error {
