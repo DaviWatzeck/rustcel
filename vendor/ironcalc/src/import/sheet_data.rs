@@ -280,7 +280,9 @@ impl SheetDataReader<'_, '_> {
                             "si" => formula.shared_index = Some(value.parse()),
                             "ca" => formula.calculate_always = &*value == "1",
                             "dtr" => formula.table_rows = matches!(&*value, "1" | "true"),
-                            "dt2D" => formula.table_two_dimensional = matches!(&*value, "1" | "true"),
+                            "dt2D" => {
+                                formula.table_two_dimensional = matches!(&*value, "1" | "true")
+                            }
                             "r1" => formula.table_inputs[0] = Some(value.into_owned()),
                             "r2" => formula.table_inputs[1] = Some(value.into_owned()),
                             "del1" => formula.table_deleted[0] = matches!(&*value, "1" | "true"),
@@ -582,9 +584,14 @@ impl SheetDataReader<'_, '_> {
                 "dataTable" => {
                     self.seen_array = true;
                     self.formula_cache_complete = false;
-                    let range = formula.reference.as_deref().ok_or_else(|| XlsxError::Xml("Data table has no ref attribute".into()))?;
+                    let range = formula
+                        .reference
+                        .as_deref()
+                        .ok_or_else(|| XlsxError::Xml("Data table has no ref attribute".into()))?;
                     let (r1, c1, r2, c2) = if range.contains(':') {
-                        parse_range(range).map_err(|_| XlsxError::Xml(format!("Invalid data table range: {range}")))?
+                        parse_range(range).map_err(|_| {
+                            XlsxError::Xml(format!("Invalid data table range: {range}"))
+                        })?
                     } else {
                         let (row, column) = parse_cell_reference(range).map_err(XlsxError::Xml)?;
                         (row, column, row, column)
@@ -596,18 +603,29 @@ impl SheetDataReader<'_, '_> {
                         if formula.table_deleted[index] {
                             return Ok(DataTableInput::Deleted);
                         }
-                        let reference = formula.table_inputs[index].as_deref()
+                        let reference = formula.table_inputs[index]
+                            .as_deref()
                             .ok_or_else(|| XlsxError::Xml("Data table input is missing".into()))?;
-                        let (row, column) = parse_cell_reference(&reference.replace('$', "")).map_err(XlsxError::Xml)?;
+                        let (row, column) = parse_cell_reference(&reference.replace('$', ""))
+                            .map_err(XlsxError::Xml)?;
                         Ok(DataTableInput::Cell(row, column))
                     };
                     let first = input(0)?;
                     let definition = if formula.table_two_dimensional {
-                        DataTableDefinition { row: first, column: input(1)? }
+                        DataTableDefinition {
+                            row: first,
+                            column: input(1)?,
+                        }
                     } else if formula.table_rows {
-                        DataTableDefinition { row: first, column: DataTableInput::Unused }
+                        DataTableDefinition {
+                            row: first,
+                            column: DataTableInput::Unused,
+                        }
                     } else {
-                        DataTableDefinition { row: DataTableInput::Unused, column: first }
+                        DataTableDefinition {
+                            row: DataTableInput::Unused,
+                            column: first,
+                        }
                     };
                     let internal = definition.formula(',');
                     formula_index = find_or_add_formula(

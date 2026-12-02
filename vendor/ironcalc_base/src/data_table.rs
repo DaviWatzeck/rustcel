@@ -38,7 +38,10 @@ impl DataTableInput {
         match self {
             Self::Unused => "0".into(),
             Self::Deleted => "#REF!".into(),
-            Self::Cell(row, column) => format!("${}${row}", number_to_column(column).expect("valid input column")),
+            Self::Cell(row, column) => format!(
+                "${}${row}",
+                number_to_column(column).expect("valid input column")
+            ),
         }
     }
 
@@ -46,9 +49,16 @@ impl DataTableInput {
         match node {
             Node::NumberKind(value) if *value == 0. => Some(Self::Unused),
             Node::ErrorKind(Error::REF) | Node::WrongReferenceKind { .. } => Some(Self::Deleted),
-            Node::ReferenceKind { sheet_name: None, row, column, absolute_row: true, absolute_column: true, .. }
-                if (1..=LAST_ROW).contains(row) && (1..=LAST_COLUMN).contains(column) =>
-                Some(Self::Cell(*row, *column)),
+            Node::ReferenceKind {
+                sheet_name: None,
+                row,
+                column,
+                absolute_row: true,
+                absolute_column: true,
+                ..
+            } if (1..=LAST_ROW).contains(row) && (1..=LAST_COLUMN).contains(column) => {
+                Some(Self::Cell(*row, *column))
+            }
             _ => None,
         }
     }
@@ -57,18 +67,30 @@ impl DataTableInput {
 impl DataTableDefinition {
     /// Builds the internal array formula. The XLSX exporter converts it to a native table formula.
     pub fn formula(self, separator: char) -> String {
-        format!("={MARKER}({}{separator}{})", self.row.write(), self.column.write())
+        format!(
+            "={MARKER}({}{separator}{})",
+            self.row.write(),
+            self.column.write()
+        )
     }
 
     /// Reads the data table inputs from a parsed internal array formula.
     pub fn from_formula(node: &Node) -> Option<Self> {
-        let Node::NamedFunctionKind { name, args, .. } = node else { return None };
+        let Node::NamedFunctionKind { name, args, .. } = node else {
+            return None;
+        };
         if !name.eq_ignore_ascii_case(MARKER) {
             return None;
         }
-        let [row, column] = args.as_slice() else { return None };
-        let definition = Self { row: DataTableInput::parse(row)?, column: DataTableInput::parse(column)? };
-        (definition.row != DataTableInput::Unused || definition.column != DataTableInput::Unused).then_some(definition)
+        let [row, column] = args.as_slice() else {
+            return None;
+        };
+        let definition = Self {
+            row: DataTableInput::parse(row)?,
+            column: DataTableInput::parse(column)?,
+        };
+        (definition.row != DataTableInput::Unused || definition.column != DataTableInput::Unused)
+            .then_some(definition)
     }
 }
 
@@ -83,8 +105,15 @@ fn scalar(node: CalcResult) -> ArrayNode {
     }
 }
 
-fn override_input(model: &mut Model<'_>, sheet: u32, input: DataTableInput, value: &ArrayNode) -> Result<(), String> {
-    let DataTableInput::Cell(row, column) = input else { return Ok(()) };
+fn override_input(
+    model: &mut Model<'_>,
+    sheet: u32,
+    input: DataTableInput,
+    value: &ArrayNode,
+) -> Result<(), String> {
+    let DataTableInput::Cell(row, column) = input else {
+        return Ok(());
+    };
     match value {
         ArrayNode::Number(value) => model.update_cell_with_number(sheet, row, column, *value),
         ArrayNode::String(value) => model.update_cell_with_text(sheet, row, column, value),
@@ -92,11 +121,17 @@ fn override_input(model: &mut Model<'_>, sheet: u32, input: DataTableInput, valu
         ArrayNode::Empty | ArrayNode::Error(_) => {
             let s = model.get_cell_style_index(sheet, row, column)?;
             let cell = if let ArrayNode::Error(error) = value {
-                Cell::ErrorCell { ei: error.clone(), s }
+                Cell::ErrorCell {
+                    ei: error.clone(),
+                    s,
+                }
             } else {
                 Cell::EmptyCell { s }
             };
-            model.workbook.worksheet_mut(sheet)?.update_cell(row, column, cell)
+            model
+                .workbook
+                .worksheet_mut(sheet)?
+                .update_cell(row, column, cell)
         }
     }
 }
@@ -128,8 +163,12 @@ impl Model<'_> {
         if self.evaluation.data_table_ancestors.len() >= self.evaluation.max_depth {
             return Err(Error::NUM);
         }
-        if row <= 1 || column <= 1 || width <= 0 || height <= 0
-            || row + height - 1 > LAST_ROW || column + width - 1 > LAST_COLUMN
+        if row <= 1
+            || column <= 1
+            || width <= 0
+            || height <= 0
+            || row + height - 1 > LAST_ROW
+            || column + width - 1 > LAST_COLUMN
         {
             return Err(Error::REF);
         }
@@ -147,7 +186,7 @@ impl Model<'_> {
                 DataTableInput::Deleted => return Err(Error::REF),
                 DataTableInput::Unused => {}
                 DataTableInput::Cell(r, c) => {
-                    if ((row..row+height).contains(&r) && (column..column+width).contains(&c))
+                    if ((row..row + height).contains(&r) && (column..column + width).contains(&c))
                         || roots.contains(&at(r, c))
                     {
                         return Err(Error::REF);
@@ -158,12 +197,26 @@ impl Model<'_> {
         if varies_rows && definition.row == definition.column {
             return Err(Error::REF);
         }
-        let row_headers: Vec<_> = if varies_rows { (column..column+width).map(|c| at(row - 1, c)).collect() } else { Vec::new() };
-        let column_headers: Vec<_> = if varies_columns { (row..row+height).map(|r| at(r, column - 1)).collect() } else { Vec::new() };
+        let row_headers: Vec<_> = if varies_rows {
+            (column..column + width).map(|c| at(row - 1, c)).collect()
+        } else {
+            Vec::new()
+        };
+        let column_headers: Vec<_> = if varies_columns {
+            (row..row + height).map(|r| at(r, column - 1)).collect()
+        } else {
+            Vec::new()
+        };
         let language = self.get_language();
-        let mut working = Model::from_workbook_impl(self.workbook.clone(), &language, false).map_err(|_| Error::VALUE)?;
-        working.worksheet_filters.clone_from(&self.worksheet_filters);
-        working.evaluation.data_table_ancestors.clone_from(&self.evaluation.data_table_ancestors);
+        let mut working = Model::from_workbook_impl(self.workbook.clone(), &language, false)
+            .map_err(|_| Error::VALUE)?;
+        working
+            .worksheet_filters
+            .clone_from(&self.worksheet_filters);
+        working
+            .evaluation
+            .data_table_ancestors
+            .clone_from(&self.evaluation.data_table_ancestors);
         working.evaluation.data_table_ancestors.push(anchor);
         working.prepare_data_table_trials();
         let headers: Vec<_> = row_headers.iter().chain(&column_headers).copied().collect();
@@ -172,7 +225,10 @@ impl Model<'_> {
             if headers.is_empty() {
                 vec![ArrayNode::Empty]
             } else {
-                headers.iter().map(|&position| scalar(working.stored_value(position))).collect()
+                headers
+                    .iter()
+                    .map(|&position| scalar(working.stored_value(position)))
+                    .collect()
             }
         };
         let horizontal = trials(&row_headers);
@@ -181,7 +237,8 @@ impl Model<'_> {
         for (trial_row, down) in vertical.iter().enumerate() {
             override_input(&mut working, sheet, definition.column, down).map_err(|_| Error::REF)?;
             for (trial_column, across) in horizontal.iter().enumerate() {
-                override_input(&mut working, sheet, definition.row, across).map_err(|_| Error::REF)?;
+                override_input(&mut working, sheet, definition.row, across)
+                    .map_err(|_| Error::REF)?;
                 working.evaluate_data_table_roots(&roots);
                 for (index, &result) in roots.iter().enumerate() {
                     let r = if varies_columns { trial_row } else { index };

@@ -10,7 +10,6 @@ use std::fmt::Write;
 use itertools::Itertools;
 
 use ironcalc_base::{
-    DataTableDefinition, DataTableInput,
     expressions::{
         parser::{
             static_analysis::StaticResult,
@@ -21,6 +20,7 @@ use ironcalc_base::{
         utils::number_to_column,
     },
     types::{ArrayKind, Cell, FormulaValue, Link, SpillValue, Worksheet},
+    DataTableDefinition, DataTableInput,
 };
 
 use crate::export::conditional_formatting::get_conditional_formatting_xml;
@@ -52,7 +52,9 @@ fn write_data_table(
     value: &FormulaValue,
     definition: DataTableDefinition,
 ) {
-    let Some(range) = get_range_str(row, column, size.0, size.1) else { return };
+    let Some(range) = get_range_str(row, column, size.0, size.1) else {
+        return;
+    };
     let col = number_to_column(column).unwrap();
     let style = get_cell_style_attribute(style);
     let kind = match value {
@@ -61,7 +63,11 @@ fn write_data_table(
         FormulaValue::Text(_) => r#" t="str""#,
         FormulaValue::Error { .. } | FormulaValue::Unevaluated => r#" t="e""#,
     };
-    write!(xml, r#"<c r="{col}{row}"{style}{kind}><f t="dataTable" ref="{range}""#).unwrap();
+    write!(
+        xml,
+        r#"<c r="{col}{row}"{style}{kind}><f t="dataTable" ref="{range}""#
+    )
+    .unwrap();
     let (first, second) = match (definition.row, definition.column) {
         (DataTableInput::Unused, column) => (column, DataTableInput::Unused),
         (row, DataTableInput::Unused) => {
@@ -85,7 +91,7 @@ fn write_data_table(
     }
     xml.push_str("/><v>");
     match value {
-        FormulaValue::Boolean(value) => xml.push(if *value {'1'} else {'0'}),
+        FormulaValue::Boolean(value) => xml.push(if *value { '1' } else { '0' }),
         FormulaValue::Number(value) => write!(xml, "{value}").unwrap(),
         FormulaValue::Text(value) => xml.push_str(&escape_xml(value)),
         FormulaValue::Error { ei, .. } => write!(xml, "{ei}").unwrap(),
@@ -253,12 +259,22 @@ fn write_sheet_data(
         xml.push('>');
         for (column_index, cell) in worksheet.sheet_data.cells_in_row(row_index) {
             let column_name = number_to_column(column_index).unwrap();
-            if let Cell::ArrayFormula { f, s, r, v, kind: ArrayKind::Cse, .. } = &*cell
-                && let Some(definition) = parsed_formulas.get(*f as usize)
-                    .and_then(|(node, _)| DataTableDefinition::from_formula(node))
+            if let Cell::ArrayFormula {
+                f,
+                s,
+                r,
+                v,
+                kind: ArrayKind::Cse,
+                ..
+            } = &*cell
             {
-                write_data_table(&mut xml, row_index, column_index, *r, *s, v, definition);
-                continue;
+                if let Some(definition) = parsed_formulas
+                    .get(*f as usize)
+                    .and_then(|(node, _)| DataTableDefinition::from_formula(node))
+                {
+                    write_data_table(&mut xml, row_index, column_index, *r, *s, v, definition);
+                    continue;
+                }
             }
             match &*cell {
                 Cell::EmptyCell { s } => {
@@ -575,13 +591,19 @@ impl WorksheetXml<'_> {
         let color = &self.worksheet.color;
         if color.is_some() || filtered || !additional_properties.is_empty() {
             let offset = self.header.find("<dimension ").ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "Missing worksheet dimension")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Missing worksheet dimension",
+                )
             })?;
             let (root, content) = self.header.split_at(offset);
             let filter_mode = if filtered { r#" filterMode="1""# } else { "" };
             let tab_color = get_color_xml(color, "tabColor");
             writer.write_all(root.as_bytes())?;
-            write!(writer, "<sheetPr{filter_mode}>{tab_color}{additional_properties}</sheetPr>")?;
+            write!(
+                writer,
+                "<sheetPr{filter_mode}>{tab_color}{additional_properties}</sheetPr>"
+            )?;
             writer.write_all(content.as_bytes())?;
         } else {
             writer.write_all(self.header.as_bytes())?;

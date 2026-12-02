@@ -549,11 +549,12 @@ impl<'a> Model<'a> {
         // The only changes to that sheet within an evaluation are the dropping
         // of stale spill cells: an anchor's own when it gave them up, a marked
         // anchor's when it is marked.
-        let mut spills_before = if full_pass && (roots.is_none() || !self.evaluation.anchor_order.is_empty()) {
-            self.dynamic_spills()
-        } else {
-            Vec::new()
-        };
+        let mut spills_before =
+            if full_pass && (roots.is_none() || !self.evaluation.anchor_order.is_empty()) {
+                self.dynamic_spills()
+            } else {
+                Vec::new()
+            };
         let mut log = RestartLog::new();
         while let Some(restart) = self.run_pass(&log.circular, roots) {
             let marked = log.record(&restart, &mut self.evaluation.anchor_order);
@@ -610,9 +611,13 @@ impl<'a> Model<'a> {
     ) -> T {
         let mut plan = visibility::plan(self, &[key(input)], None);
         run(&mut |value| {
-            self.update_cell_with_number(input.sheet, input.row, input.column, value).ok()?;
+            self.update_cell_with_number(input.sheet, input.row, input.column, value)
+                .ok()?;
             plan = self.recalculate_selection(plan.take());
-            match self.get_cell_value_by_index(output.sheet, output.row, output.column).ok()? {
+            match self
+                .get_cell_value_by_index(output.sheet, output.row, output.column)
+                .ok()?
+            {
                 CellValue::Number(value) if value.is_finite() => Some(value),
                 _ => None,
             }
@@ -821,7 +826,11 @@ impl<'a> Model<'a> {
 
     /// One pass over the workbook: anchors first, then every formula. Returns
     /// the reason the pass had to be abandoned, if any.
-    fn run_pass(&mut self, circular_anchors: &[CellKey], roots: Option<&[CellReferenceIndex]>) -> Option<Restart> {
+    fn run_pass(
+        &mut self,
+        circular_anchors: &[CellKey],
+        roots: Option<&[CellReferenceIndex]>,
+    ) -> Option<Restart> {
         let state = &mut self.evaluation;
         state.cells.clear();
         state.stack.clear();
@@ -1171,14 +1180,18 @@ impl<'a> Model<'a> {
     }
 
     /// Runs the parsed formula and turns a reference into a value or an array.
-    fn compute_formula(&mut self, cell_reference: CellReferenceIndex, cell: FormulaCell) -> CalcResult {
+    fn compute_formula(
+        &mut self,
+        cell_reference: CellReferenceIndex,
+        cell: FormulaCell,
+    ) -> CalcResult {
         // Shares the formula, it does not copy it.
         let node =
             Arc::clone(&self.parsed_formulas[cell_reference.sheet as usize][cell.f as usize].0);
-        if let Some((false, bounds)) = cell.array
-            && let Some(definition) = crate::DataTableDefinition::from_formula(&node)
-        {
-            return self.compute_data_table(cell_reference, bounds, definition);
+        if let Some((false, bounds)) = cell.array {
+            if let Some(definition) = crate::DataTableDefinition::from_formula(&node) {
+                return self.compute_data_table(cell_reference, bounds, definition);
+            }
         }
         match self.evaluate_node_in_context(&node, cell_reference) {
             CalcResult::Range { left, right } => {
