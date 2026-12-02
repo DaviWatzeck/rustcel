@@ -588,7 +588,7 @@ impl SavedSort {
         let mut fields = Vec::new();
         loop {
             match xml.read_event().ok()? {
-                Event::Start(tag) if tag.local_name().as_ref() == b"sortState" => {
+                Event::Start(tag) if tag.local_name().as_ref() == "sortState" => {
                     area = range(&tag);
                     ordinary_rows = ["columnSort", "caseSensitive"].into_iter().all(|name| {
                         matches!(
@@ -597,7 +597,7 @@ impl SavedSort {
                         )
                     });
                 }
-                Event::Empty(tag) if tag.local_name().as_ref() == b"sortCondition" => {
+                Event::Empty(tag) if tag.local_name().as_ref() == "sortCondition" => {
                     let field = range(&tag)?;
                     ordinary_rows &= field.left == field.right;
                     fields.push((field.left, sort_order(&tag).ok()?));
