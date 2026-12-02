@@ -445,6 +445,19 @@ mod tests {
         assert!(selected.contains(LAST_ROW, LAST_COLUMN));
         assert!(!selected.contains(2, 1));
         assert!(!selected.contains(3, 2));
+        for (row, col) in [(1, 1), (2, 1), (3, 2), (LAST_ROW, LAST_COLUMN)] {
+            book.update_cell_with_number(0, row, col, 7.).unwrap();
+        }
+        let mut cleared = book.clear_cell_areas(0, &selected).unwrap();
+        assert_eq!(cleared.len(), 2);
+        assert_eq!(book.get_formatted_cell_value(0, 2, 1).unwrap(), "7");
+        assert_eq!(book.get_formatted_cell_value(0, 3, 2).unwrap(), "7");
+        cleared.swap(&mut book);
+        assert_eq!(
+            book.get_formatted_cell_value(0, LAST_ROW, LAST_COLUMN)
+                .unwrap(),
+            "7"
+        );
         let hidden = GridRange::between((1, 2), (4, 2));
         assert!(
             book.select_visible_cells(0, CellScope::Range(hidden))

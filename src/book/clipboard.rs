@@ -1286,6 +1286,7 @@ impl Book {
     }
 
     pub fn clear_grid(&mut self, sheet: u32, range: GridRange) -> Result<BlockEdit> {
+        range.validate()?;
         let worksheet = self.workbook.worksheet(sheet)?;
         let merges: Vec<_> = worksheet
             .merged_cells
@@ -1306,27 +1307,25 @@ impl Book {
         }) {
             return Err("Inclua toda a célula mesclada para limpar seu conteúdo.".into());
         }
-        let hidden: HashSet<_> = worksheet
-            .rows
-            .iter()
-            .filter(|row| row.hidden)
-            .map(|row| row.r)
-            .collect();
-        let writes = (range.top..=range.bottom)
-            .filter(|row| !hidden.contains(row))
-            .flat_map(|row| {
-                (range.left..=range.right)
-                    .map(move |column| (row, column, WriteValue::Input(String::new())))
+        self.clear_stored_cells(sheet, range, |row, column| {
+            !merges.iter().any(|merge| {
+                merge.contains(row, column) && (merge.row, merge.column) != (row, column)
             })
-            .filter(|&(row, column, _)| {
-                !merges.iter().any(|merge| {
-                    merge.contains(row, column) && (merge.row, merge.column) != (row, column)
-                })
-            });
-        self.write_block(sheet, writes, &[], &[])
+        })
     }
 
     pub fn clear_cell_areas(&mut self, sheet: u32, areas: &super::CellAreas) -> Result<BlockEdit> {
+        self.clear_stored_cells(sheet, areas.bounds(), |row, column| {
+            areas.contains(row, column)
+        })
+    }
+
+    fn clear_stored_cells(
+        &mut self,
+        sheet: u32,
+        range: GridRange,
+        includes: impl Fn(i32, i32) -> bool,
+    ) -> Result<BlockEdit> {
         let worksheet = self.workbook.worksheet(sheet)?;
         let hidden: HashSet<_> = worksheet
             .rows
@@ -1334,9 +1333,35 @@ impl Book {
             .filter(|row| row.hidden)
             .map(|row| row.r)
             .collect();
-        let writes = areas
-            .coordinates()
-            .filter(|(row, _)| !hidden.contains(row))
+        let data = &worksheet.sheet_data;
+        let eligible = |row, column| !hidden.contains(&row) && includes(row, column);
+        let mut targets: Vec<_> = data
+            .row_indices()
+            .skip_while(|&row| row < range.top)
+            .take_while(|&row| row <= range.bottom)
+            .filter(|row| !hidden.contains(row))
+            .flat_map(|row| {
+                data.cells_in_row_between(row, range.left, range.right)
+                    .map(move |(column, cell)| (row, column, cell))
+            })
+            .filter_map(|(row, column, cell)| {
+                (!matches!(&*cell, Cell::EmptyCell { .. }) && includes(row, column))
+                    .then_some((row, column))
+            })
+            .collect();
+        if !worksheet.links.is_empty() {
+            targets.extend(
+                worksheet
+                    .links
+                    .keys()
+                    .copied()
+                    .filter(|&(row, column)| range.contains(row, column) && eligible(row, column)),
+            );
+            targets.sort_unstable();
+            targets.dedup();
+        }
+        let writes = targets
+            .into_iter()
             .map(|(row, column)| (row, column, WriteValue::Input(String::new())));
         self.write_block(sheet, writes, &[], &[])
     }
