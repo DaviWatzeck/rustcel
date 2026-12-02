@@ -563,11 +563,11 @@ mod tests {
             book.get_cell_value_by_index(0, 2, 3).unwrap(),
             CellValue::String("Aberto".into())
         );
-        assert_eq!(book.data_validations.get(&0), previous.as_ref());
+        assert!(book.data_validations.get(&0) == previous.as_ref());
         edit.swap(&mut book);
-        assert_eq!(book.data_validations.get(&0), previous.as_ref());
+        assert!(book.data_validations.get(&0) == previous.as_ref());
         edit.swap(&mut book);
-        assert_eq!(book.data_validations.get(&0), previous.as_ref());
+        assert!(book.data_validations.get(&0) == previous.as_ref());
     }
 
     #[test]
