@@ -1123,6 +1123,60 @@ fn replay_conditional_highlight() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_sort_appearance() -> book::Result<()> {
+    use book::{SortDirection, SortLevel, SortOrder};
+    use rustcel::filter::ColorFilterKind;
+
+    let input: String =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (1, 1), &input)?;
+    for (row, fill) in [(2, "#00A0A0"), (4, "#E00000"), (5, "#E00000")] {
+        book.format_grid(
+            0,
+            GridRange::between((row, 1), (row, 1)),
+            &FormatPatch {
+                fill: Some(fill.into()),
+                ..Default::default()
+            },
+        )?;
+    }
+    let location = GridRange::between((1, 1), (1, 1));
+    let target = book.sort_target(0, location, (1, 1))?;
+    let color = |rgb, last| SortLevel {
+        column: 1,
+        order: SortOrder::Color {
+            kind: ColorFilterKind::Fill,
+            rgb: Some(rgb),
+            last,
+        },
+    };
+    let levels = [
+        color(0xE00000, false),
+        color(0x00A0A0, true),
+        SortLevel {
+            column: 2,
+            order: SortOrder::Value(SortDirection::Ascending),
+        },
+    ];
+    let mut edit = book.plan_sort_levels(target, &levels)?;
+    edit.swap(&mut book)?;
+    let rows = |book: &book::Book| (2..=5).map(|row| cell(book, 0, row, 1)).collect::<Vec<_>>();
+    let sorted = rows(&book);
+    let mut target = book.sort_target(0, location, (1, 1))?;
+    let saved = book.saved_sort_levels(&mut target).as_deref() == Some(&levels[..]);
+    edit.swap(&mut book)?;
+    println!(
+        "{}",
+        json!({
+            "levels_saved": saved,
+            "sorted": sorted,
+            "undo": rows(&book),
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1867,6 +1921,7 @@ fn run() -> book::Result<()> {
         Some("remove-duplicates") => return replay_remove_duplicates(),
         Some("fill-series") => return replay_fill_series(),
         Some("conditional-highlight") => return replay_conditional_highlight(),
+        Some("sort-appearance") => return replay_sort_appearance(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

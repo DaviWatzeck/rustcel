@@ -1,5 +1,5 @@
 use crate::{
-    book::{DEFAULT_ZOOM, GridRange, MAX_ZOOM, MIN_ZOOM, SortDirection, SortKey},
+    book::{DEFAULT_ZOOM, GridRange, MAX_ZOOM, MIN_ZOOM, SortDirection, SortLevel, SortOrder},
     filter::{
         Bound, ColorFilterKind, Criterion, DateGroup, DynamicBounds, DynamicFilter,
         FilterCondition, FilterCriteria, FilterSelection, IconFilter, RankFilter, Relation,
@@ -486,25 +486,161 @@ pub(crate) enum TableFormulaKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SavedSort(String);
 
+enum StoredSortOrder {
+    Value(SortDirection),
+    Color(ColorFilterKind, u32, bool),
+    Icon(IconFilter, bool),
+}
+
+fn sort_order(tag: &BytesStart<'_>) -> Result<StoredSortOrder> {
+    let invalid = "A área usa um critério de classificação avançado.";
+    let last = match attr(tag, "descending")?.as_deref() {
+        Some("true" | "1") => true,
+        None | Some("false" | "0") => false,
+        _ => return Err(invalid.into()),
+    };
+    Ok(match attr(tag, "sortBy")?.as_deref() {
+        None | Some("value") => StoredSortOrder::Value(if last {
+            SortDirection::Descending
+        } else {
+            SortDirection::Ascending
+        }),
+        Some(order @ ("cellColor" | "fontColor")) => {
+            let kind = if order == "cellColor" {
+                ColorFilterKind::Fill
+            } else {
+                ColorFilterKind::Font
+            };
+            let id = attr(tag, "dxfId")?
+                .and_then(|id| id.parse().ok())
+                .ok_or(invalid)?;
+            StoredSortOrder::Color(kind, id, last)
+        }
+        Some("icon") => {
+            let set = attr(tag, "iconSet")?
+                .and_then(|name| ExcelIconSet::from_name(&name))
+                .ok_or(invalid)?;
+            let index = attr(tag, "iconId")?
+                .map(|id| id.parse().map_err(|_| invalid))
+                .transpose()?;
+            let icon = IconFilter::new(set, index).ok_or(invalid)?;
+            StoredSortOrder::Icon(icon, last)
+        }
+        _ => return Err(invalid.into()),
+    })
+}
+
 impl SavedSort {
-    pub fn for_rows(data: GridRange, primary: SortKey, secondary: Option<SortKey>) -> Self {
+    pub fn for_levels(
+        data: GridRange,
+        levels: &[SortLevel],
+        mut color_id: impl FnMut(ColorFilterKind, Option<u32>) -> Result<u32>,
+    ) -> Result<Self> {
         let left = number_to_column(data.left).unwrap();
         let right = number_to_column(data.right).unwrap();
         let GridRange { top, bottom, .. } = data;
         let mut xml = format!(r#"<sortState ref="{left}{top}:{right}{bottom}">"#);
-        for key in [Some(primary), secondary].into_iter().flatten() {
-            let col = number_to_column(key.column).unwrap();
-            let descending = if key.direction == SortDirection::Descending {
-                r#" descending="1""#
-            } else {
-                ""
+        for level in levels {
+            let col = number_to_column(level.column).unwrap();
+            write!(xml, r#"<sortCondition ref="{col}{top}:{col}{bottom}""#)
+                .map_err(|e| e.to_string())?;
+            let last = match level.order {
+                SortOrder::Value(direction) => direction == SortDirection::Descending,
+                SortOrder::Color { kind, rgb, last } => {
+                    let by = if kind == ColorFilterKind::Fill {
+                        "cellColor"
+                    } else {
+                        "fontColor"
+                    };
+                    let id = color_id(kind, rgb)?;
+                    write!(xml, r#" sortBy="{by}" dxfId="{id}""#).map_err(|e| e.to_string())?;
+                    last
+                }
+                SortOrder::Icon { icon, last } => {
+                    write!(xml, r#" sortBy="icon" iconSet="{}""#, icon.set.name())
+                        .map_err(|e| e.to_string())?;
+                    if let Some(index) = icon.index {
+                        write!(xml, r#" iconId="{index}""#).map_err(|e| e.to_string())?;
+                    }
+                    last
+                }
             };
-            xml.push_str(&format!(
-                r#"<sortCondition ref="{col}{top}:{col}{bottom}"{descending}/>"#
-            ));
+            if last {
+                xml.push_str(r#" descending="1""#);
+            }
+            xml.push_str("/>");
         }
         xml.push_str("</sortState>");
-        Self(xml)
+        Ok(Self(xml))
+    }
+
+    fn decode(&self) -> Option<(GridRange, bool, Vec<(i32, StoredSortOrder)>)> {
+        let range = |tag: &BytesStart<'_>| -> Option<GridRange> {
+            let reference = attr(tag, "ref").ok()??;
+            let (start, end) = reference
+                .split_once(':')
+                .unwrap_or((&reference, &reference));
+            Some(GridRange::between(coordinate(start)?, coordinate(end)?))
+        };
+        let mut xml = Reader::from_str(&self.0);
+        let mut area = None;
+        let mut ordinary_rows = true;
+        let mut fields = Vec::new();
+        loop {
+            match xml.read_event().ok()? {
+                Event::Start(tag) if tag.local_name().as_ref() == b"sortState" => {
+                    area = range(&tag);
+                    ordinary_rows = ["columnSort", "caseSensitive"].into_iter().all(|name| {
+                        matches!(
+                            attr(&tag, name).ok().flatten().as_deref(),
+                            None | Some("0" | "false")
+                        )
+                    });
+                }
+                Event::Empty(tag) if tag.local_name().as_ref() == b"sortCondition" => {
+                    let field = range(&tag)?;
+                    ordinary_rows &= field.left == field.right;
+                    fields.push((field.left, sort_order(&tag).ok()?));
+                }
+                Event::Eof => return Some((area?, ordinary_rows, fields)),
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn levels(
+        &self,
+        mut color: impl FnMut(ColorFilterKind, u32) -> Option<Option<u32>>,
+    ) -> Option<(GridRange, Vec<SortLevel>)> {
+        let (data, ordinary_rows, fields) = self.decode()?;
+        if !ordinary_rows || fields.is_empty() {
+            return None;
+        }
+        let levels = fields
+            .into_iter()
+            .map(|(column, order)| {
+                let order = match order {
+                    StoredSortOrder::Value(direction) => SortOrder::Value(direction),
+                    StoredSortOrder::Icon(icon, last) => SortOrder::Icon { icon, last },
+                    StoredSortOrder::Color(kind, id, last) => SortOrder::Color {
+                        kind,
+                        rgb: color(kind, id)?,
+                        last,
+                    },
+                };
+                Some(SortLevel { column, order })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((data, levels))
+    }
+
+    fn color_formats(&self) -> impl Iterator<Item = (ColorFilterKind, u32)> {
+        self.decode().into_iter().flat_map(|(_, _, fields)| {
+            fields.into_iter().filter_map(|(_, order)| match order {
+                StoredSortOrder::Color(kind, id, _) => Some((kind, id)),
+                _ => None,
+            })
+        })
     }
 
     pub(crate) fn remap_rows(
@@ -1203,9 +1339,18 @@ fn find_sort(xml: &str) -> Result<Option<(SavedSort, std::ops::Range<usize>)>> {
                 start = Some(offset);
             }
             Event::Empty(tag) if tag.name().as_ref() == "sortCondition" && start.is_some() => {
-                if !simple_attributes(&tag, &[b"ref", b"descending", b"sortBy"])
-                    || attr(&tag, "ref")?.is_none()
-                    || attr(&tag, "sortBy")?.is_some_and(|v| v != "value")
+                if !simple_attributes(
+                    &tag,
+                    &[
+                        b"ref",
+                        b"descending",
+                        b"sortBy",
+                        b"dxfId",
+                        b"iconSet",
+                        b"iconId",
+                    ],
+                ) || attr(&tag, "ref")?.is_none()
+                    || sort_order(&tag).is_err()
                 {
                     return Err("A área usa um critério de classificação avançado.".into());
                 }
@@ -1854,27 +1999,35 @@ pub(crate) fn write_workbook_with_parts(
     let mut dest = ZipWriter::new(dest);
     let mut fill_filters = HashSet::new();
     let mut automatic_font_filters = HashSet::new();
-    for rule in filters
+    let color_filters = filters
         .values()
         .chain(table_parts.values().filter_map(|part| part.filter.as_ref()))
         .filter_map(|filter| filter.criteria.as_ref())
         .flat_map(|rules| rules.values())
-    {
-        match rule {
-            Criterion::Color(ColorFilterKind::Fill, id) => {
-                fill_filters.insert(*id as usize);
+        .filter_map(|rule| match rule {
+            Criterion::Color(kind, id) => Some((*kind, *id)),
+            _ => None,
+        });
+    let color_sorts = sorts
+        .values()
+        .chain(table_parts.values().filter_map(|part| part.sort.as_ref()))
+        .flat_map(SavedSort::color_formats);
+    for (kind, id) in color_filters.chain(color_sorts) {
+        match kind {
+            ColorFilterKind::Fill => {
+                fill_filters.insert(id as usize);
             }
-            Criterion::Color(ColorFilterKind::Font, id)
+            ColorFilterKind::Font
                 if source
                     .workbook
                     .styles
                     .dxfs
-                    .get(*id as usize)
+                    .get(id as usize)
                     .is_some_and(|dxf| {
                         dxf.font.as_ref().is_none_or(|font| font.color.is_none())
                     }) =>
             {
-                automatic_font_filters.insert(*id as usize);
+                automatic_font_filters.insert(id as usize);
             }
             _ => {}
         }

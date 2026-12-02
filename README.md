@@ -84,6 +84,12 @@ Em **Página Inicial → Formatação Condicional → Valores Duplicados…**, e
 
 Em **Gerenciar regras…**, edite o intervalo, o critério e a prioridade das regras. Use **Ctrl+Z** para desfazer mudanças. As regras são salvas no XLSX.
 
+## Classificar por cor ou ícone
+
+Em **Dados → Classificar**, escolha uma coluna e classifique por valor, cor da célula, cor da fonte ou ícone. Para cor e ícone, escolha o destaque e indique se os registros devem ficar no topo ou no final. Use **Adicionar nível** para combinar critérios, inclusive cores diferentes da mesma coluna. Os níveis mais altos têm prioridade.
+
+A classificação mantém as linhas ocultas nas posições originais. Os critérios são salvos no XLSX, e **Ctrl+Z** restaura a ordem anterior.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

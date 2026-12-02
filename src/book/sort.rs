@@ -1,6 +1,10 @@
 use super::{Book, GridRange, Result, address, table_limits};
-use crate::xlsx_filter::SavedSort;
+use crate::{
+    filter::{ColorFilterKind, IconFilter},
+    xlsx_filter::SavedSort,
+};
 use ironcalc::base::{
+    cf_types::CellIcon,
     expressions::{
         parser::{Node, stringify::to_localized_string},
         types::CellReferenceRC,
@@ -12,7 +16,7 @@ use ironcalc::base::{
 use serde::Deserialize;
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -29,6 +33,42 @@ pub struct SortKey {
     pub direction: SortDirection,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortOrder {
+    Value(SortDirection),
+    Color {
+        kind: ColorFilterKind,
+        rgb: Option<u32>,
+        last: bool,
+    },
+    Icon {
+        icon: IconFilter,
+        last: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SortLevel {
+    pub column: i32,
+    pub order: SortOrder,
+}
+
+impl From<SortKey> for SortLevel {
+    fn from(key: SortKey) -> Self {
+        Self {
+            column: key.column,
+            order: SortOrder::Value(key.direction),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SortAppearance {
+    pub fills: Vec<Option<u32>>,
+    pub fonts: Vec<Option<u32>>,
+    pub icons: Vec<IconFilter>,
+}
+
 #[derive(Clone)]
 pub struct SortTarget {
     pub area: GridRange,
@@ -36,6 +76,15 @@ pub struct SortTarget {
     pub fixed_header: bool,
     pub(crate) sheet: u32,
     pub(crate) table: Option<String>,
+}
+
+impl SortTarget {
+    pub fn data_area(&self) -> GridRange {
+        GridRange {
+            top: self.area.top + i32::from(self.has_header || self.fixed_header),
+            ..self.area
+        }
+    }
 }
 
 impl Book {
@@ -110,6 +159,100 @@ impl Book {
             sheet,
             table: None,
         })
+    }
+
+    pub fn sort_appearance(&self, target: &SortTarget, column: i32) -> Result<SortAppearance> {
+        let data = target.data_area();
+        if !(data.left..=data.right).contains(&column) {
+            return Err("Escolha uma coluna do intervalo a classificar.".into());
+        }
+        let sheet = self.workbook.worksheet(target.sheet)?;
+        let hidden = hidden_rows(sheet);
+        let mut fills = BTreeSet::new();
+        let mut fonts = BTreeSet::new();
+        let mut icons = BTreeSet::new();
+        let mut without_icon = false;
+        let check_icons = !sheet.conditional_formatting.is_empty();
+        for row in (data.top..=data.bottom).filter(|row| !hidden.contains(row)) {
+            let (fill, font) = self.filter_cell_colors(target.sheet, row, column);
+            fills.insert(fill);
+            fonts.insert(font);
+            if check_icons {
+                match self.get_cell_icon(target.sheet, row, column) {
+                    CellIcon::Excel(icon) => {
+                        icons.insert(IconFilter {
+                            set: icon.set,
+                            index: Some(icon.index),
+                        });
+                    }
+                    CellIcon::Absent => without_icon = true,
+                    CellIcon::Other => {}
+                }
+            }
+        }
+        let mut icons: Vec<_> = icons.into_iter().collect();
+        if without_icon && let Some(first) = icons.first() {
+            icons.push(IconFilter {
+                set: first.set,
+                index: None,
+            });
+        }
+        Ok(SortAppearance {
+            fills: fills.into_iter().collect(),
+            fonts: fonts.into_iter().collect(),
+            icons,
+        })
+    }
+
+    pub fn saved_sort_levels(&self, target: &mut SortTarget) -> Option<Vec<SortLevel>> {
+        let (area, levels) = self
+            .saved_sort(target)?
+            .levels(|kind, id| self.dxf_filter_color(kind, id))?;
+        let selected = target.area;
+        if area.left != selected.left
+            || area.right != selected.right
+            || area.bottom != selected.bottom
+            || area.top < selected.top
+            || area.top > selected.top + 1
+            || target.fixed_header && area.top != selected.top + 1
+        {
+            return None;
+        }
+        target.has_header = area.top > selected.top;
+        Some(levels)
+    }
+
+    fn saved_sort(&self, target: &SortTarget) -> Option<&SavedSort> {
+        if let Some(table) = &target.table {
+            self.table_parts.get(table)?.sort.as_ref()
+        } else {
+            self.saved_sorts.get(&target.sheet)
+        }
+    }
+
+    pub fn plan_sort_levels(
+        &mut self,
+        target: SortTarget,
+        levels: &[SortLevel],
+    ) -> Result<SortEdit> {
+        if !self.formula_values_current {
+            self.evaluate();
+        }
+        let mut edit = plan_sort(self, target, levels)?;
+        if edit.row_count() > 1 {
+            let initial_count = self.workbook.styles.dxfs.len();
+            let sort = SavedSort::for_levels(edit.data, levels, |kind, rgb| {
+                self.register_color_format(kind, rgb)
+            });
+            match sort {
+                Ok(sort) => edit.set_sort(self, sort),
+                Err(error) => {
+                    self.workbook.styles.dxfs.truncate(initial_count);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(edit)
     }
 }
 
@@ -312,6 +455,11 @@ impl SortEdit {
         self.changed
     }
 
+    fn set_sort(&mut self, book: &Book, sort: SavedSort) {
+        self.changed |= self.rows.len() > 1 && book.saved_sort(&self.target) != Some(&sort);
+        self.sort = Some(sort);
+    }
+
     pub fn swap(&mut self, book: &mut Book) -> Result<()> {
         let undo = self.applied;
         let sheet_index = self.target.sheet;
@@ -463,23 +611,44 @@ pub fn sort_rows(
     primary: SortKey,
     secondary: Option<SortKey>,
 ) -> Result<SortEdit> {
-    let mut data = target.area;
-    data.top += i32::from(target.has_header || target.fixed_header);
-    if data.top > data.bottom
-        || data.top < 1
-        || data.bottom > 1_048_576
-        || data.left < 1
-        || data.right > 16_384
-        || !(data.left..=data.right).contains(&primary.column)
-        || secondary.is_some_and(|key| {
-            key.column == primary.column || !(data.left..=data.right).contains(&key.column)
-        })
-    {
+    if secondary.is_some_and(|key| key.column == primary.column) {
         return Err("Escolha colunas diferentes dentro dos dados a classificar.".into());
     }
+    let levels: Vec<_> = [Some(primary), secondary]
+        .into_iter()
+        .flatten()
+        .map(SortLevel::from)
+        .collect();
+    let mut edit = plan_sort(book, target, &levels)?;
+    let sort = SavedSort::for_levels(edit.data, &levels, |_, _| unreachable!("sort by value"))?;
+    edit.set_sort(book, sort);
+    Ok(edit)
+}
+
+fn hidden_rows(sheet: &Worksheet) -> HashSet<i32> {
+    sheet
+        .rows
+        .iter()
+        .filter(|row| row.hidden)
+        .map(|row| row.r)
+        .collect()
+}
+
+fn plan_sort(book: &Book, target: SortTarget, levels: &[SortLevel]) -> Result<SortEdit> {
+    let data = target.data_area();
+    data.validate()?;
+    if levels.is_empty()
+        || levels
+            .iter()
+            .any(|level| !(data.left..=data.right).contains(&level.column))
+    {
+        return Err("Escolha os critérios e as colunas da classificação.".into());
+    }
     let sheet = book.workbook.worksheet(target.sheet)?;
-    if !sheet.comments.is_empty()
-        || !sheet.conditional_formatting.is_empty()
+    if sheet
+        .comments
+        .iter()
+        .any(|comment| address(&comment.cell_ref).is_some_and(|(row, col)| data.contains(row, col)))
         || sheet.merged_cells.iter().any(|m| {
             intersects(
                 data,
@@ -487,61 +656,78 @@ pub fn sort_rows(
             )
         })
     {
-        return Err("A classificação deste intervalo exige dados sem comentários, regras condicionais ou células mescladas.".into());
+        return Err(
+            "A classificação deste intervalo exige dados sem comentários ou células mescladas."
+                .into(),
+        );
     }
-    let hidden: HashSet<_> = sheet
-        .rows
-        .iter()
-        .filter(|row| row.hidden)
-        .map(|row| row.r)
-        .collect();
+    let hidden = hidden_rows(sheet);
     let rows: Vec<_> = (data.top..=data.bottom)
         .filter(|r| !hidden.contains(r))
         .collect();
     let mut cache = HashMap::new();
-    let mut ranked: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, &row)| {
-            let mut key = |column| {
-                let cell = sheet.cell(row, column);
-                value_key(cell.as_deref(), &book.workbook.shared_strings, &mut cache)
-            };
-            (
-                i,
-                key(primary.column),
-                secondary.map(|field| key(field.column)),
-            )
-        })
-        .collect();
-    ranked.sort_by(|(_, a, then_a), (_, b, then_b)| {
-        a.compare(b, primary.direction)
-            .then_with(|| match (then_a, then_b, secondary) {
-                (Some(a), Some(b), Some(field)) => a.compare(b, field.direction),
-                _ => Ordering::Equal,
-            })
-    });
-    let forward: Vec<_> = ranked.into_iter().map(|(i, _, _)| i).collect();
-    drop(cache);
+    let mut forward: Vec<_> = (0..rows.len()).collect();
+    // Each stable pass preserves the order established by less important levels.
+    for &level in levels.iter().rev() {
+        match level.order {
+            SortOrder::Value(direction) => {
+                let mut ranked: Vec<_> = forward
+                    .iter()
+                    .map(|&index| {
+                        let cell = sheet.cell(rows[index], level.column);
+                        (
+                            index,
+                            value_key(cell.as_deref(), &book.workbook.shared_strings, &mut cache),
+                        )
+                    })
+                    .collect();
+                ranked.sort_by(|(_, a), (_, b)| a.compare(b, direction));
+                for (entry, (index, _)) in forward.iter_mut().zip(ranked) {
+                    *entry = index;
+                }
+            }
+            order => {
+                let mut ahead = Vec::with_capacity(forward.len());
+                let mut behind = Vec::new();
+                for &index in &forward {
+                    let row = rows[index];
+                    let match_before_rest = match order {
+                        SortOrder::Color { kind, rgb, last } => {
+                            let (fill, font) =
+                                book.filter_cell_colors(target.sheet, row, level.column);
+                            let actual = if kind == ColorFilterKind::Fill {
+                                fill
+                            } else {
+                                font
+                            };
+                            (actual == rgb) != last
+                        }
+                        SortOrder::Icon { icon, last } => {
+                            icon.matches(book.get_cell_icon(target.sheet, row, level.column))
+                                != last
+                        }
+                        SortOrder::Value(_) => unreachable!(),
+                    };
+                    if match_before_rest {
+                        ahead.push(index);
+                    } else {
+                        behind.push(index);
+                    }
+                }
+                ahead.extend(behind);
+                forward = ahead;
+            }
+        }
+    }
     let mut backward = vec![0; forward.len()];
     for (destination, &source) in forward.iter().enumerate() {
         backward[source] = destination;
     }
     let formulas = prepare_formulas(book, sheet, &target, data, &rows, &forward)?;
-    let sort = SavedSort::for_rows(data, primary, secondary);
-    let previous = if let Some(table) = &target.table {
-        book.table_parts
-            .get(table)
-            .and_then(|part| part.sort.as_ref())
-    } else {
-        book.saved_sorts.get(&target.sheet)
-    };
-    let changed = rows.len() > 1
-        && (previous != Some(&sort)
-            || forward
-                .iter()
-                .enumerate()
-                .any(|(destination, &source)| destination != source));
+    let changed = forward
+        .iter()
+        .enumerate()
+        .any(|(destination, &source)| destination != source);
     let extent = sheet.dimension();
     let empty_rows = sheet
         .sheet_data
@@ -564,7 +750,7 @@ pub fn sort_rows(
         backward,
         empty_rows,
         formulas,
-        sort: Some(sort),
+        sort: None,
         changed,
         full_width: data.left <= extent.min_column && data.right >= extent.max_column,
         applied: false,
@@ -690,5 +876,168 @@ fn keep_qualified_rows(node: &mut Node, offset: i32) {
         | Node::SpillRangeOperator { child }
         | Node::UnaryKind { right: child, .. } => keep_qualified_rows(child, offset),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::{FormatPatch, blank};
+    use ironcalc::base::{
+        cf_types::{CfRuleInput, Cfvo, ExcelIcon, ExcelIconSet, Icon, IconThreshold},
+        types::Color,
+    };
+
+    fn text(book: &Book, row: i32, column: i32) -> String {
+        book.get_formatted_cell_value(0, row, column).unwrap()
+    }
+
+    #[test]
+    fn multiple_color_levels_keep_hidden_rows_and_survive_reopening() {
+        let mut book = blank();
+        book.paste_text(
+            0,
+            (1, 1),
+            "ID\tSérie\tNota\tDobro\nZ\tUm\t30\t=C2*2\nX\tDois\t20\t=C3*2\nY\tUm\t10\t=C4*2\nW\tTrês\t20\t=C5*2\nD\tDois\t5\t=C6*2\nH\tOculto\t1\t=C7*2",
+        ).unwrap();
+        for (row, fill) in [
+            (2, "#E00000"),
+            (3, "#00D0D0"),
+            (4, "#E00000"),
+            (6, "#00D0D0"),
+        ] {
+            book.format_grid(
+                0,
+                GridRange::between((row, 1), (row, 1)),
+                &FormatPatch {
+                    fill: Some(fill.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        book.edit_rows_hidden(0, 7, 7, true).unwrap();
+        let chosen = GridRange::between((1, 1), (1, 1));
+        let target = book.sort_target(0, chosen, (1, 1)).unwrap();
+        let levels = [
+            SortLevel {
+                column: 1,
+                order: SortOrder::Color {
+                    kind: ColorFilterKind::Fill,
+                    rgb: Some(0xE00000),
+                    last: false,
+                },
+            },
+            SortLevel {
+                column: 1,
+                order: SortOrder::Color {
+                    kind: ColorFilterKind::Fill,
+                    rgb: Some(0x00D0D0),
+                    last: true,
+                },
+            },
+            SortLevel {
+                column: 3,
+                order: SortOrder::Value(SortDirection::Ascending),
+            },
+            SortLevel {
+                column: 1,
+                order: SortOrder::Color {
+                    kind: ColorFilterKind::Font,
+                    rgb: None,
+                    last: false,
+                },
+            },
+        ];
+        let mut edit = book.plan_sort_levels(target, &levels).unwrap();
+        assert_eq!(edit.row_count(), 5);
+        edit.swap(&mut book).unwrap();
+        let ids = |book: &Book| (2..=7).map(|row| text(book, row, 1)).collect::<Vec<_>>();
+        assert_eq!(ids(&book), ["Y", "Z", "W", "D", "X", "H"]);
+        assert_eq!(text(&book, 2, 4), "20");
+        assert_eq!(book.get_localized_cell_content(0, 2, 4).unwrap(), "=C2*2");
+        assert_eq!(book.filter_cell_colors(0, 2, 1).0, Some(0xE00000));
+        assert_eq!(book.filter_cell_colors(0, 4, 1).0, None);
+
+        let stage = tempfile::tempdir().unwrap();
+        let path = stage.path().join("classificado.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let (reopened, limitations) = crate::book::open(&path).unwrap();
+        assert!(limitations.is_empty(), "{limitations:?}");
+        let mut target = reopened.sort_target(0, chosen, (1, 1)).unwrap();
+        assert_eq!(reopened.saved_sort_levels(&mut target).unwrap(), levels);
+        assert_eq!(ids(&reopened), ["Y", "Z", "W", "D", "X", "H"]);
+        assert!(target.has_header);
+
+        edit.swap(&mut book).unwrap();
+        assert_eq!(ids(&book), ["Z", "X", "Y", "W", "D", "H"]);
+        let mut target = book.sort_target(0, chosen, (1, 1)).unwrap();
+        assert!(book.saved_sort_levels(&mut target).is_none());
+        edit.swap(&mut book).unwrap();
+        assert_eq!(ids(&book), ["Y", "Z", "W", "D", "X", "H"]);
+    }
+
+    #[test]
+    fn table_sort_can_prioritize_conditional_icons_and_serialize_the_order() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Nome\tNota\nA\t10\nB\t40\nC\t20\nD\t80")
+            .unwrap();
+        let range = GridRange::between((1, 1), (5, 2));
+        book.create_table(0, range, "Notas", true).unwrap();
+        let set = ExcelIconSet::TrafficLights1;
+        let thresholds = [0., 30., 70.]
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let icon = ExcelIcon {
+                    set,
+                    index: index as u8,
+                };
+                IconThreshold {
+                    icon: Icon::Excel(icon),
+                    cfvo: Cfvo::Number(value),
+                    color: Color::Rgb(icon.rgb().unwrap().into()),
+                    is_strict: false,
+                }
+            })
+            .collect();
+        book.add_conditional_formatting(
+            0,
+            "B2:B5",
+            CfRuleInput::IconSet {
+                thresholds,
+                show_value: true,
+            },
+        )
+        .unwrap();
+        book.evaluate();
+        let chosen = GridRange::between((1, 2), (1, 2));
+        let target = book.sort_target(0, chosen, (1, 2)).unwrap();
+        let icon = IconFilter::new(set, Some(2)).unwrap();
+        assert!(
+            book.sort_appearance(&target, 2)
+                .unwrap()
+                .icons
+                .contains(&icon)
+        );
+        let levels = [SortLevel {
+            column: 2,
+            order: SortOrder::Icon { icon, last: false },
+        }];
+        let mut edit = book.plan_sort_levels(target, &levels).unwrap();
+        edit.swap(&mut book).unwrap();
+        let ids = |book: &Book| (2..=5).map(|r| text(book, r, 1)).collect::<Vec<_>>();
+        assert_eq!(ids(&book), ["D", "A", "B", "C"]);
+        assert!(icon.matches(book.get_cell_icon(0, 2, 2)));
+        let stage = tempfile::tempdir().unwrap();
+        let path = stage.path().join("icones.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let (reopened, limitations) = crate::book::open(&path).unwrap();
+        assert!(limitations.is_empty(), "{limitations:?}");
+        let mut target = reopened.sort_target(0, chosen, (1, 2)).unwrap();
+        assert_eq!(reopened.saved_sort_levels(&mut target).unwrap(), levels);
+        assert_eq!(ids(&reopened), ["D", "A", "B", "C"]);
+        edit.swap(&mut book).unwrap();
+        assert_eq!(ids(&book), ["A", "B", "C", "D"]);
     }
 }

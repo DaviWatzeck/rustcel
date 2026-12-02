@@ -13,6 +13,7 @@ mod save_dialog;
 mod selection_names_ui;
 mod selection_summary;
 mod series_ui;
+mod sort_ui;
 mod text_columns_ui;
 mod ui_preferences;
 mod validation_ui;
@@ -45,8 +46,9 @@ use rustcel::{
         DefinedNameEdit, Dimension, DimensionEdit, FileRevision, FillDirection, Filter, FilterEdit,
         FilterTarget, FilterUpdate, GridRange, ListValidationEdit, MergeAction, MergeEdit,
         MergeOutcome, PrintAreaEdit, RowEdit, RowVisibilityEdit, Scope, SearchAddress, SearchEdit,
-        SheetPosition, SortDirection, SortEdit, SortKey, SortTarget, StyleEdit, TabAction, TabEdit,
-        TextColumnsPlan, TotalFunction, TotalsEdit, TotalsInfo, ValidationConfirmation, ValueEntry,
+        SheetPosition, SortAppearance, SortEdit, SortLevel, SortTarget, StyleEdit, TabAction,
+        TabEdit, TextColumnsPlan, TotalFunction, TotalsEdit, TotalsInfo, ValidationConfirmation,
+        ValueEntry,
     },
     filter::{
         DynamicFilter, FilterCondition, FilterData, FilterOperator, FilterSelection, RankFilter,
@@ -56,6 +58,7 @@ use rustcel::{
 };
 use selection_names_ui::SelectionNamesDialog;
 use series_ui::{SeriesAction, SeriesDialog};
+use sort_ui::SortDialog;
 use std::{
     collections::{HashMap, VecDeque},
     ops::Range,
@@ -98,6 +101,7 @@ enum Finished {
     FilterValues(Book, book::Result<FilterPane>),
     FilterColors(Book, book::Result<filter_ui::ColorFilterDialog>),
     SortOptions(Book, book::Result<SortDialog>),
+    SortAppearance(Book, sort_ui::AppearanceKey, book::Result<SortAppearance>),
     Sorted(Book, book::Result<SortEdit>, Instant),
     Styled(Book, book::Result<(StyleEdit, Option<GridRange>)>),
     ValidationPasted(Book, book::Result<(Option<ListValidationEdit>, GridRange)>),
@@ -503,13 +507,6 @@ enum ConditionSelection {
     Dynamic(DynamicFilter),
 }
 
-struct SortDialog {
-    target: SortTarget,
-    columns: Vec<(i32, String)>,
-    primary: SortKey,
-    secondary: Option<SortKey>,
-}
-
 struct TableDialog {
     range: GridRange,
     name: String,
@@ -628,42 +625,6 @@ struct StructureResult {
     edit: SheetEdit,
     count: usize,
     view: Option<(Filter, Vec<i32>)>,
-}
-
-fn select_sort_column(
-    ui: &mut egui::Ui,
-    id: &'static str,
-    key: &mut SortKey,
-    columns: &[(i32, String)],
-    exclude: Option<i32>,
-) {
-    let selected = columns
-        .iter()
-        .find(|(column, _)| *column == key.column)
-        .map_or("", |(_, label)| label.as_str());
-    ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt((id, "column"))
-            .selected_text(selected)
-            .width(180.)
-            .show_ui(ui, |ui| {
-                for (column, label) in columns
-                    .iter()
-                    .filter(|(column, _)| Some(*column) != exclude)
-                {
-                    ui.selectable_value(&mut key.column, *column, label);
-                }
-            });
-        egui::ComboBox::from_id_salt((id, "direction"))
-            .selected_text(if key.direction == SortDirection::Ascending {
-                "Crescente"
-            } else {
-                "Decrescente"
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut key.direction, SortDirection::Ascending, "Crescente");
-                ui.selectable_value(&mut key.direction, SortDirection::Descending, "Decrescente");
-            });
-    });
 }
 
 fn comparison_label(data: FilterData, operator: FilterOperator) -> &'static str {
@@ -1126,6 +1087,16 @@ impl App {
                 match result {
                     Ok(dialog) => self.sort_dialog = Some(dialog),
                     Err(err) => self.status = err,
+                }
+            }
+            Finished::SortAppearance(model, key, result) => {
+                self.model = Some(model);
+                if let Some(dialog) = &mut self.sort_dialog {
+                    let appearance = result.unwrap_or_else(|error| {
+                        self.status = error;
+                        SortAppearance::default()
+                    });
+                    dialog.load(key, appearance);
                 }
             }
             Finished::Sorted(model, result, started) => {
@@ -4173,121 +4144,66 @@ impl App {
         };
         let (sheet, active, selected) = (self.sheet, self.active, self.selection());
         self.start(ctx.clone(), "Identificando intervalo…", move || {
-            let result = model.sort_target(sheet, selected, active).map(|target| {
-                let columns = (target.area.left..=target.area.right)
-                    .map(|column| {
-                        let letter = number_to_column(column).unwrap();
-                        let name = model
-                            .get_formatted_cell_value(sheet, target.area.top, column)
-                            .unwrap_or_default();
-                        let label = if name.is_empty() {
-                            letter
-                        } else {
-                            format!("{letter} · {name}")
-                        };
-                        (column, label)
-                    })
-                    .collect();
-                let primary = SortKey {
-                    column: active.1.clamp(target.area.left, target.area.right),
-                    direction: SortDirection::Ascending,
-                };
-                SortDialog {
-                    target,
-                    columns,
-                    primary,
-                    secondary: None,
-                }
-            });
+            let result = model
+                .sort_target(sheet, selected, active)
+                .map(|mut target| {
+                    let columns = (target.area.left..=target.area.right)
+                        .map(|column| {
+                            let letter = number_to_column(column).unwrap();
+                            let name = model
+                                .get_formatted_cell_value(sheet, target.area.top, column)
+                                .unwrap_or_default();
+                            let label = if name.is_empty() {
+                                letter
+                            } else {
+                                format!("{letter} · {name}")
+                            };
+                            (column, label)
+                        })
+                        .collect();
+                    let column = active.1.clamp(target.area.left, target.area.right);
+                    let saved = model.saved_sort_levels(&mut target);
+                    SortDialog::new(target, columns, column, saved)
+                });
             Finished::SortOptions(model, result)
         });
     }
 
     fn show_sort_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.sort_dialog else {
+        let (Some(dialog), Some(_)) = (&mut self.sort_dialog, &self.model) else {
             return;
         };
-        let mut apply = false;
-        let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::new("sort_values")).show(ctx, |ui| {
-            let GridRange {
-                top,
-                bottom,
-                left,
-                right,
-            } = dialog.target.area;
-            let left = number_to_column(left).unwrap();
-            let right = number_to_column(right).unwrap();
-            ui.heading(format!("Classificar {left}{top}:{right}{bottom}"));
-            ui.add_enabled_ui(!dialog.target.fixed_header, |ui| {
-                ui.checkbox(
-                    &mut dialog.target.has_header,
-                    "A primeira linha é o cabeçalho",
-                );
-            });
-            ui.label("Classificar por");
-            select_sort_column(
-                ui,
-                "primary_sort",
-                &mut dialog.primary,
-                &dialog.columns,
-                None,
-            );
-            let first_other = dialog
-                .columns
-                .iter()
-                .find(|(c, _)| *c != dialog.primary.column);
-            if let Some((first_other, _)) = first_other {
-                if let Some(secondary) = &mut dialog.secondary {
-                    if secondary.column == dialog.primary.column {
-                        secondary.column = *first_other;
-                    }
-                    ui.label("Depois por");
-                    select_sort_column(
-                        ui,
-                        "secondary_sort",
-                        secondary,
-                        &dialog.columns,
-                        Some(dialog.primary.column),
-                    );
-                    if ui.button("Remover segundo critério").clicked() {
-                        dialog.secondary = None;
-                    }
-                } else if ui.button("Adicionar segundo critério").clicked() {
-                    dialog.secondary = Some(SortKey {
-                        column: *first_other,
-                        direction: SortDirection::Ascending,
-                    });
-                }
+        match dialog.show(ctx) {
+            Some(sort_ui::Action::Cancel) => self.sort_dialog = None,
+            Some(sort_ui::Action::Apply(levels)) => {
+                let dialog = self.sort_dialog.take().unwrap();
+                self.apply_sort(ctx, dialog.target, levels);
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                apply = ui.button(RichText::new("Classificar").strong()).clicked();
-                cancel = ui.button("Cancelar").clicked();
-            });
-        });
-        if apply {
-            let dialog = self.sort_dialog.take().unwrap();
-            self.apply_sort(ctx, dialog.target, dialog.primary, dialog.secondary);
-        } else if cancel || modal.should_close() {
-            self.sort_dialog = None;
+            Some(sort_ui::Action::Load(key)) => {
+                let target = dialog.target.clone();
+                let model = self.model.take().unwrap();
+                self.start(
+                    ctx.clone(),
+                    "Lendo cores e ícones da coluna…",
+                    move || {
+                        let appearance = model.sort_appearance(&target, key.0);
+                        Finished::SortAppearance(model, key, appearance)
+                    },
+                );
+            }
+            None => {}
         }
     }
 
-    fn apply_sort(
-        &mut self,
-        ctx: &egui::Context,
-        target: SortTarget,
-        primary: SortKey,
-        secondary: Option<SortKey>,
-    ) {
+    fn apply_sort(&mut self, ctx: &egui::Context, target: SortTarget, levels: Vec<SortLevel>) {
         let Some(mut model) = self.model.take() else {
             return;
         };
         let started = Instant::now();
         self.start(ctx.clone(), "Classificando linhas…", move || {
-            let result =
-                book::sort_rows(&model, target, primary, secondary).and_then(|mut edit| {
+            let result = model
+                .plan_sort_levels(target, &levels)
+                .and_then(|mut edit| {
                     if edit.changed() {
                         edit.swap(&mut model)?;
                     }
@@ -9804,6 +9720,65 @@ mod tests {
         assert!(limitations.is_empty(), "{limitations:?}");
         assert_eq!(fill(&saved, 2), green);
         assert_eq!(saved.get_localized_cell_content(0, 2, 1).unwrap(), "=A1*2");
+    }
+
+    #[test]
+    fn data_sort_ribbon_loads_colors_and_orders_two_levels() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(0, (1, 1), "Item\tNota\nA\t20\nB\t10\nC\t5")
+            .unwrap();
+        model
+            .format_grid(
+                0,
+                GridRange::between((3, 1), (4, 1)),
+                &book::FormatPatch {
+                    fill: Some("#E00000".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        app.load(model, "Notas".into());
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Can’t find {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Dados");
+        click(&mut app, "Classificar…");
+        finish_job(&mut app, &ctx);
+        click(&mut app, "Valores de célula");
+        click(&mut app, "Cor da célula");
+        finish_job(&mut app, &ctx);
+        click(&mut app, "Adicionar nível");
+        click(&mut app, "Classificar");
+        finish_job(&mut app, &ctx);
+        let ids = |app: &App| {
+            (2..=4)
+                .map(|row| {
+                    app.model
+                        .as_ref()
+                        .unwrap()
+                        .get_formatted_cell_value(0, row, 1)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&app), ["C", "B", "A"]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Z, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(ids(&app), ["A", "B", "C"]);
     }
 
     #[test]

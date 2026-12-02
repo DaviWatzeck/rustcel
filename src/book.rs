@@ -73,7 +73,9 @@ pub use navigation::{
 pub use search::{SearchAddress, SearchEdit, SearchIn, SearchOrder, SearchQuery, SearchScope};
 pub use sheet_columns::{ColumnEdit, column_edit};
 pub use sheet_rows::{insertion, selected_row_deletion};
-pub use sort::{SortDirection, SortEdit, SortKey, SortTarget, sort_rows};
+pub use sort::{
+    SortAppearance, SortDirection, SortEdit, SortKey, SortLevel, SortOrder, SortTarget, sort_rows,
+};
 pub use table::{CreateTableEdit, TableOutline};
 pub use tabs::{TabAction, TabEdit};
 pub(crate) use totals::TotalSetting;
@@ -1736,6 +1738,18 @@ impl Book {
         rgb: Option<u32>,
     ) -> Result<FilterUpdate> {
         self.filter_criteria(&target)?;
+        let initial_count = self.workbook.styles.dxfs.len();
+        let id = self.register_color_format(kind, rgb)?;
+        let result = self.track_filter_change(target.sheet, |book| {
+            book.apply_filter_criterion(target, Some(Criterion::Color(kind, id)))
+        });
+        if result.is_err() {
+            self.workbook.styles.dxfs.truncate(initial_count);
+        }
+        result
+    }
+
+    fn register_color_format(&mut self, kind: ColorFilterKind, rgb: Option<u32>) -> Result<u32> {
         let color = match rgb {
             Some(rgb) if rgb <= 0xFF_FF_FF => Color::Rgb(format!("#{rgb:06X}")),
             Some(_) => return Err("Cor RGB inválida.".into()),
@@ -1764,13 +1778,7 @@ impl Book {
         if index == initial_count {
             formats.push(differential);
         }
-        let result = self.track_filter_change(target.sheet, |book| {
-            book.apply_filter_criterion(target, Some(Criterion::Color(kind, id)))
-        });
-        if result.is_err() {
-            self.workbook.styles.dxfs.truncate(initial_count);
-        }
-        result
+        Ok(id)
     }
 
     pub fn edit_clear_filter(&mut self, sheet: u32) -> Result<FilterUpdate> {
