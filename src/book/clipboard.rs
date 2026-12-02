@@ -1,0 +1,1075 @@
+use super::{Book, Result, ValidationConfirmation, ValueEntry};
+use crate::xlsx_filter::DataValidations;
+use ironcalc::base::{
+    expressions::{
+        parser::{Node, stringify::to_localized_string},
+        types::CellReferenceRC,
+    },
+    language::get_language,
+    locale::get_locale,
+    types::{Cell, Link, Worksheet},
+};
+use std::{collections::HashSet, sync::Arc};
+
+mod append;
+mod fill;
+mod merging;
+mod text_columns;
+mod width;
+use append::{TableAppend, TableExtent, TableRowShift};
+pub use fill::FillDirection;
+pub use merging::{MergeAction, MergeEdit, MergeOutcome};
+pub use text_columns::{TextColumnsPlan, TextSplit};
+use width::{TableWidth, TableWidthEdit};
+
+const MAX_ROW: i32 = 1_048_576;
+const MAX_COLUMN: i32 = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridRange {
+    pub top: i32,
+    pub left: i32,
+    pub bottom: i32,
+    pub right: i32,
+}
+
+impl GridRange {
+    pub fn between(a: (i32, i32), b: (i32, i32)) -> Self {
+        Self {
+            top: a.0.min(b.0),
+            left: a.1.min(b.1),
+            bottom: a.0.max(b.0),
+            right: a.1.max(b.1),
+        }
+    }
+
+    fn for_block(origin: (i32, i32), height: usize, width: usize) -> Result<Self> {
+        let last_row = i64::from(origin.0) + height as i64 - 1;
+        let last_column = i64::from(origin.1) + width as i64 - 1;
+        if origin.0 < 1
+            || origin.1 < 1
+            || last_row > i64::from(MAX_ROW)
+            || last_column > i64::from(MAX_COLUMN)
+        {
+            return Err("O bloco ultrapassa os limites da planilha.".into());
+        }
+        Ok(Self::between(origin, (last_row as i32, last_column as i32)))
+    }
+
+    pub(crate) fn contains(self, row: i32, column: i32) -> bool {
+        (self.top..=self.bottom).contains(&row) && (self.left..=self.right).contains(&column)
+    }
+}
+
+#[derive(Default, PartialEq)]
+struct CellState {
+    cell: Option<Cell>,
+    link: Option<Link>,
+}
+
+impl CellState {
+    fn read(book: &Book, sheet: u32, row: i32, column: i32) -> Result<Self> {
+        let worksheet = book.workbook.worksheet(sheet)?;
+        Ok(Self {
+            cell: worksheet.cell(row, column).map(|cell| cell.into_owned()),
+            link: worksheet.links.get(&(row, column)).cloned(),
+        })
+    }
+
+    fn includes_array(&self) -> bool {
+        matches!(
+            self.cell,
+            Some(Cell::ArrayFormula { .. } | Cell::SpillCell { .. })
+        )
+    }
+}
+
+struct HistoryCell {
+    row: i32,
+    column: i32,
+    previous: CellState,
+}
+
+impl HistoryCell {
+    fn swap(&mut self, sheet: &mut Worksheet) {
+        let key = (self.row, self.column);
+        let current = sheet
+            .cell(self.row, self.column)
+            .map(|cell| cell.into_owned());
+        let link = sheet.links.remove(&key);
+        if let Some(cell) = std::mem::replace(&mut self.previous.cell, current) {
+            sheet.sheet_data.set_cell(self.row, self.column, cell);
+        } else {
+            sheet.sheet_data.remove_cell(self.row, self.column);
+        }
+        if let Some(previous) = std::mem::replace(&mut self.previous.link, link) {
+            sheet.links.insert(key, previous);
+        }
+    }
+}
+
+pub struct BlockEdit {
+    sheet: u32,
+    cells: Vec<HistoryCell>,
+    tables: Vec<(String, bool)>,
+    extents: Vec<TableExtent>,
+    widths: Vec<TableWidthEdit>,
+    changed_table_records: bool,
+    validations: Option<Option<DataValidations>>,
+    shift: Option<TableRowShift>,
+}
+
+impl BlockEdit {
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    pub fn resized_table(&self) -> bool {
+        !self.extents.is_empty() || !self.widths.is_empty()
+    }
+
+    pub fn changed_table_view(&self) -> bool {
+        self.resized_table() || self.changed_table_records
+    }
+
+    pub fn swap(&mut self, book: &mut Book) {
+        self.swap_states(book);
+        book.evaluate();
+    }
+
+    pub(super) fn swap_states(&mut self, book: &mut Book) {
+        let undo_shift = self.shift.as_ref().is_some_and(|shift| shift.applied);
+        if !undo_shift && let Some(shift) = &mut self.shift {
+            shift.swap(book).expect("prepared table row displacement");
+        }
+        let sheet = &mut book.model.workbook.worksheets[self.sheet as usize];
+        for entry in &mut self.cells {
+            entry.swap(sheet);
+        }
+        for (name, previous) in &mut self.tables {
+            std::mem::swap(
+                &mut book
+                    .table_parts
+                    .get_mut(name)
+                    .expect("original table")
+                    .empty,
+                previous,
+            );
+        }
+        for extent in &mut self.extents {
+            extent.swap(book);
+        }
+        for width in &mut self.widths {
+            width.swap(book);
+        }
+        if let Some(alternate) = &mut self.validations {
+            let current = book.data_validations.remove(&self.sheet);
+            if let Some(previous) = std::mem::replace(alternate, current) {
+                book.data_validations.insert(self.sheet, previous);
+            }
+        }
+        if !self.widths.is_empty() {
+            book.rebuild_table_parser();
+        }
+        if undo_shift && let Some(shift) = &mut self.shift {
+            shift.swap(book).expect("invertible table row displacement");
+        }
+    }
+}
+
+struct RichCell {
+    value: Option<Cell>,
+    formula: Option<Arc<Node>>,
+    link: Option<Link>,
+}
+
+impl RichCell {
+    fn capture(book: &Book, sheet: u32, row: i32, column: i32) -> Result<Option<Self>> {
+        let worksheet = book.workbook.worksheet(sheet)?;
+        let value = worksheet.cell(row, column).map(|cell| cell.into_owned());
+        let formula = match &value {
+            Some(Cell::CellFormula { f, .. }) => Some(
+                book.parsed_formulas[sheet as usize]
+                    .get(*f as usize)
+                    .ok_or("Fórmula de origem ausente.")?
+                    .0
+                    .clone(),
+            ),
+            Some(Cell::SpillCell { .. } | Cell::ArrayFormula { .. }) => return Ok(None),
+            _ => None,
+        };
+        Ok(Some(Self {
+            value,
+            formula,
+            link: worksheet.links.get(&(row, column)).cloned(),
+        }))
+    }
+
+    fn has_value(&self) -> bool {
+        self.value
+            .as_ref()
+            .is_some_and(|cell| !matches!(cell, Cell::EmptyCell { .. }))
+    }
+}
+
+pub struct ClipboardBlock {
+    pub text: String,
+    rich_rows: Option<Vec<Vec<RichCell>>>,
+    validations: Option<DataValidations>,
+}
+
+enum WriteValue<'a> {
+    Input(String),
+    Replacement(String),
+    TableHeading(String),
+    Copied(&'a RichCell),
+}
+
+fn append_tsv_field(out: &mut String, field: &str) {
+    if field.contains(['\t', '\n', '\r', '"']) {
+        out.push('"');
+        for symbol in field.chars() {
+            if symbol == '"' {
+                out.push('"');
+            }
+            out.push(symbol);
+        }
+        out.push('"');
+    } else {
+        out.push_str(field);
+    }
+}
+
+pub(crate) fn parse_tsv(text: &str) -> Result<Vec<Vec<String>>> {
+    parse_tsv_rows(text, usize::MAX)
+}
+
+fn parse_tsv_rows(text: &str, max_rows: usize) -> Result<Vec<Vec<String>>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut block = Vec::new();
+    let mut record = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut quote_closed = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if quoted {
+            if ch == '"' {
+                if chars.next_if_eq(&'"').is_some() {
+                    field.push('"');
+                } else {
+                    quoted = false;
+                    quote_closed = true;
+                }
+            } else {
+                field.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' if field.is_empty() && !quote_closed => quoted = true,
+            '\t' => {
+                record.push(std::mem::take(&mut field));
+                quote_closed = false;
+            }
+            '\r' | '\n' => {
+                if ch == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
+                record.push(std::mem::take(&mut field));
+                block.push(std::mem::take(&mut record));
+                if block.len() == max_rows {
+                    return Ok(block);
+                }
+                quote_closed = false;
+            }
+            _ if quote_closed => return Err("Há caracteres depois de um valor entre aspas.".into()),
+            _ => field.push(ch),
+        }
+    }
+    if quoted {
+        return Err("O texto colado tem um campo entre aspas sem fechamento.".into());
+    }
+    if !record.is_empty() || !field.is_empty() || quote_closed || block.is_empty() {
+        record.push(field);
+        block.push(record);
+    }
+    Ok(block)
+}
+
+impl Book {
+    pub fn edit_value(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        value: String,
+    ) -> Result<Option<BlockEdit>> {
+        match self.prepare_value_entry(sheet, row, column, value)? {
+            ValueEntry::Unchanged => Ok(None),
+            ValueEntry::Applied(edit) => Ok(edit),
+            ValueEntry::Confirm(confirm) => Ok(Some(confirm.accept(self))),
+        }
+    }
+
+    pub fn prepare_value_entry(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        value: String,
+    ) -> Result<ValueEntry> {
+        let range = GridRange::for_block((row, column), 1, 1)?;
+        let has_value = !value.is_empty();
+        let appends = if has_value {
+            self.table_appends(sheet, range, |_| true)?
+        } else {
+            Vec::new()
+        };
+        let widths = if has_value {
+            self.table_widths(
+                sheet,
+                range,
+                |_| true,
+                |_| Some(value.strip_prefix('\'').unwrap_or(&value)),
+            )?
+        } else {
+            Vec::new()
+        };
+        if self.list_rule(sheet, row, column).is_none()
+            && appends.is_empty()
+            && widths.is_empty()
+            && self
+                .table_destination(sheet, row, column, has_value)?
+                .is_none()
+        {
+            let previous = CellState::read(self, sheet, row, column)?;
+            self.write_input(sheet, row, column, value)?;
+            let current = CellState::read(self, sheet, row, column)?;
+            if previous.includes_array() || current.includes_array() {
+                return Ok(ValueEntry::Applied(None));
+            }
+            if previous == current {
+                return Ok(ValueEntry::Unchanged);
+            }
+            return Ok(ValueEntry::Applied(Some(BlockEdit {
+                sheet,
+                cells: vec![HistoryCell {
+                    row,
+                    column,
+                    previous,
+                }],
+                tables: Vec::new(),
+                extents: Vec::new(),
+                widths: Vec::new(),
+                changed_table_records: false,
+                validations: None,
+                shift: None,
+            })));
+        }
+        let writes = std::iter::once((row, column, WriteValue::Input(value)));
+        let mut edit = self.write_cells(sheet, writes, &appends, &widths)?;
+        let Some(rule) = self
+            .list_rule(sheet, row, column)
+            .filter(|rule| has_value && rule.flag("showErrorMessage"))
+            .cloned()
+        else {
+            return Ok(ValueEntry::Applied(Some(edit)));
+        };
+        let formula = self.workbook.worksheets[sheet as usize]
+            .cell(row, column)
+            .is_some_and(|cell| cell.has_formula());
+        if formula {
+            self.evaluate();
+        }
+        let actual = self.get_cell_value_by_index(sheet, row, column)?;
+        if self.list_accepts(sheet, &rule, &actual) {
+            return Ok(ValueEntry::Applied(Some(edit)));
+        }
+        edit.swap_states(self);
+        if formula {
+            self.evaluate();
+        }
+        let title = rule
+            .property("errorTitle")
+            .filter(|text| !text.is_empty())
+            .unwrap_or("Valor fora da lista")
+            .to_owned();
+        let message = rule
+            .property("error")
+            .filter(|text| !text.is_empty())
+            .unwrap_or("Escolha um valor da lista de validação.")
+            .to_owned();
+        match rule.property("errorStyle") {
+            Some("warning" | "information") => Ok(ValueEntry::Confirm(ValidationConfirmation {
+                title,
+                message,
+                warning: rule.property("errorStyle") == Some("warning"),
+                edit,
+            })),
+            _ => Err(format!("{title} · {message}")),
+        }
+    }
+
+    pub fn copy_grid(&self, sheet: u32, range: GridRange) -> Result<ClipboardBlock> {
+        self.copy_grid_with_visibility(sheet, range, false)
+    }
+
+    pub fn copy_visible_grid(&self, sheet: u32, range: GridRange) -> Result<ClipboardBlock> {
+        self.copy_grid_with_visibility(sheet, range, true)
+    }
+
+    fn copy_grid_with_visibility(
+        &self,
+        sheet: u32,
+        range: GridRange,
+        visible_columns_only: bool,
+    ) -> Result<ClipboardBlock> {
+        if range.top < 1 || range.left < 1 || range.bottom > MAX_ROW || range.right > MAX_COLUMN {
+            return Err("A seleção ultrapassa os limites da planilha.".into());
+        }
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let mut columns = Vec::new();
+        for column in range.left..=range.right {
+            if !visible_columns_only || !worksheet.is_column_hidden(column)? {
+                columns.push(column);
+            }
+        }
+        if columns.is_empty() {
+            return Err("A seleção não contém células visíveis.".into());
+        }
+        let hidden: HashSet<_> = worksheet
+            .rows
+            .iter()
+            .filter(|row| row.hidden)
+            .map(|row| row.r)
+            .collect();
+        let mut text = String::new();
+        let mut rich = Some(Vec::new());
+        let mut row_count = 0;
+        let rules = self.data_validations.get(&sheet);
+        let mut copied_rows = Vec::new();
+        for row in (range.top..=range.bottom).filter(|row| !hidden.contains(row)) {
+            row_count += 1;
+            if rules.is_some() {
+                copied_rows.push(row);
+            }
+            let mut captured = Vec::new();
+            for (index, &column) in columns.iter().enumerate() {
+                if index != 0 {
+                    text.push('\t');
+                }
+                append_tsv_field(
+                    &mut text,
+                    &self.get_formatted_cell_value(sheet, row, column)?,
+                );
+                if rich.is_some() {
+                    if let Some(cell) = RichCell::capture(self, sheet, row, column)? {
+                        captured.push(cell);
+                    } else {
+                        rich = None;
+                    }
+                }
+            }
+            if let Some(rows) = &mut rich {
+                rows.push(captured);
+            }
+            text.push_str("\r\n");
+        }
+        if row_count == 0 {
+            return Err("A seleção não contém células visíveis.".into());
+        }
+        Ok(ClipboardBlock {
+            text,
+            rich_rows: rich,
+            validations: rules.and_then(|rules| rules.copied(&copied_rows, &columns)),
+        })
+    }
+
+    pub fn paste_grid(
+        &mut self,
+        sheet: u32,
+        origin: (i32, i32),
+        data: &ClipboardBlock,
+    ) -> Result<(BlockEdit, GridRange)> {
+        let Some(grid) = &data.rich_rows else {
+            return self.paste_text(sheet, origin, &data.text);
+        };
+        let range = GridRange::for_block(origin, grid.len(), grid[0].len())?;
+        let has_value = |overlap: GridRange| {
+            (overlap.top..=overlap.bottom).any(|row| {
+                (overlap.left..=overlap.right).any(|column| {
+                    grid[(row - origin.0) as usize][(column - origin.1) as usize].has_value()
+                })
+            })
+        };
+        let appends = self.table_appends(sheet, range, has_value)?;
+        let header = parse_tsv_rows(&data.text, 1)?;
+        let widths = self.table_widths(sheet, range, has_value, |column| {
+            header[0]
+                .get((column - origin.1) as usize)
+                .map(String::as_str)
+        })?;
+        let writes = grid.iter().enumerate().flat_map(|(offset, cells)| {
+            cells.iter().enumerate().map(move |(column, cell)| {
+                (
+                    origin.0 + offset as i32,
+                    origin.1 + column as i32,
+                    WriteValue::Copied(cell),
+                )
+            })
+        });
+        let mut edit = self.write_block(sheet, writes, &appends, &widths)?;
+        if data.validations.is_some() || self.data_validations.contains_key(&sheet) {
+            let prior = self
+                .data_validations
+                .get(&sheet)
+                .cloned()
+                .unwrap_or_default();
+            let updated = prior.pasted(range, data.validations.as_ref());
+            if updated != prior {
+                self.replace_block_rules(&mut edit, updated);
+            }
+        }
+        Ok((edit, range))
+    }
+
+    pub fn paste_text(
+        &mut self,
+        sheet: u32,
+        origin: (i32, i32),
+        text: &str,
+    ) -> Result<(BlockEdit, GridRange)> {
+        let grid = parse_tsv(text)?;
+        let width = grid.iter().map(Vec::len).max().unwrap_or(1);
+        let range = GridRange::for_block(origin, grid.len(), width)?;
+        let has_value = |overlap: GridRange| {
+            (overlap.top..=overlap.bottom).any(|row| {
+                let cells = &grid[(row - origin.0) as usize];
+                (overlap.left..=overlap.right).any(|column| {
+                    cells
+                        .get((column - origin.1) as usize)
+                        .is_some_and(|text| !text.is_empty())
+                })
+            })
+        };
+        let appends = self.table_appends(sheet, range, has_value)?;
+        let widths = self.table_widths(sheet, range, has_value, |column| {
+            grid[0]
+                .get((column - origin.1) as usize)
+                .map(|value| value.strip_prefix('\'').unwrap_or(value))
+        })?;
+        let writes = grid
+            .into_iter()
+            .enumerate()
+            .flat_map(|(offset, mut cells)| {
+                cells.resize(width, String::new());
+                cells.into_iter().enumerate().map(move |(column, text)| {
+                    (
+                        origin.0 + offset as i32,
+                        origin.1 + column as i32,
+                        WriteValue::Input(text),
+                    )
+                })
+            });
+        self.write_block(sheet, writes, &appends, &widths)
+            .map(|edit| (edit, range))
+    }
+
+    pub fn clear_grid(&mut self, sheet: u32, range: GridRange) -> Result<BlockEdit> {
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let merges: Vec<_> = worksheet
+            .merged_cells
+            .iter()
+            .copied()
+            .filter(|merge| {
+                merge.intersects(
+                    range.top,
+                    range.left,
+                    range.right - range.left + 1,
+                    range.bottom - range.top + 1,
+                )
+            })
+            .collect();
+        if merges.iter().any(|merge| {
+            !range.contains(merge.row, merge.column)
+                || !range.contains(merge.last_row(), merge.last_column())
+        }) {
+            return Err("Inclua toda a célula mesclada para limpar seu conteúdo.".into());
+        }
+        let hidden: HashSet<_> = worksheet
+            .rows
+            .iter()
+            .filter(|row| row.hidden)
+            .map(|row| row.r)
+            .collect();
+        let writes = (range.top..=range.bottom)
+            .filter(|row| !hidden.contains(row))
+            .flat_map(|row| {
+                (range.left..=range.right)
+                    .map(move |column| (row, column, WriteValue::Input(String::new())))
+            })
+            .filter(|&(row, column, _)| {
+                !merges.iter().any(|merge| {
+                    merge.contains(row, column) && (merge.row, merge.column) != (row, column)
+                })
+            });
+        self.write_block(sheet, writes, &[], &[])
+    }
+
+    fn write_block<'a>(
+        &mut self,
+        sheet: u32,
+        writes: impl Iterator<Item = (i32, i32, WriteValue<'a>)>,
+        appends: &[TableAppend],
+        widths: &[TableWidth],
+    ) -> Result<BlockEdit> {
+        let edit = self.write_cells(sheet, writes, appends, widths)?;
+        if !edit.is_empty() {
+            self.evaluate();
+        }
+        Ok(edit)
+    }
+
+    pub(super) fn write_replacements(
+        &mut self,
+        sheet: u32,
+        changes: Vec<(i32, i32, String)>,
+    ) -> Result<BlockEdit> {
+        self.write_cells(
+            sheet,
+            changes
+                .into_iter()
+                .map(|(row, column, value)| (row, column, WriteValue::Replacement(value))),
+            &[],
+            &[],
+        )
+    }
+
+    pub(super) fn write_table_headings(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        start: i32,
+        headings: Vec<String>,
+    ) -> Result<BlockEdit> {
+        self.write_cells(
+            sheet,
+            headings.into_iter().enumerate().map(|(offset, heading)| {
+                (
+                    row,
+                    start + offset as i32,
+                    WriteValue::TableHeading(heading),
+                )
+            }),
+            &[],
+            &[],
+        )
+    }
+
+    fn write_table_heading(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        heading: &str,
+    ) -> Result<()> {
+        let mut style = self.model.get_style_for_cell(sheet, row, column)?;
+        style.quote_prefix = false;
+        self.model
+            .update_cell_with_text(sheet, row, column, heading)?;
+        self.model.set_cell_style(sheet, row, column, &style)
+    }
+
+    fn write_cells<'a>(
+        &mut self,
+        sheet: u32,
+        writes: impl Iterator<Item = (i32, i32, WriteValue<'a>)>,
+        appends: &[TableAppend],
+        widths: &[TableWidth],
+    ) -> Result<BlockEdit> {
+        let mut edit = BlockEdit {
+            sheet,
+            cells: Vec::new(),
+            tables: self
+                .table_parts
+                .iter()
+                .map(|(name, table)| (name.clone(), table.empty))
+                .collect(),
+            extents: Vec::new(),
+            widths: Vec::new(),
+            changed_table_records: false,
+            validations: None,
+            shift: None,
+        };
+        let sheet_name = self.workbook.worksheet(sheet)?.name.clone();
+        let language = get_language(&self.get_language())?;
+        let locale = get_locale(&self.get_locale())?;
+        for append in appends {
+            edit.extents.push(append.extend(self));
+            if let Some(updated) = self
+                .data_validations
+                .get(&sheet)
+                .and_then(|rules| rules.followed_table(append.added_area()))
+            {
+                self.replace_block_rules(&mut edit, updated);
+            }
+        }
+        if !widths.is_empty() {
+            for width in widths {
+                edit.widths.push(width.extend(self));
+            }
+            self.rebuild_table_parser();
+        }
+        for (row, column, value) in writes {
+            let result = (|| -> Result<()> {
+                let worksheet = self.workbook.worksheet(sheet)?;
+                let original = worksheet.cell(row, column).map(|cell| cell.into_owned());
+                if worksheet.is_covered_cell(row, column) {
+                    return Err("A seleção inclui o interior de uma célula mesclada.".into());
+                }
+                if matches!(
+                    original,
+                    Some(Cell::ArrayFormula { .. } | Cell::SpillCell { .. })
+                ) {
+                    return Err(
+                        "A seleção inclui uma fórmula matricial ou seu intervalo de resultados."
+                            .into(),
+                    );
+                }
+                let location = (row, column);
+                let original_link = worksheet.links.get(&location).cloned();
+                edit.cells.push(HistoryCell {
+                    row,
+                    column,
+                    previous: CellState {
+                        cell: original,
+                        link: original_link,
+                    },
+                });
+                let appended = appends
+                    .iter()
+                    .find_map(|append| append.column_at(row, column));
+                if let Some(heading) = widths
+                    .iter()
+                    .find_map(|width| width.heading_at(row, column))
+                {
+                    if let WriteValue::Copied(copied) = &value
+                        && let Some(cell) = &copied.value
+                    {
+                        self.model.workbook.worksheets[sheet as usize]
+                            .sheet_data
+                            .set_cell(
+                                row,
+                                column,
+                                Cell::EmptyCell {
+                                    s: cell.get_style(),
+                                },
+                            );
+                    }
+                    return self.write_table_heading(sheet, row, column, heading);
+                }
+                match value {
+                    WriteValue::Input(input) => {
+                        if let Some(appended) = appended {
+                            appended.prepare_input(self, sheet, row, column)?;
+                        }
+                        self.write_input(sheet, row, column, input)?;
+                    }
+                    WriteValue::TableHeading(heading) => {
+                        self.write_table_heading(sheet, row, column, &heading)?;
+                    }
+                    WriteValue::Replacement(input) => {
+                        let table =
+                            self.table_destination(sheet, row, column, !input.is_empty())?;
+                        let style_index = edit
+                            .cells
+                            .last()
+                            .and_then(|entry| entry.previous.cell.as_ref())
+                            .map_or(0, Cell::get_style);
+                        let formatted = self
+                            .workbook
+                            .styles
+                            .cell_xfs
+                            .get(style_index as usize)
+                            .is_some_and(|style| style.num_fmt_id != 0);
+                        let format = if formatted {
+                            Some(self.model.get_style_for_cell(sheet, row, column)?.num_fmt)
+                        } else {
+                            None
+                        };
+                        self.model.set_user_input(sheet, row, column, input)?;
+                        if let Some(num_fmt) = format {
+                            let mut style = self.model.get_style_for_cell(sheet, row, column)?;
+                            if style.num_fmt != num_fmt {
+                                style.num_fmt = num_fmt;
+                                self.model.set_cell_style(sheet, row, column, &style)?;
+                            }
+                        }
+                        if self.workbook.worksheets[sheet as usize]
+                            .cell(row, column)
+                            .and_then(|cell| cell.get_formula())
+                            .and_then(|index| {
+                                self.parsed_formulas[sheet as usize].get(index as usize)
+                            })
+                            .is_some_and(|(node, _)| {
+                                matches!(node.as_ref(), Node::ParseErrorKind { .. })
+                            })
+                        {
+                            return Err("A substituição produziria uma fórmula inválida.".into());
+                        }
+                        self.mark_table_data(table);
+                    }
+                    WriteValue::Copied(source) => {
+                        let table =
+                            self.table_destination(sheet, row, column, source.has_value())?;
+                        match (&source.value, &source.formula) {
+                            (Some(cell), Some(formula)) => {
+                                let target = CellReferenceRC {
+                                    sheet: sheet_name.clone(),
+                                    row,
+                                    column,
+                                };
+                                let body = to_localized_string(formula, &target, locale, language);
+                                self.model.update_cell_with_formula(
+                                    sheet,
+                                    row,
+                                    column,
+                                    format!("={body}"),
+                                )?;
+                                let worksheet = &mut self.model.workbook.worksheets[sheet as usize];
+                                let index = worksheet
+                                    .cell(row, column)
+                                    .and_then(|written| written.get_formula())
+                                    .ok_or("Fórmula da célula colada ausente.")?;
+                                worksheet.set_cell_with_formula(
+                                    row,
+                                    column,
+                                    index,
+                                    cell.get_style(),
+                                )?;
+                            }
+                            (Some(cell), None) => {
+                                self.model.workbook.worksheets[sheet as usize]
+                                    .sheet_data
+                                    .set_cell(row, column, cell.clone());
+                            }
+                            (None, _) => {
+                                self.model.workbook.worksheets[sheet as usize]
+                                    .sheet_data
+                                    .remove_cell(row, column);
+                            }
+                        }
+                        let links = &mut self.model.workbook.worksheets[sheet as usize].links;
+                        if let Some(link) = &source.link {
+                            links.insert(location, link.clone());
+                        } else {
+                            links.remove(&location);
+                        }
+                        self.mark_table_data(table);
+                        if let Some(appended) = appended {
+                            appended.format_paste(self, sheet, row, column)?;
+                        }
+                    }
+                }
+                if matches!(
+                    self.workbook.worksheets[sheet as usize]
+                        .cell(row, column)
+                        .as_deref(),
+                    Some(Cell::ArrayFormula { .. })
+                ) {
+                    return Err("A edição em bloco exige fórmulas escalares.".into());
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                edit.swap_states(self);
+                return Err(error);
+            }
+        }
+        for append in appends {
+            if let Err(error) = append.fill(self, &mut edit) {
+                edit.swap_states(self);
+                return Err(error);
+            }
+        }
+        for width in widths {
+            if let Err(error) = width.fill(self, &mut edit) {
+                edit.swap_states(self);
+                return Err(error);
+            }
+        }
+        edit.changed_table_records = edit
+            .tables
+            .iter()
+            .any(|(name, was_empty)| self.table_parts[name].empty != *was_empty);
+        Ok(edit)
+    }
+
+    fn replace_block_rules(&mut self, edit: &mut BlockEdit, updated: DataValidations) {
+        let previous = self.data_validations.remove(&edit.sheet);
+        if edit.validations.is_none() {
+            edit.validations = Some(previous);
+        }
+        if !updated.is_empty() {
+            self.data_validations.insert(edit.sheet, updated);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tsv_preserves_quoted_fields_and_blank_records() {
+        let values = parse_tsv("\"a\tb\"\t\"said \"\"oi\"\"\"\r\n\r\nc\t\"x\r\ny\"\t\r\n").unwrap();
+        assert_eq!(
+            values,
+            vec![
+                vec!["a\tb", "said \"oi\""],
+                vec![""],
+                vec!["c", "x\r\ny", ""]
+            ]
+        );
+        assert!(parse_tsv("\"sem fechamento").is_err());
+    }
+
+    #[test]
+    fn paste_and_undo_rebase_formulas_and_copy_values() {
+        let mut book = super::super::blank();
+        book.paste_text(0, (1, 1), "10\t=A1+$A$1\r\n20\t=A2+$A$1")
+            .unwrap();
+        let copied = book
+            .copy_grid(0, GridRange::between((1, 1), (2, 2)))
+            .unwrap();
+        assert_eq!(copied.text, "10\t20\r\n20\t30\r\n");
+        book.paste_text(0, (4, 1), "7\t9").unwrap();
+        let (mut edit, _) = book.paste_grid(0, (4, 1), &copied).unwrap();
+        assert_eq!(
+            book.get_cell_formula(0, 4, 2).unwrap().as_deref(),
+            Some("=A4+$A$1")
+        );
+        assert_eq!(book.get_formatted_cell_value(0, 5, 2).unwrap(), "30");
+        edit.swap(&mut book);
+        assert_eq!(book.get_formatted_cell_value(0, 4, 1).unwrap(), "7");
+        assert_eq!(book.get_formatted_cell_value(0, 4, 2).unwrap(), "9");
+        assert!(book.is_empty_cell(0, 5, 2).unwrap());
+        edit.swap(&mut book);
+        assert_eq!(book.get_formatted_cell_value(0, 4, 2).unwrap(), "20");
+    }
+
+    #[test]
+    fn visible_copy_compresses_filtered_rows_and_hidden_columns_before_pasting() {
+        let mut book = super::super::blank();
+        book.paste_text(
+            0,
+            (1, 1),
+            "ID\tInterno\tDobro\tEstado\n10\ts1\t20\tAberto\n20\ts2\t40\tFechado\n30\ts3\t=$A4*2\tAberto",
+        )
+        .unwrap();
+        book.set_column_hidden(0, 2, true).unwrap();
+        let filter = book.filter_target(0, 1, 4).unwrap();
+        book.apply_filter_values(filter, vec!["Aberto".into()])
+            .unwrap();
+        book.format_grid(
+            0,
+            GridRange::between((4, 3), (4, 3)),
+            &super::super::FormatPatch {
+                bold: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rules = DataValidations::read(
+            r#"<worksheet><dataValidations count="2">
+                <dataValidation type="list" sqref="B2:B4"><formula1>"s1,s2,s3"</formula1></dataValidation>
+                <dataValidation type="list" sqref="D2:D4"><formula1>"Aberto,Fechado"</formula1></dataValidation>
+            </dataValidations></worksheet>"#,
+        )
+        .unwrap()
+        .unwrap();
+        book.data_validations.insert(0, rules);
+        let selected = GridRange::between((1, 1), (4, 4));
+        let normal = book.copy_grid(0, selected).unwrap();
+        assert!(normal.text.contains("Interno"));
+        let block = book.copy_visible_grid(0, selected).unwrap();
+        assert_eq!(
+            block.text,
+            "ID\tDobro\tEstado\r\n10\t20\tAberto\r\n30\t60\tAberto\r\n"
+        );
+        for range in [
+            GridRange::between((1, 2), (4, 2)),
+            GridRange::between((3, 1), (3, 4)),
+        ] {
+            assert_eq!(
+                book.copy_visible_grid(0, range).err().as_deref(),
+                Some("A seleção não contém células visíveis.")
+            );
+        }
+
+        book.set_user_input(0, 9, 1, "11".into()).unwrap();
+        let (mut edit, pasted) = book.paste_grid(0, (7, 5), &block).unwrap();
+        assert_eq!(pasted, GridRange::between((7, 5), (9, 7)));
+        assert_eq!(
+            book.get_cell_formula(0, 9, 6).unwrap().as_deref(),
+            Some("=$A9*2")
+        );
+        assert_eq!(book.get_formatted_cell_value(0, 9, 6).unwrap(), "22");
+        assert!(book.get_style_for_cell(0, 9, 6).unwrap().font.b);
+        assert!(book.has_list_choices(0, 8, 7));
+        assert!(book.has_list_choices(0, 9, 7));
+        assert!(!book.has_list_choices(0, 8, 6));
+        assert!(!book.has_list_choices(0, 10, 7));
+        edit.swap(&mut book);
+        assert!(!book.has_list_choices(0, 9, 7));
+        edit.swap(&mut book);
+        assert!(book.has_list_choices(0, 9, 7));
+    }
+
+    #[test]
+    fn copying_again_preserves_an_invalidated_relative_reference() {
+        let mut book = super::super::blank();
+        book.paste_text(0, (1, 1), "7\t=A1").unwrap();
+        let original = book
+            .copy_grid(0, GridRange::between((1, 2), (1, 2)))
+            .unwrap();
+        book.paste_grid(0, (2, 1), &original).unwrap();
+        let invalid = book
+            .copy_grid(0, GridRange::between((2, 1), (2, 1)))
+            .unwrap();
+        book.paste_grid(0, (2, 2), &invalid).unwrap();
+        assert_eq!(
+            book.get_cell_formula(0, 2, 2).unwrap().as_deref(),
+            Some("=#REF!")
+        );
+    }
+
+    #[test]
+    fn failed_paste_restores_previous_values() {
+        let mut book = super::super::blank();
+        book.update_cell_with_number(0, 1, 1, 42.).unwrap();
+        book.set_user_array_formula(0, 1, 2, 2, 1, "=A1").unwrap();
+        book.evaluate();
+        assert!(book.paste_text(0, (1, 1), "18\t21").is_err());
+        assert_eq!(book.get_formatted_cell_value(0, 1, 1).unwrap(), "42");
+        assert!(book.get_cell_formula(0, 1, 2).unwrap().is_some());
+    }
+
+    #[test]
+    fn failed_overlapping_paste_also_restores_table_extent() {
+        let mut book = super::super::blank();
+        book.paste_text(0, (2, 2), "ID\tValor\n1\t10\n2\t20")
+            .unwrap();
+        book.create_table(0, GridRange::between((2, 2), (4, 3)), "Registros", true)
+            .unwrap();
+        assert!(book.paste_text(0, (1, 2), "8\n9\n10\n11\n12").is_err());
+        assert_eq!(book.workbook.tables["Registros"].reference, "B2:C4");
+        assert!(book.is_empty_cell(0, 1, 2).unwrap());
+        assert!(book.is_empty_cell(0, 5, 2).unwrap());
+        assert_eq!(book.get_formatted_cell_value(0, 2, 2).unwrap(), "ID");
+    }
+}

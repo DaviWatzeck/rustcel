@@ -1,2 +1,26 @@
-# rustcel
-Editor de planilhas XLSX em Rust para Windows
+# RUSTCEL
+
+RUSTCEL é um editor de planilhas XLSX para Windows, escrito em Rust. O projeto prioriza abrir planilhas grandes, filtrar os registros e excluir linhas visíveis em lote.
+
+## Instalação
+
+Baixe o executável gratuito em [Releases](https://github.com/DaviWatzeck/rustcel/releases). Abra um XLSX pelo menu **Arquivo → Abrir XLSX**. A barra de progresso mostra o andamento da leitura.
+
+Para excluir registros, aplique o filtro no cabeçalho e use **Excluir linhas visíveis**. As linhas ocultas pelo filtro são preservadas. Use **Salvar como** para gravar em outra pasta de trabalho.
+
+O aplicativo sinaliza recursos de XLSX que limitam a gravação e pode abrir esses arquivos em modo de visualização.
+
+## Compilar e testar
+
+No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.
+
+```powershell
+cargo build --release --locked --bin RUSTCEL
+cargo test --locked
+```
+
+O executável fica em **target/release/RUSTCEL.exe**. Os testes automáticos usam dados sintéticos e podem rodar sem o Excel instalado.
+
+O aplicativo usa [egui](https://github.com/emilk/egui) para a interface e uma versão adaptada do [IronCalc](https://github.com/ironcalc/IronCalc) para dados e fórmulas.
+
+Leia o [guia de contribuição](CONTRIBUTING.md) para enviar mudanças. O código próprio usa a [licença MIT](LICENSE). As dependências mantêm [seus avisos e licenças](THIRD-PARTY.md).

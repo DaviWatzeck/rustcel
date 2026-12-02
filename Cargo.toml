@@ -1,0 +1,31 @@
+[package]
+name = "rustcel"
+license = "MIT"
+version = "3.1.0"
+edition = "2024"
+default-run = "RUSTCEL"
+
+[[bin]]
+name = "RUSTCEL"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow"] }
+arboard = { version = "=3.7.0", default-features = false }
+ironcalc = "=0.9.1"
+rfd = "0.17"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+quick-xml = "=0.42.0"
+csv = "1.4"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+regex = "1.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[patch.crates-io]
+ironcalc = { path = "vendor/ironcalc" }
+ironcalc_base = { path = "vendor/ironcalc_base" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_DataExchange", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

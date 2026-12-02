@@ -1,0 +1,1484 @@
+use ironcalc::base::{
+    cell::CellValue,
+    cf_types::ExcelIconSet,
+    sheet_data::SheetData,
+    types::{Cell, FormulaValue},
+};
+use rustcel::{
+    book::{
+        self, FillDirection, Filter, FormatPatch, GridRange, Scope, SearchAddress, SearchQuery,
+        SearchScope, SortKey, TabAction, TotalFunction,
+    },
+    filter::{
+        ColorFilterKind, DateGroup, DynamicFilter, FilterCondition, FilterData, FilterOperator,
+        FilterSelection, IconFilter, RankFilter, TextCondition, TextFilterOperator,
+    },
+    filter_picker::FilterPicker,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{io::Read, path::Path, time::Instant};
+
+#[cfg(windows)]
+#[path = "rustcel-case/benchmark.rs"]
+mod benchmark;
+
+#[derive(Deserialize)]
+struct Case {
+    path: String,
+    filter: Filter,
+    scope: Scope,
+}
+
+#[derive(Deserialize)]
+struct ValueCase {
+    row: i32,
+    column: i32,
+    choices: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum FilterStep {
+    Comparison {
+        column: i32,
+        data: FilterData,
+        operator: FilterOperator,
+        first: String,
+        #[serde(default)]
+        second: String,
+    },
+    Text {
+        column: i32,
+        operator: TextFilterOperator,
+        first: String,
+        second: Option<(TextFilterOperator, String)>,
+        and: Option<bool>,
+    },
+    Values {
+        column: i32,
+        choices: Vec<String>,
+    },
+    Search {
+        column: i32,
+        query: String,
+        #[serde(default)]
+        add_to_filter: bool,
+    },
+    Cell {
+        column: i32,
+    },
+    Reapply {
+        column: i32,
+        as_of: Option<String>,
+    },
+    Dynamic {
+        column: i32,
+        preset: String,
+        as_of: Option<String>,
+    },
+    Icon {
+        column: i32,
+        set: String,
+        index: Option<u8>,
+    },
+    Color {
+        column: i32,
+        by: ColorFilterKind,
+        rgb: Option<String>,
+    },
+    Rank {
+        column: i32,
+        top: bool,
+        percent: bool,
+        amount: f64,
+    },
+    Dates {
+        column: i32,
+        groups: Vec<DateCase>,
+        #[serde(default)]
+        choices: Vec<String>,
+    },
+}
+
+#[derive(Deserialize)]
+struct DateCase {
+    year: i32,
+    month: Option<u32>,
+    day: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ConditionCase {
+    row: i32,
+    steps: Vec<FilterStep>,
+}
+
+#[derive(Deserialize)]
+struct SortCase {
+    row: i32,
+    column: i32,
+    selection: Option<[i32; 4]>,
+    header: Option<bool>,
+    primary: SortKey,
+    secondary: Option<SortKey>,
+}
+
+#[derive(Deserialize)]
+struct FormatStep {
+    range: [i32; 4],
+    patch: FormatPatch,
+}
+
+#[derive(Deserialize)]
+struct FormatInput {
+    row: i32,
+    column: i32,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct FormatCase {
+    steps: Vec<FormatStep>,
+    #[serde(default)]
+    inputs: Vec<FormatInput>,
+    #[serde(default)]
+    display_cells: Vec<[i32; 2]>,
+}
+
+#[derive(Deserialize)]
+struct SearchArea {
+    sheet: Option<u32>,
+    range: Option<[i32; 4]>,
+}
+
+impl SearchArea {
+    fn scope(&self) -> SearchScope {
+        match (self.sheet, self.range) {
+            (None, None) => SearchScope::Workbook,
+            (sheet, Some([top, left, bottom, right])) => SearchScope::Selection(
+                sheet.unwrap_or(0),
+                GridRange::between((top, left), (bottom, right)),
+            ),
+            (Some(sheet), None) => SearchScope::Sheet(sheet),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchStep {
+    area: SearchArea,
+    query: SearchQuery,
+    replacement: Option<String>,
+    only: Option<SearchAddress>,
+}
+
+#[derive(Deserialize)]
+struct TableCase {
+    sheet: u32,
+    range: [i32; 4],
+    name: String,
+    has_headers: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TotalsStep {
+    Edit {
+        sheet: u32,
+        row: i32,
+        column: i32,
+        visible: bool,
+        function: Option<TotalFunction>,
+    },
+    Input {
+        sheet: u32,
+        row: i32,
+        column: i32,
+        text: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RowCommand {
+    Insert,
+    Delete,
+}
+
+#[derive(Deserialize)]
+struct SheetRowsCase {
+    sheet: u32,
+    first: i32,
+    last: i32,
+    command: RowCommand,
+}
+
+#[derive(Deserialize)]
+struct ClipboardCase {
+    destination_sheet: u32,
+    row: i32,
+    column: i32,
+    #[serde(default)]
+    source_sheet: u32,
+    source: Option<[i32; 4]>,
+    text: Option<String>,
+    #[serde(default)]
+    typed: bool,
+}
+
+fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
+    match book.get_cell_value_by_index(sheet, row, col).unwrap() {
+        CellValue::None => Value::Null,
+        CellValue::Boolean(b) => json!(b),
+        CellValue::String(s) => json!(s),
+        CellValue::Number(n) if n.fract() == 0.0 && n.abs() < i64::MAX as f64 => json!(n as i64),
+        CellValue::Number(n) => json!(n),
+    }
+}
+
+fn formula_snapshot(book: &book::Book) -> book::Result<Vec<(u32, i32, i32, String, String)>> {
+    let mut snapshot = Vec::new();
+    for (index, sheet) in book.workbook.worksheets.iter().enumerate() {
+        if sheet.shared_formulas.is_empty() {
+            continue;
+        }
+        for (row, column, cell) in sheet.sheet_data.cells() {
+            if cell.has_formula() {
+                let index = index as u32;
+                let formula = book
+                    .get_cell_formula(index, row, column)?
+                    .ok_or("Fórmula ausente.")?;
+                let value = book.get_formatted_cell_value(index, row, column)?;
+                snapshot.push((index, row, column, formula, value));
+            }
+        }
+    }
+    Ok(snapshot)
+}
+
+fn parse_reference_date(value: &str) -> book::Result<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|_| "Data de referência inválida.".into())
+}
+
+fn run_deadline_scenario(args: &[String]) -> book::Result<()> {
+    let [source, sheet_index, header, value, expected] = args else {
+        return Err("Use deadline-scenario ARQUIVO ÍNDICE_DA_ABA CABEÇALHO VALOR CONTAGEM.".into());
+    };
+    let sheet = sheet_index
+        .parse::<u32>()
+        .map_err(|_| "Índice de aba inválido.")?;
+    let expected = expected
+        .parse::<usize>()
+        .map_err(|_| "Contagem de linhas inválida.")?;
+    let started = Instant::now();
+    let (mut workbook, limitations) = book::open_with_progress(Path::new(source), |_| {})?;
+    let open_seconds = started.elapsed().as_secs_f64();
+    println!("{}", json!({ "stage": "open", "seconds": open_seconds }));
+    if !limitations.is_empty() {
+        return Err(limitations.join(", "));
+    }
+    let area = workbook
+        .range_auto_filter(sheet)
+        .ok_or("AutoFiltro de intervalo ausente na aba.")?;
+    let column = (area.left..=area.right)
+        .find(|&col| {
+            workbook
+                .get_formatted_cell_value(sheet, area.top, col)
+                .is_ok_and(|label| label.trim() == header)
+        })
+        .ok_or("Cabeçalho ausente no AutoFiltro.")?;
+    let filter_started = Instant::now();
+    let target = workbook.filter_target(sheet, area.top, column)?;
+    let (choices, _) = workbook.list_filter_choices(&target)?;
+    let choice_seconds = filter_started.elapsed().as_secs_f64();
+    let option = choices
+        .iter()
+        .find(|choice| &choice.label == value)
+        .ok_or("Valor ausente na lista do AutoFiltro.")?;
+    if option.count != expected {
+        return Err(format!(
+            "A opção do AutoFiltro tem {} linhas. O teste exige {expected}.",
+            option.count
+        ));
+    }
+    let (view, _) = workbook.edit_filter_values(target, vec![option.label.clone()])?;
+    let filter_seconds = filter_started.elapsed().as_secs_f64();
+    let (filter, visible) = view.ok_or("O AutoFiltro não foi aplicado.")?;
+    if visible.len() != expected {
+        return Err(format!("O AutoFiltro exibiu {} linhas.", visible.len()));
+    }
+    println!(
+        "{}",
+        json!({ "stage": "filter", "seconds": filter_seconds, "list_seconds": choice_seconds,
+                "visible_rows": visible.len() })
+    );
+    let delete_started = Instant::now();
+    let mut edit = book::deletion(&workbook, &filter, &visible, Scope::Sheet)?;
+    let prepare_seconds = delete_started.elapsed().as_secs_f64();
+    edit.swap(&mut workbook)?;
+    let delete_seconds = delete_started.elapsed().as_secs_f64();
+    println!(
+        "{}",
+        json!({ "stage": "delete", "seconds": delete_seconds, "prepare_seconds": prepare_seconds })
+    );
+    let remaining = workbook
+        .range_auto_filter(sheet)
+        .ok_or("AutoFiltro ausente após exclusão.")?;
+    if remaining.top != area.top || (area.bottom - remaining.bottom) as usize != expected {
+        return Err("O intervalo resultante não corresponde às linhas selecionadas.".into());
+    }
+    let target = workbook.filter_target(sheet, remaining.top, column)?;
+    let choices = workbook.list_filter_choices(&target)?.0;
+    if choices.iter().any(|choice| &choice.label == value) {
+        return Err("O valor filtrado permaneceu no intervalo após a exclusão.".into());
+    }
+    let passed = open_seconds < 10. && filter_seconds < 5. && delete_seconds <= 5.;
+    println!(
+        "{}",
+        json!({ "stage": "gate", "passed": passed, "deleted_rows": expected })
+    );
+    if passed {
+        Ok(())
+    } else {
+        Err("O cenário ainda excede o limite de tempo da versão 0.78.".into())
+    }
+}
+
+fn sort_snapshot(book: &book::Book) -> SheetData {
+    let mut snapshot = book.workbook.worksheets[0].sheet_data.clone();
+    // Excel stores an error code. Recalculation can add a more detailed message.
+    let errors: Vec<_> = snapshot
+        .cells()
+        .filter_map(|(row, column, cell)| {
+            matches!(
+                cell.as_ref(),
+                Cell::CellFormula {
+                    v: FormulaValue::Error { .. },
+                    ..
+                } | Cell::ArrayFormula {
+                    v: FormulaValue::Error { .. },
+                    ..
+                }
+            )
+            .then_some((row, column))
+        })
+        .collect();
+    for (row, column) in errors {
+        if let Some(
+            Cell::CellFormula {
+                v: FormulaValue::Error { d, .. },
+                ..
+            }
+            | Cell::ArrayFormula {
+                v: FormulaValue::Error { d, .. },
+                ..
+            },
+        ) = snapshot.cell_mut(row, column)
+        {
+            d.m.clear();
+        }
+    }
+    snapshot
+}
+
+fn run() -> book::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "deadline-scenario") {
+        return run_deadline_scenario(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "open-summary") {
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let started = Instant::now();
+        let mut milestones = Vec::new();
+        let mut last_stage = "";
+        let (mut book, limitations) = book::open_with_progress(source, |progress| {
+            if progress.stage != last_stage {
+                last_stage = progress.stage;
+                milestones.push(json!({
+                    "percent": progress.percent, "stage": progress.stage,
+                    "elapsed_ms": started.elapsed().as_secs_f64() * 1000.
+                }));
+            }
+        })?;
+        let open_ms = started.elapsed().as_secs_f64() * 1000.;
+        let sheets = book.workbook.worksheets.len();
+        let auto_filters = (0..sheets as u32)
+            .filter(|&sheet| book.range_auto_filter(sheet).is_some())
+            .count();
+        println!(
+            "{}",
+            json!({ "open_ms": open_ms, "sheets": sheets, "auto_filters": auto_filters,
+            "limitations": limitations, "progress": milestones })
+        );
+        if let Some(destination) = args.get(2) {
+            if !limitations.is_empty() {
+                return Err("O arquivo possui limitações de edição.".into());
+            }
+            let destination = Path::new(destination);
+            if destination.exists() {
+                return Err("Escolha um arquivo de saída novo para o teste.".into());
+            }
+            let (sheet, range) = (0..sheets as u32)
+                .find_map(|sheet| book.range_auto_filter(sheet).map(|range| (sheet, range)))
+                .ok_or("O teste exige um AutoFiltro de intervalo salvo.")?;
+            let (row, column) = (range.top + 1..=range.bottom.min(range.top + 8))
+                .flat_map(|row| (range.left..=range.right).map(move |col| (row, col)))
+                .find(|&(row, col)| book.can_filter_by_cell(sheet, row, col))
+                .ok_or("Não encontrei uma célula adequada para testar o AutoFiltro.")?;
+            let (view, _) = book.edit_filter_by_cell(sheet, row, column)?;
+            let visible = view.ok_or("O filtro não foi aplicado.")?.1.len();
+            println!("{}", json!({ "filter_applied": true, "visible": visible }));
+            let edit_column = book.workbook.worksheets[0].dimension().max_column + 1;
+            let marker = "Teste de edição do RUSTCEL";
+            let editing_at = Instant::now();
+            book.edit_value(0, 1, edit_column, marker.into())?
+                .ok_or("A edição não foi aplicada.")?;
+            book.evaluate();
+            assert_eq!(book.get_formatted_cell_value(0, 1, edit_column)?, marker);
+            println!(
+                "{}",
+                json!({ "edit_ms": editing_at.elapsed().as_secs_f64() * 1000. })
+            );
+            let saving_at = Instant::now();
+            book::save(&book, destination)?;
+            println!(
+                "{}",
+                json!({ "save_ms": saving_at.elapsed().as_secs_f64() * 1000.,
+                "saved_sheet": 0, "saved_row": 1, "saved_column": edit_column,
+                "filtered_sheet": sheet, "filtered_column": column })
+            );
+        }
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "fill-stored") {
+        #[derive(Deserialize)]
+        struct FillStep {
+            sheet: u32,
+            range: [i32; 4],
+            direction: FillDirection,
+        }
+
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let destination = Path::new(args.get(2).ok_or("Arquivo de saída necessário.")?);
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| e.to_string())?;
+        let steps: Vec<FillStep> = serde_json::from_str(input.trim_start_matches('\u{feff}'))
+            .map_err(|e| e.to_string())?;
+        let (mut model, limits) = book::open(source)?;
+        if !limits.is_empty() {
+            return Err(limits.join(", "));
+        }
+        let mut counts = Vec::with_capacity(steps.len());
+        let start = Instant::now();
+        for FillStep {
+            sheet,
+            range: [top, left, bottom, right],
+            direction,
+        } in steps
+        {
+            counts.push(
+                model
+                    .fill_grid(
+                        sheet,
+                        GridRange::between((top, left), (bottom, right)),
+                        direction,
+                    )?
+                    .len(),
+            );
+        }
+        let elapsed = start.elapsed().as_secs_f64() * 1000.;
+        book::save(&model, destination)?;
+        println!("{}", json!({"counts":counts,"fill_ms":elapsed}));
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "table-totals") {
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let destination = Path::new(args.get(2).ok_or("Arquivo de saída necessário.")?);
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| e.to_string())?;
+        let steps: Vec<TotalsStep> = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+        let (mut book, limitations) = book::open(source)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        let summary = args.iter().skip(3).any(|arg| arg == "--summary");
+        let mut edit_ms = Vec::new();
+        for step in steps {
+            match step {
+                TotalsStep::Edit {
+                    sheet,
+                    row,
+                    column,
+                    visible,
+                    function,
+                } => {
+                    let before = if summary {
+                        None
+                    } else {
+                        Some((
+                            book.workbook.worksheets[sheet as usize].sheet_data.clone(),
+                            book.workbook.tables.clone(),
+                            formula_snapshot(&book)?,
+                        ))
+                    };
+                    let start = Instant::now();
+                    if let Some(mut edit) =
+                        book.edit_totals(sheet, (row, column), visible, function)?
+                    {
+                        edit_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                        if let Some((data, tables, formulas)) = before {
+                            let after = formula_snapshot(&book)?;
+                            let after_grid =
+                                book.workbook.worksheets[sheet as usize].sheet_data.clone();
+                            let after_tables = book.workbook.tables.clone();
+                            edit.swap(&mut book)?;
+                            assert_eq!(book.workbook.worksheets[sheet as usize].sheet_data, data);
+                            assert_eq!(book.workbook.tables, tables);
+                            assert_eq!(formula_snapshot(&book)?, formulas);
+                            edit.swap(&mut book)?;
+                            assert_eq!(
+                                book.workbook.worksheets[sheet as usize].sheet_data,
+                                after_grid
+                            );
+                            assert_eq!(book.workbook.tables, after_tables);
+                            assert_eq!(formula_snapshot(&book)?, after);
+                        }
+                    }
+                }
+                TotalsStep::Input {
+                    sheet,
+                    row,
+                    column,
+                    text,
+                } => {
+                    book.edit_value(sheet, row, column, text)?;
+                    book.evaluate();
+                }
+            }
+        }
+        book::save(&book, destination)?;
+        println!("{}", json!({"edit_ms":edit_ms}));
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "recalculate") {
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let destination = Path::new(args.get(2).ok_or("Arquivo de saída necessário.")?);
+        let (mut book, limitations) = book::open(source)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        let start = Instant::now();
+        book.evaluate();
+        let calculate_ms = start.elapsed().as_secs_f64() * 1000.;
+        book::save(&book, destination)?;
+        println!("{}", json!({"calculate_ms":calculate_ms}));
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "tabs") {
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let destination = Path::new(args.get(2).ok_or("Arquivo de saída necessário.")?);
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| e.to_string())?;
+        let actions: Vec<TabAction> = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+        let (mut book, limitations) = book::open(source)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        let summary = args.get(3).is_some_and(|arg| arg == "--summary");
+        let mut results = Vec::new();
+        for action in actions {
+            let before = (!summary).then(|| (book.workbook.clone(), book.active_tab()));
+            let started = Instant::now();
+            let edit = book.edit_tab(action)?;
+            let apply_ms = started.elapsed().as_secs_f64() * 1000.;
+            let changed = edit.is_some();
+            if let (Some(mut edit), Some(before)) = (edit, before) {
+                let after = (book.workbook.clone(), book.active_tab());
+                edit.swap(&mut book)?;
+                if before.0 != book.workbook || before.1 != book.active_tab() {
+                    return Err(
+                        "O estado da pasta divergiu depois de desfazer a alteração da aba.".into(),
+                    );
+                }
+                edit.swap(&mut book)?;
+                if after.0 != book.workbook || after.1 != book.active_tab() {
+                    return Err(
+                        "O estado da pasta divergiu depois de refazer a alteração da aba.".into(),
+                    );
+                }
+            }
+            results.push(json!({"changed":changed,"apply_ms":apply_ms}));
+        }
+        book::save(&book, destination)?;
+        println!(
+            "{}",
+            json!({"operations":results,"active_tab":book.active_tab()})
+        );
+        return Ok(());
+    }
+    if let Some("sheet-rows" | "sheet-columns") = args.first().map(String::as_str) {
+        let columns = args[0] == "sheet-columns";
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let destination = Path::new(args.get(2).ok_or("Arquivo de saída necessário.")?);
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| e.to_string())?;
+        let steps: Vec<SheetRowsCase> = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+        let (mut book, limitations) = book::open(source)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        let summary = args.get(3).is_some_and(|arg| arg == "--summary");
+        let mut results = Vec::new();
+        for SheetRowsCase {
+            sheet,
+            first,
+            last,
+            command,
+        } in steps
+        {
+            let before = (!summary).then(|| book.workbook.worksheets.clone());
+            let before_names = (!summary).then(|| book.workbook.defined_names.clone());
+            let before_view = (!summary).then(|| book.saved_view(sheet).map(|(_, rows)| rows));
+            let started = Instant::now();
+            let (mut swap, count): (Box<dyn FnMut(&mut book::Book) -> book::Result<()>>, usize) =
+                if columns {
+                    let mut edit = book::column_edit(
+                        &book,
+                        sheet,
+                        first,
+                        last,
+                        matches!(command, RowCommand::Insert),
+                    )?;
+                    (
+                        Box::new(move |book| edit.swap(book)),
+                        (last - first + 1) as usize,
+                    )
+                } else {
+                    let (mut edit, count) = match command {
+                        RowCommand::Insert => (
+                            book::insertion(&book, sheet, first, last)?,
+                            (last - first + 1) as usize,
+                        ),
+                        RowCommand::Delete => {
+                            book::selected_row_deletion(&book, sheet, first, last)?
+                        }
+                    };
+                    (Box::new(move |book| edit.swap(book)), count)
+                };
+            swap(&mut book)?;
+            let duration_ms = started.elapsed().as_secs_f64() * 1_000.;
+            if let Some(before) = before {
+                let after = book.workbook.worksheets.clone();
+                let after_names = book.workbook.defined_names.clone();
+                let after_view = book.saved_view(sheet).map(|(_, rows)| rows);
+                swap(&mut book)?;
+                assert_eq!(book.workbook.defined_names, before_names.unwrap());
+                for (original, actual) in before.iter().zip(&book.workbook.worksheets) {
+                    assert_eq!(actual.sheet_data, original.sheet_data);
+                    assert_eq!(actual.rows, original.rows);
+                    assert_eq!(actual.cols, original.cols);
+                }
+                assert_eq!(
+                    book.saved_view(sheet).map(|(_, rows)| rows),
+                    before_view.flatten()
+                );
+                swap(&mut book)?;
+                assert_eq!(book.workbook.defined_names, after_names);
+                for (expected, actual) in after.iter().zip(&book.workbook.worksheets) {
+                    assert_eq!(actual.sheet_data, expected.sheet_data);
+                    assert_eq!(actual.rows, expected.rows);
+                    assert_eq!(actual.cols, expected.cols);
+                }
+                assert_eq!(book.saved_view(sheet).map(|(_, rows)| rows), after_view);
+            }
+            results.push(json!({"count":count,"apply_ms":duration_ms,"undo_redo":!summary}));
+        }
+        book::save(&book, destination)?;
+        println!("{}", json!({"operations":results}));
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "create-tables") {
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let destination = Path::new(args.get(2).ok_or("Arquivo de saída necessário.")?);
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| e.to_string())?;
+        let steps: Vec<TableCase> = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+        let (mut book, limitations) = book::open(source)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        let summarize = args.get(3).is_some_and(|arg| arg == "--summary");
+        let mut created = Vec::new();
+        for TableCase {
+            sheet,
+            range: [top, left, bottom, right],
+            name,
+            has_headers,
+        } in steps
+        {
+            let range = GridRange::between((top, left), (bottom, right));
+            let worksheet = book.workbook.worksheet(sheet)?;
+            let before = (!summarize).then(|| {
+                (
+                    worksheet.sheet_data.clone(),
+                    book.saved_view(sheet).map(|(_, rows)| rows),
+                    book.saved_view_is_table(sheet),
+                )
+            });
+            let started = Instant::now();
+            let mut edit = book.create_table(sheet, range, &name, has_headers)?;
+            let duration_ms = started.elapsed().as_secs_f64() * 1000.;
+            if let Some((before, visibility, was_table_filter)) = before {
+                let after = book.workbook.worksheets[sheet as usize].sheet_data.clone();
+                let after_visibility = book.saved_view(sheet).map(|(_, rows)| rows);
+                let after_table_filter = book.saved_view_is_table(sheet);
+                edit.swap(&mut book);
+                assert!(!book.workbook.tables.contains_key(&name));
+                assert_eq!(book.workbook.worksheets[sheet as usize].sheet_data, before);
+                assert_eq!(book.saved_view(sheet).map(|(_, rows)| rows), visibility);
+                assert_eq!(book.saved_view_is_table(sheet), was_table_filter);
+                edit.swap(&mut book);
+                assert_eq!(book.workbook.worksheets[sheet as usize].sheet_data, after);
+                assert_eq!(
+                    book.saved_view(sheet).map(|(_, rows)| rows),
+                    after_visibility
+                );
+                assert_eq!(book.saved_view_is_table(sheet), after_table_filter);
+            }
+            let metadata = &book.workbook.tables[&name];
+            created.push(json!({
+                "name":name, "reference":metadata.reference,
+                "columns":metadata.columns.iter().map(|column| &column.name).collect::<Vec<_>>(),
+                "duration_ms":duration_ms,"undo_redo":!summarize
+            }));
+        }
+        book::save(&book, destination)?;
+        println!("{}", json!({"tables":created}));
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "search") {
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let destination = Path::new(args.get(2).ok_or("Arquivo de saída necessário.")?);
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| e.to_string())?;
+        let steps: Vec<SearchStep> = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+        let (mut book, limitations) = book::open(source)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        let summarize = args.get(3).is_some_and(|arg| arg == "--summary");
+        let cells = |book: &book::Book| {
+            book.workbook
+                .worksheets
+                .iter()
+                .map(|sheet| sheet.sheet_data.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut report = Vec::new();
+        for step in steps {
+            let scope = step.area.scope();
+            if let Some(replacement) = step.replacement {
+                let before = (!summarize).then(|| cells(&book));
+                let started = Instant::now();
+                let mut edit = book.replace_cells(scope, &step.query, &replacement, step.only)?;
+                let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                if let Some(before) = before {
+                    let after = cells(&book);
+                    edit.swap(&mut book);
+                    assert_eq!(cells(&book), before);
+                    edit.swap(&mut book);
+                    assert_eq!(cells(&book), after);
+                }
+                report.push(
+                    json!({"changed": edit.len(), "apply_ms": elapsed, "undo_redo": !summarize}),
+                );
+            } else {
+                let started = Instant::now();
+                let addresses = book.find_cells(scope, &step.query)?;
+                let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                if summarize {
+                    report.push(json!({"count": addresses.len(), "find_ms": elapsed}));
+                } else {
+                    report.push(json!({"addresses": addresses, "find_ms": elapsed}));
+                }
+            }
+        }
+        book::save(&book, destination)?;
+        println!("{}", json!({"steps":report}));
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "format-cells") {
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let destination = Path::new(args.get(2).ok_or("Arquivo de saída necessário.")?);
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| e.to_string())?;
+        let case: FormatCase = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+        let (mut book, limitations) = book::open(source)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        let summarize = args.get(3).is_some_and(|arg| arg == "--summary");
+        let mut cells = 0;
+        let mut changed_ms = 0.;
+        for FormatStep {
+            range: [top, left, bottom, right],
+            patch,
+        } in case.steps
+        {
+            let old = (!summarize).then(|| book.workbook.worksheets[0].sheet_data.clone());
+            let started = Instant::now();
+            let mut edit =
+                book.format_grid(0, GridRange::between((top, left), (bottom, right)), &patch)?;
+            changed_ms += started.elapsed().as_secs_f64() * 1000.;
+            cells += edit.len();
+            if let Some(old) = old {
+                let after = book.workbook.worksheets[0].sheet_data.clone();
+                edit.swap(&mut book);
+                assert_eq!(book.workbook.worksheets[0].sheet_data, old);
+                edit.swap(&mut book);
+                assert_eq!(book.workbook.worksheets[0].sheet_data, after);
+            }
+        }
+        let mut displays = Vec::new();
+        for input in case.inputs {
+            book.edit_value(0, input.row, input.column, input.text)?;
+            if !summarize {
+                displays.push(book.get_formatted_cell_value(0, input.row, input.column)?);
+            }
+        }
+        book.evaluate();
+        let cell_displays = case
+            .display_cells
+            .into_iter()
+            .map(|[row, column]| book.get_formatted_cell_value(0, row, column))
+            .collect::<book::Result<Vec<_>>>()?;
+        book::save(&book, destination)?;
+        println!(
+            "{}",
+            json!({"changed_cells":cells,"apply_ms":changed_ms,"undo_redo_checked":!summarize,"inputs":displays,"cell_displays":cell_displays})
+        );
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "sort") {
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let destination = Path::new(args.get(2).ok_or("Arquivo de saída necessário.")?);
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| e.to_string())?;
+        let case: SortCase = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+        let (mut book, limitations) = book::open(source)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        let active = (case.row, case.column);
+        let area = case.selection.map_or(
+            GridRange::between(active, active),
+            |[top, left, bottom, right]| GridRange::between((top, left), (bottom, right)),
+        );
+        let mut target = book.sort_target(0, area, active)?;
+        if let Some(header) = case.header {
+            target.has_header = header;
+        }
+        let area = target.area;
+        let timer = Instant::now();
+        let mut edit = book::sort_rows(&book, target, case.primary, case.secondary)?;
+        let prepared_ms = timer.elapsed().as_secs_f64() * 1000.;
+        let summarize = args.get(3).is_some_and(|arg| arg == "--summary");
+        let before = (!summarize).then(|| sort_snapshot(&book));
+        let apply = Instant::now();
+        if edit.changed() {
+            edit.swap(&mut book)?;
+        }
+        let apply_ms = apply.elapsed().as_secs_f64() * 1000.;
+        if let Some(before) = before.filter(|_| edit.changed()) {
+            let after = sort_snapshot(&book);
+            edit.swap(&mut book)?;
+            assert_eq!(sort_snapshot(&book), before);
+            edit.swap(&mut book)?;
+            assert_eq!(sort_snapshot(&book), after);
+        }
+        book::save(&book, destination)?;
+        if args.get(3).is_some_and(|arg| arg == "--snapshot") {
+            let (reopened, limitations) = book::open(destination)?;
+            if !limitations.is_empty() {
+                return Err(limitations.join(", "));
+            }
+            let rows: Vec<_> = (area.top..=area.bottom)
+                .map(|row| {
+                    let cells: Vec<_> = (area.left..=area.right)
+                        .map(|column| cell(&reopened, 0, row, column))
+                        .collect();
+                    Ok(json!({"cells": cells, "hidden": reopened.is_row_hidden(0, row)?}))
+                })
+                .collect::<book::Result<_>>()?;
+            println!("{}", json!({ "rows": rows }));
+            return Ok(());
+        }
+        println!(
+            "{}",
+            json!({
+                "range":[area.top, area.left, area.bottom, area.right],
+                "visible_rows":edit.row_count(), "changed":edit.changed(), "prepare_ms":prepared_ms,
+                "apply_ms":apply_ms, "undo_redo_checked":!summarize && edit.changed()
+            })
+        );
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "copy-visible") {
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let [top, left, bottom, right]: [i32; 4] =
+            serde_json::from_reader(std::io::stdin().lock()).map_err(|err| err.to_string())?;
+        let (book, _) = book::open(source)?;
+        let block = book.copy_visible_grid(0, GridRange::between((top, left), (bottom, right)))?;
+        println!("{}", json!({ "text": block.text }));
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "clipboard") {
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let destination = Path::new(args.get(2).ok_or("Arquivo de saída necessário.")?);
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| e.to_string())?;
+        let case: ClipboardCase = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+        let (mut book, limitations) = book::open(source)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        let worksheet = case.destination_sheet as usize;
+        let summary = args.iter().skip(3).any(|arg| arg == "--summary");
+        let snapshot = |book: &book::Book| {
+            let view = book
+                .saved_view(case.destination_sheet)
+                .map(|(filter, visible)| ((filter.first, filter.last, filter.column), visible));
+            (
+                book.workbook.worksheets[worksheet].sheet_data.clone(),
+                book.workbook.tables.clone(),
+                view,
+            )
+        };
+        let before = (!summary).then(|| snapshot(&book));
+        let origin = (case.row, case.column);
+        let start = Instant::now();
+        let edit = if let Some([top, left, bottom, right]) = case.source {
+            let data = book.copy_grid(
+                case.source_sheet,
+                GridRange::between((top, left), (bottom, right)),
+            )?;
+            Some(book.paste_grid(case.destination_sheet, origin, &data)?.0)
+        } else if case.typed {
+            let edit = book.edit_value(
+                case.destination_sheet,
+                case.row,
+                case.column,
+                case.text.ok_or("Texto digitado ausente.")?,
+            )?;
+            book.evaluate();
+            edit
+        } else {
+            Some(
+                book.paste_text(
+                    case.destination_sheet,
+                    origin,
+                    case.text.as_deref().ok_or("Texto a colar ausente.")?,
+                )?
+                .0,
+            )
+        };
+        let edit_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let edited_cells = edit.as_ref().map_or(1, |edit| edit.len());
+        let expanded = edit.as_ref().is_some_and(|edit| edit.resized_table());
+        let undo_redo = if let (Some(before), Some(mut edit)) = (before, edit) {
+            let after = snapshot(&book);
+            edit.swap(&mut book);
+            assert_eq!(snapshot(&book), before);
+            edit.swap(&mut book);
+            assert_eq!(snapshot(&book), after);
+            true
+        } else {
+            false
+        };
+        book::save(&book, destination)?;
+        println!(
+            "{}",
+            json!({ "edited_cells": edited_cells, "expanded": expanded, "undo_redo": undo_redo, "edit_ms": edit_ms })
+        );
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if args.first().is_some_and(|arg| arg == "bench-delete") {
+        let path = args.get(1).ok_or("Arquivo de entrada necessário.")?;
+        let count = args
+            .get(2)
+            .ok_or("Contagem necessária.")?
+            .parse()
+            .map_err(|_| "Contagem inválida.")?;
+        let pattern = args.get(3).map_or("grouped", String::as_str);
+        return benchmark::delete_rows(Path::new(path), count, pattern);
+    }
+    if args.first().is_some_and(|arg| arg == "filter-values") {
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let destination = Path::new(args.get(2).ok_or("Arquivo de saída necessário.")?);
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| e.to_string())?;
+        let case: ValueCase = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+        let (mut book, limitations) = book::open(source)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        let target = book.filter_target(0, case.row, case.column)?;
+        let (values, _) = book.list_filter_values(&target)?;
+        assert!(
+            case.choices
+                .iter()
+                .all(|choice| values.iter().any(|value| value.label == *choice))
+        );
+        let selected = !case.choices.is_empty();
+        let visible = book
+            .apply_filter_values(target.clone(), case.choices)?
+            .map_or_else(Vec::new, |(_, rows)| rows);
+        book::save(&book, destination)?;
+        let (reopened, limitations) = book::open(destination)?;
+        assert!(limitations.is_empty(), "{limitations:?}");
+        assert_eq!(
+            reopened
+                .saved_view_at(0, case.row, case.column)
+                .map_or_else(Vec::new, |(_, rows)| rows),
+            visible
+        );
+        assert_eq!(reopened.list_filter_values(&target)?.1.is_some(), selected);
+        let available: Vec<_> = values.into_iter().map(|value| value.label).collect();
+        print!("{}", json!({ "visible": visible, "available": available }));
+        return Ok(());
+    }
+    if let Some(command @ ("autofilter-range" | "autofilter-table")) =
+        args.first().map(String::as_str)
+    {
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let destination = Path::new(args.get(2).ok_or("Arquivo de saída necessário.")?);
+        let [top, left, bottom, right]: [i32; 4] =
+            serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+        let (mut book, limitations) = book::open(source)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        book.edit_toggle_auto_filter(
+            0,
+            GridRange {
+                top,
+                left,
+                bottom,
+                right,
+            },
+        )?;
+        let report = |book: &book::Book| {
+            if command == "autofilter-range" {
+                let range = book.range_auto_filter(0);
+                return json!({"range": range.map(|range| [range.top,range.left,range.bottom,range.right])});
+            }
+            let mut hidden: Vec<_> = book.workbook.worksheets[0]
+                .rows
+                .iter()
+                .filter(|row| row.hidden)
+                .map(|row| row.r)
+                .collect();
+            hidden.sort_unstable();
+            let mut arrows: Vec<_> = book
+                .table_outlines(0)
+                .into_iter()
+                .map(|table| (table.area.top, table.area.left, table.filter))
+                .collect();
+            arrows.sort_unstable();
+            json!({"hidden": hidden, "tables": arrows})
+        };
+        let expected = report(&book);
+        book::save(&book, destination)?;
+        let (saved, limitations) = book::open(destination)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        let reloaded = report(&saved);
+        assert_eq!(expected, reloaded);
+        println!("{reloaded}");
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "filter-conditions") {
+        let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);
+        let destination = Path::new(args.get(2).ok_or("Arquivo de saída necessário.")?);
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .map_err(|e| e.to_string())?;
+        let case: ConditionCase = serde_json::from_str(input.trim_start_matches('\u{feff}'))
+            .map_err(|e| e.to_string())?;
+        let (mut book, limitations) = book::open(source)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        let mut visible = Vec::new();
+        let mut apply_ms = Vec::new();
+        let mut last_column = None;
+        for step in case.steps {
+            let start = Instant::now();
+            let column = match &step {
+                FilterStep::Comparison { column, .. }
+                | FilterStep::Text { column, .. }
+                | FilterStep::Values { column, .. }
+                | FilterStep::Search { column, .. }
+                | FilterStep::Dates { column, .. }
+                | FilterStep::Cell { column }
+                | FilterStep::Rank { column, .. }
+                | FilterStep::Color { column, .. }
+                | FilterStep::Icon { column, .. }
+                | FilterStep::Dynamic { column, .. }
+                | FilterStep::Reapply { column, .. } => *column,
+            };
+            last_column = Some(column);
+            let target = book.filter_target(0, case.row, column)?;
+            let result = match step {
+                FilterStep::Comparison {
+                    data,
+                    operator,
+                    first,
+                    second,
+                    ..
+                } => {
+                    let comparison = FilterCondition::from_input(data, operator, &first, &second)?;
+                    book.apply_filter_condition(target, comparison)?
+                }
+                FilterStep::Text {
+                    operator,
+                    first,
+                    second,
+                    and,
+                    ..
+                } => {
+                    let second = second
+                        .as_ref()
+                        .map(|(operator, text)| (*operator, text.as_str()));
+                    let condition =
+                        TextCondition::from_input(operator, &first, second, and.unwrap_or(true))?;
+                    book.apply_text_filter(target, condition)?
+                }
+                FilterStep::Values { choices, .. } => book.apply_filter_values(target, choices)?,
+                FilterStep::Search {
+                    query,
+                    add_to_filter,
+                    ..
+                } => {
+                    let had_criterion = book.has_filter_criterion(&target)?;
+                    let (values, original) = book.list_filter_choices(&target)?;
+                    let mut picker = FilterPicker::new(target, values, original, had_criterion);
+                    picker.search = query;
+                    picker.change_search();
+                    if !picker.can_apply() || (add_to_filter && !picker.can_add_to_filter()) {
+                        return Err("A busca não pode ser aplicada com essas opções.".into());
+                    }
+                    picker.add_to_filter = add_to_filter;
+                    let (target, choices) = picker.into_choices();
+                    book.apply_filter_selection(target, choices)?
+                }
+                FilterStep::Cell { .. } => book.edit_filter_by_cell(0, case.row, column)?.0,
+                FilterStep::Reapply { as_of, .. } => match as_of {
+                    Some(date) => {
+                        book.edit_reapply_filter_at(
+                            0,
+                            case.row,
+                            column,
+                            parse_reference_date(&date)?,
+                        )?
+                        .0
+                    }
+                    None => book.edit_reapply_filter(0, case.row, column)?.0,
+                },
+                FilterStep::Dynamic { preset, as_of, .. } => {
+                    let preset =
+                        DynamicFilter::from_xml(&preset).ok_or("Condição dinâmica inválida.")?;
+                    match as_of {
+                        Some(date) => {
+                            book.edit_dynamic_filter_at(
+                                target,
+                                preset,
+                                parse_reference_date(&date)?,
+                            )?
+                            .0
+                        }
+                        None => book.edit_dynamic_filter(target, preset)?.0,
+                    }
+                }
+                FilterStep::Icon { set, index, .. } => {
+                    let icon = ExcelIconSet::from_name(&set)
+                        .and_then(|set| IconFilter::new(set, index))
+                        .ok_or("Conjunto ou índice de ícone inválido.")?;
+                    book.edit_icon_filter(target, icon)?.0
+                }
+                FilterStep::Color { by, rgb, .. } => {
+                    let color = rgb
+                        .as_deref()
+                        .map(|hex| {
+                            u32::from_str_radix(hex.trim_start_matches('#'), 16)
+                                .map_err(|_| "Cor RGB inválida.".to_owned())
+                        })
+                        .transpose()?;
+                    book.edit_color_filter(target, by, color)?.0
+                }
+                FilterStep::Rank {
+                    top,
+                    percent,
+                    amount,
+                    ..
+                } => {
+                    book.edit_rank_filter(
+                        target,
+                        RankFilter {
+                            top,
+                            percent,
+                            amount,
+                        },
+                    )?
+                    .0
+                }
+                FilterStep::Dates {
+                    groups, choices, ..
+                } => {
+                    let dates = groups
+                        .into_iter()
+                        .map(|group| {
+                            DateGroup::new(group.year, group.month, group.day)
+                                .ok_or("O grupo de datas é inválido.")
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    book.apply_filter_selection(
+                        target,
+                        FilterSelection {
+                            values: choices,
+                            dates,
+                        },
+                    )?
+                }
+            };
+            apply_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            visible.push(result.map(|(_, rows)| rows));
+        }
+        book::save(&book, destination)?;
+        drop(book);
+        let (reopened, limitations) = book::open(destination)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        let reopened_view = match last_column {
+            Some(column) => reopened.saved_view_at(0, case.row, column),
+            None => reopened.saved_view(0),
+        };
+        let reopened_rows = reopened_view.map(|(_, rows)| rows);
+        if let Some(last) = visible.last() {
+            assert_eq!(*last, reopened_rows);
+        }
+        let report = if args.get(3).is_some_and(|arg| arg == "--summary") {
+            json!({"visible_count": reopened_rows.as_ref().map(Vec::len), "apply_ms": apply_ms})
+        } else {
+            json!({"visible": visible, "reopened": reopened_rows})
+        };
+        println!("{report}");
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "large") {
+        let count: i32 = args
+            .get(1)
+            .ok_or("Use large 300000 ou large 400000.")?
+            .parse()
+            .map_err(|_| "Contagem inválida")?;
+        if !(1..=524_287).contains(&count) {
+            return Err("Contagem fora do limite.".into());
+        }
+        let mut m = book::blank();
+        let grouped = args.get(2).is_some_and(|arg| arg == "grouped");
+        for (col, s) in ["ID", "Nome", "Valor", "Status"].into_iter().enumerate() {
+            m.update_cell_with_text(0, 1, col as i32 + 1, s)?;
+        }
+        for id in 1..=2 * count {
+            let drop = if grouped { id <= count } else { id % 2 == 1 };
+            m.update_cell_with_number(0, id + 1, 1, id as f64)?;
+            m.update_cell_with_text(0, id + 1, 2, "Registro")?;
+            m.update_cell_with_number(0, id + 1, 3, (id % 200) as f64 + 0.25)?;
+            m.update_cell_with_text(0, id + 1, 4, if drop { "Excluir" } else { "Manter" })?;
+        }
+        if let Some(path) = args.get(3) {
+            book::save(&m, Path::new(path))?;
+        }
+        let filter = Filter {
+            sheet: 0,
+            column: 4,
+            value: "Excluir".into(),
+            first: 2,
+            last: 2 * count + 1,
+        };
+        let filter_start = Instant::now();
+        let visible = filter.visible(&m);
+        let filter_ms = filter_start.elapsed().as_secs_f64() * 1000.;
+        let delete_start = Instant::now();
+        let mut edit = book::deletion(&m, &filter, &visible, Scope::Sheet)?;
+        edit.swap(&mut m)?;
+        let delete_ms = delete_start.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(visible.len(), count as usize);
+        for i in 1..=count {
+            let expected = if grouped { count + i } else { 2 * i };
+            assert_eq!(cell(&m, 0, i + 1, 1), json!(expected));
+        }
+        assert_eq!(cell(&m, 0, count + 2, 1), Value::Null);
+        edit.swap(&mut m)?;
+        assert_eq!(cell(&m, 0, 2, 1), json!(1));
+        println!(
+            "{}",
+            json!({"excluded":count,"pattern":if grouped {"grouped"} else {"alternating"},"filter_ms":filter_ms,"delete_ms":delete_ms})
+        );
+        return Ok(());
+    }
+    if let Some(command @ ("roundtrip" | "delete-stored")) = args.first().map(String::as_str) {
+        let opened = Instant::now();
+        let (mut m, limits) = book::open(Path::new(
+            args.get(1).ok_or("Arquivo de entrada necessário")?,
+        ))?;
+        let open_ms = opened.elapsed().as_secs_f64() * 1000.;
+        if !limits.is_empty() {
+            return Err(limits.join(", "));
+        }
+        let mut measurement = None;
+        if command == "delete-stored" {
+            let force_sheet = args.iter().skip(3).any(|arg| arg == "--sheet");
+            let summary = args.iter().skip(3).any(|arg| arg == "--summary");
+            let keep_filter = args.iter().skip(3).any(|arg| arg == "--keep-filter");
+            let parse_axis = |position: usize, limit: i32| {
+                args.get(position)
+                    .and_then(|value| value.parse::<i32>().ok())
+                    .filter(|value| (1..=limit).contains(value))
+            };
+            let view = if let Some(index) = args.iter().position(|arg| arg == "--filter-at") {
+                let anchor = parse_axis(index + 1, 1_048_576)
+                    .zip(parse_axis(index + 2, 16_384))
+                    .ok_or("Use --filter-at com a linha e a coluna do filtro.")?;
+                m.saved_view_at(0, anchor.0, anchor.1)
+                    .ok_or("O endereço não pertence a um filtro ativo.")?
+            } else {
+                m.saved_view(0)
+                    .ok_or("Arquivo sem filtro ativo na primeira aba.")?
+            };
+            let (view, rows) = view;
+            let scope = if m.filter_is_table(&view) && !force_sheet {
+                Scope::Table
+            } else {
+                Scope::Sheet
+            };
+            let mut selection = 0..rows.len();
+            if let Some(index) = args.iter().position(|arg| arg == "--rows") {
+                let parse_row = |position: usize| -> book::Result<i32> {
+                    parse_axis(position, 1_048_576)
+                        .ok_or("Use --rows com a primeira e a última linha da seleção.".into())
+                };
+                let first = parse_row(index + 1)?;
+                let last = parse_row(index + 2)?;
+                if first > last {
+                    return Err("A última linha deve estar após a primeira.".into());
+                }
+                selection = book::visible_row_span(&rows, first, last);
+            }
+            let selected = &rows[selection];
+            let before = if summary {
+                None
+            } else {
+                Some(formula_snapshot(&m)?)
+            };
+            let started = Instant::now();
+            let mut edit = book::deletion_with_filter(&m, &view, selected, scope, keep_filter)?;
+            edit.swap(&mut m)?;
+            let delete_ms = started.elapsed().as_secs_f64() * 1000.;
+            let snapshot_view = |book: &book::Book| {
+                book.saved_view_at(0, view.first - 1, view.column)
+                    .map(|(filter, rows)| (filter.first, filter.last, filter.column, rows))
+            };
+            let remaining = snapshot_view(&m);
+            assert_eq!(remaining.is_some(), keep_filter);
+            if let Some(before) = before {
+                let after = formula_snapshot(&m)?;
+                edit.swap(&mut m)?;
+                assert_eq!(snapshot_view(&m).unwrap().3, rows);
+                assert_eq!(formula_snapshot(&m)?, before);
+                edit.swap(&mut m)?;
+                assert_eq!(formula_snapshot(&m)?, after);
+                assert_eq!(snapshot_view(&m), remaining);
+            } else {
+                measurement = Some((
+                    selected.len(),
+                    delete_ms,
+                    remaining.as_ref().map(|(_, _, _, rows)| rows.len()),
+                ));
+            }
+            eprintln!("{} linhas visíveis excluídas.", selected.len());
+        }
+        let saving = Instant::now();
+        book::save(
+            &m,
+            Path::new(args.get(2).ok_or("Arquivo de saída necessário")?),
+        )?;
+        if let Some((excluded, delete_ms, filtered_remaining)) = measurement {
+            let save_ms = saving.elapsed().as_secs_f64() * 1000.;
+            println!(
+                "{}",
+                json!({
+                    "excluded":excluded, "filtered_remaining":filtered_remaining,
+                    "open_ms":open_ms, "delete_ms":delete_ms, "save_ms":save_ms
+                })
+            );
+        }
+        return Ok(());
+    }
+
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|e| e.to_string())?;
+    let params: Case = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+    let (mut m, limits) = book::open(Path::new(&params.path))?;
+    if !limits.is_empty() {
+        return Err(limits.join(", "));
+    }
+    let f = params.filter;
+    let visible = f.visible(&m);
+    if !visible.is_empty() {
+        book::deletion(&m, &f, &visible, params.scope)?.swap(&mut m)?;
+    }
+    let range = 1..=f.last;
+    let ids: Vec<_> = range.clone().map(|r| cell(&m, f.sheet, r, 1)).collect();
+    let side: Vec<_> = range.map(|r| cell(&m, f.sheet, r, 8)).collect();
+    print!(
+        "{}",
+        json!({"ids": ids, "removed": visible.len(), "side": side})
+    );
+    Ok(())
+}
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
