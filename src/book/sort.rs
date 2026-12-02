@@ -60,7 +60,7 @@ impl Book {
                 .get(&table.name)
                 .is_none_or(|part| part.empty)
             {
-                return Err("Adicione dados à tabela antes de classificar.".into());
+                return Err("Adicione dados ao corpo da tabela.".into());
             }
             return Ok(SortTarget {
                 area,

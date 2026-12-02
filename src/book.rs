@@ -40,6 +40,7 @@ mod autosum;
 mod clipboard;
 mod conditional;
 mod dimensions;
+mod duplicates;
 mod format;
 mod names;
 mod navigation;
@@ -59,6 +60,7 @@ pub use clipboard::{MergeAction, MergeEdit, MergeOutcome};
 pub use clipboard::{TextColumnsPlan, TextSplit};
 pub use conditional::{ConditionalEdit, ValueRule};
 pub use dimensions::{Dimension, DimensionEdit};
+pub use duplicates::DuplicateRemoval;
 pub use format::{CellBorders, DecimalPlaces, FormatPatch, NumberFormat, NumberPreset, StyleEdit};
 pub use names::{
     DefinedNameEdit, NameChange, NameEdges, NamesFromSelection, absolute_name_reference,

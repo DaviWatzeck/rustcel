@@ -520,7 +520,7 @@ impl SavedSort {
         map: impl Fn(i32, i32) -> Option<(i32, i32)>,
     ) -> Result<Option<Self>> {
         self.remap(false, |first, last, left, right| {
-            if last < band.top || left > band.right || right < band.left {
+            if last < band.top || first > band.bottom || left > band.right || right < band.left {
                 Some((first, last))
             } else if left >= band.left && right <= band.right {
                 map(first, last)

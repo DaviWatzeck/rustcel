@@ -309,6 +309,7 @@ pub(super) enum Icon {
     Conditional,
     Validation,
     TextColumns,
+    RemoveDuplicates,
     DecimalsMore,
     DecimalsLess,
     FontMore,
@@ -658,7 +659,7 @@ fn ribbon_action_row(
     });
     let color = if response.enabled() { INK } else { MUTED };
     let icon_color = match (response.enabled(), icon) {
-        (true, Icon::Delete) => DELETE_INK,
+        (true, Icon::Delete | Icon::RemoveDuplicates) => DELETE_INK,
         (true, Icon::Rows | Icon::Function | Icon::CellStyles | Icon::Conditional) => ACCENT,
         _ => color,
     };
@@ -1065,6 +1066,14 @@ fn paint_icon_sized(
             line(&[(2., -6.), (2., 6.), (6., 6.), (6., -6.), (2., -6.)]);
             line(&[(-6., -1.), (-2., -1.)]);
             line(&[(2., 1.), (6., 1.)]);
+        }
+        Icon::RemoveDuplicates => {
+            line(&[(-6., 5.), (-6., -6.), (-2., -6.), (-2., 5.), (-6., 5.)]);
+            line(&[(-6., -2.), (-2., -2.)]);
+            line(&[(1., 1.), (1., -6.), (5., -6.), (5., 0.)]);
+            line(&[(1., -2.), (5., -2.)]);
+            line(&[(1.5, 1.5), (6., 6.)]);
+            line(&[(6., 1.5), (1.5, 6.)]);
         }
         Icon::DecimalsMore | Icon::DecimalsLess => {
             let direction = if matches!(icon, Icon::DecimalsLess) {
@@ -3630,6 +3639,7 @@ impl App {
                 }
             });
             ribbon_group(ui, "Ferramentas de Dados", 176., None, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.;
                 if ribbon_action_row(ui, true, Icon::Validation, "Validação de Dados", false)
                     .clicked()
                 {
@@ -3639,6 +3649,17 @@ impl App {
                     .clicked()
                 {
                     self.open_text_columns();
+                }
+                if ribbon_action_row(
+                    ui,
+                    true,
+                    Icon::RemoveDuplicates,
+                    "Remover Duplicatas",
+                    false,
+                )
+                .clicked()
+                {
+                    self.open_duplicates_dialog(ctx);
                 }
             });
         });

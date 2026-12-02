@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod cell_editor;
 mod conditional_ui;
+mod duplicates_ui;
 mod filter_ui;
 mod find_ui;
 mod format_ui;
@@ -21,6 +22,7 @@ use cell_editor::{
     SelectedReference,
 };
 use conditional_ui::{ConditionalAction, ConditionalDialog};
+use duplicates_ui::{DuplicatesAction, DuplicatesDialog};
 use eframe::egui::{
     self, Align, Color32, Key, Layout, RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2,
 };
@@ -98,6 +100,8 @@ enum Finished {
     Styled(Book, book::Result<(StyleEdit, Option<GridRange>)>),
     ValidationPasted(Book, book::Result<(Option<ListValidationEdit>, GridRange)>),
     TextColumns(Book, book::Result<TextColumnsPlan>),
+    DuplicateOptions(Book, book::Result<DuplicatesDialog>),
+    DuplicatesRemoved(Book, book::Result<book::DuplicateRemoval>),
     Names(
         Book,
         book::Result<Option<DefinedNameEdit>>,
@@ -702,6 +706,7 @@ struct App {
     color_filter: Option<filter_ui::ColorFilterDialog>,
     conditions: Option<ConditionDialog>,
     sort_dialog: Option<SortDialog>,
+    duplicates_dialog: Option<DuplicatesDialog>,
     format_dialog: Option<FormatDialog>,
     conditional_dialog: Option<ConditionalDialog>,
     dimension_dialog: Option<DimensionDialog>,
@@ -844,6 +849,7 @@ impl App {
             color_filter: None,
             conditions: None,
             sort_dialog: None,
+            duplicates_dialog: None,
             format_dialog: None,
             conditional_dialog: None,
             dimension_dialog: None,
@@ -1182,6 +1188,45 @@ impl App {
                         } else {
                             self.status = error;
                         }
+                    }
+                }
+            }
+            Finished::DuplicateOptions(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(dialog) => {
+                        self.duplicates_dialog = Some(dialog);
+                        self.status = "Escolha as colunas para comparar.".into();
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+            Finished::DuplicatesRemoved(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(result) => {
+                        if let Some(dialog) = &mut self.duplicates_dialog {
+                            dialog.result = Some((result.removed, result.remaining));
+                        }
+                        let summary = duplicates_ui::summary(result.removed, result.remaining);
+                        if let Some(edit) = result.edit {
+                            self.history.record(Some(SheetEdit::Rows(edit)));
+                            self.selection_summary = None;
+                            let book = self.model.as_ref().unwrap();
+                            self.filter = book
+                                .saved_view_at(self.sheet, self.active.0, self.active.1)
+                                .or_else(|| book.saved_view(self.sheet));
+                            self.refresh_row_visibility(None);
+                            self.status = format!("{summary} · Ctrl+Z para desfazer");
+                        } else {
+                            self.status = summary;
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.duplicates_dialog {
+                            dialog.error = Some(error.clone());
+                        }
+                        self.status = error;
                     }
                 }
             }
@@ -1644,6 +1689,7 @@ impl App {
         self.color_filter = None;
         self.conditions = None;
         self.sort_dialog = None;
+        self.duplicates_dialog = None;
         self.format_dialog = None;
         self.conditional_dialog = None;
         self.find_dialog = None;
@@ -3481,6 +3527,44 @@ impl App {
             }
             Ok(_) => self.status = "A seleção está vazia.".into(),
             Err(error) => self.status = error,
+        }
+    }
+
+    fn open_duplicates_dialog(&mut self, ctx: &egui::Context) {
+        if !self.limitations.is_empty() || !self.require_single_area() {
+            return;
+        }
+        let selection = self.selection();
+        let (sheet, active) = (self.sheet, self.active);
+        let Some(model) = self.model.take() else {
+            return;
+        };
+        self.start(ctx.clone(), "Identificando as colunas…", move || {
+            let result = model
+                .sort_target(sheet, selection, active)
+                .map(|target| DuplicatesDialog::new(&model, sheet, target));
+            Finished::DuplicateOptions(model, result)
+        });
+    }
+
+    fn show_duplicates_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.duplicates_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.is_none()) {
+            Some(DuplicatesAction::Close) => self.duplicates_dialog = None,
+            Some(DuplicatesAction::Apply(columns)) => {
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                dialog.error = None;
+                let target = dialog.target.clone();
+                self.start(ctx.clone(), "Removendo duplicatas…", move || {
+                    let result = model.remove_duplicates(target, &columns);
+                    Finished::DuplicatesRemoved(model, result)
+                });
+            }
+            None => {}
         }
     }
 
@@ -7084,6 +7168,7 @@ impl App {
         self.show_condition_dialog(ctx);
         self.show_tab_dialog(ctx);
         self.show_sort_dialog(ctx);
+        self.show_duplicates_dialog(ctx);
         self.show_format_dialog(ctx);
         self.show_conditional_dialog(ctx);
         self.show_dimension_dialog(ctx);
@@ -10963,6 +11048,55 @@ mod tests {
         assert_eq!(model.get_formatted_cell_value(0, 1, 2).unwrap(), "7");
         assert_eq!(model.get_formatted_cell_value(0, 2, 2).unwrap(), "9");
         assert_eq!(model.get_formatted_cell_value(1, 2, 1).unwrap(), "9");
+    }
+
+    #[test]
+    fn data_ribbon_removes_duplicates_by_selected_columns_and_undo_restores_records() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(0, (1, 1), "Nome\tValor\nAna\t10\nana\t20\nBia\t30")
+            .unwrap();
+        app.load(model, "Registros".into());
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Can’t find {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Dados");
+        click(&mut app, "Remover Duplicatas");
+        finish_job(&mut app, &ctx);
+        click(&mut app, "B · Valor");
+        click(&mut app, "Remover duplicatas");
+        finish_job(&mut app, &ctx);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&output, "1 duplicata removida · 2 registros únicos").is_some());
+        click(&mut app, "OK");
+
+        let shown = |app: &App, row, col| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, row, col)
+                .unwrap()
+        };
+        assert_eq!(shown(&app, 2, 2), "10");
+        assert_eq!(shown(&app, 3, 1), "Bia");
+        assert_eq!(shown(&app, 4, 1), "");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Z, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(shown(&app, 3, 1), "ana");
+        assert_eq!(shown(&app, 4, 1), "Bia");
     }
 
     #[test]

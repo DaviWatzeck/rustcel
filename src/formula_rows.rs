@@ -31,6 +31,7 @@ pub(crate) struct DeletedRows<'a> {
     pub count: i32,
     blocks: Vec<(i32, i32)>,
     placeholder: Option<(i32, (i32, i32))>,
+    bottom: i32,
 }
 
 impl<'a> DeletedRows<'a> {
@@ -51,7 +52,13 @@ impl<'a> DeletedRows<'a> {
             count,
             blocks,
             placeholder: None,
+            bottom: LAST_ROW,
         }
+    }
+
+    pub(crate) fn bounded_to(mut self, bottom: i32) -> Self {
+        self.bottom = bottom;
+        self
     }
 
     pub fn keep_first_deleted_row(mut self, row: i32, columns: (i32, i32)) -> Self {
@@ -67,6 +74,9 @@ impl<'a> DeletedRows<'a> {
     }
 
     fn upward(&self, row: i32) -> i32 {
+        if row > self.bottom {
+            return row;
+        }
         let removed = self
             .offsets
             .get(row as usize)
@@ -161,6 +171,19 @@ impl<'a> GridTransform<'a> {
                     ..area
                 });
                 shifted.right = *right;
+            }
+        }
+        if let Self::TableRows { rows, .. } = self {
+            if shifted.top > rows.bottom {
+                unchanged.push(shifted);
+                return unchanged;
+            }
+            if shifted.bottom > rows.bottom {
+                unchanged.push(crate::book::GridRange {
+                    top: rows.bottom + 1,
+                    ..shifted
+                });
+                shifted.bottom = rows.bottom;
             }
         }
         let mapped = if self.is_column_edit() {

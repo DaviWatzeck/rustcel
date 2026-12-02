@@ -990,6 +990,34 @@ fn replay_ctrl_enter() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_remove_duplicates() -> book::Result<()> {
+    let input: String =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (1, 1), &input)?;
+    let area = GridRange::between((1, 1), (6, 3));
+    let mut target = book.sort_target(0, area, (1, 1))?;
+    target.has_header = true;
+    let result = book.remove_duplicates(target, &[2, 3])?;
+    let mut edit = result.edit.ok_or("Remoção de duplicatas ausente.")?;
+    let ids = |book: &book::Book| (2..=7).map(|row| cell(book, 0, row, 1)).collect::<Vec<_>>();
+    let neighbor = |book: &book::Book| (2..=6).map(|row| cell(book, 0, row, 4)).collect::<Vec<_>>();
+    let retained = ids(&book);
+    let outside = neighbor(&book);
+    edit.swap(&mut book)?;
+    println!(
+        "{}",
+        json!({
+            "kept": result.remaining,
+            "outside": outside,
+            "removed": result.removed,
+            "retained": retained,
+            "undo": ids(&book),
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1731,6 +1759,7 @@ fn run() -> book::Result<()> {
         Some("blank-special-cells") => return replay_blank_special_cells(),
         Some("special-differences") => return replay_special_differences(),
         Some("ctrl-enter") => return replay_ctrl_enter(),
+        Some("remove-duplicates") => return replay_remove_duplicates(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

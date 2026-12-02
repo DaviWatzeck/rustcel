@@ -70,6 +70,10 @@ Copie as células e use **Página Inicial → Colar → Colar vínculo** ou sele
 
 Copie células que abrangem as colunas de origem, selecione o destino e use **Página Inicial → Colar → Colar larguras de coluna** ou **Ctrl+Alt+V → W → Enter**. Uma seleção de destino com largura múltipla do bloco copiado repete a sequência. O comando preserva valores, fórmulas e estilos das células. As larguras são gravadas no XLSX e podem ser desfeitas com **Ctrl+Z**.
 
+## Remover duplicatas
+
+Em **Dados → Remover Duplicatas**, escolha as colunas que identificam cada registro e indique se a primeira linha contém cabeçalhos. O RUSTCEL compara os valores exibidos, mantém a primeira ocorrência e compacta os registros dentro do intervalo ou da tabela. Ao concluir, o diálogo mostra quantos registros foram removidos e quantos permaneceram. **Ctrl+Z** desfaz toda a operação.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.
