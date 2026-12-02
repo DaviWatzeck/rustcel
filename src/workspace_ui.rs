@@ -2600,6 +2600,17 @@ impl App {
                             }
                         }
                         ui.separator();
+                        if ui.button("Transpor").clicked() {
+                            self.paste_copied_cells_with(
+                                ctx,
+                                super::PasteChoice::All,
+                                crate::book::PasteOptions {
+                                    transpose: true,
+                                    ..Default::default()
+                                },
+                            );
+                            ui.close();
+                        }
                         if ui.button("Colar fórmulas").clicked() {
                             self.paste_copied_cells(ctx, super::PasteChoice::Formulas);
                             ui.close();

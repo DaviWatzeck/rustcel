@@ -611,6 +611,50 @@ fn replay_paste_skip_blanks() -> book::Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct TransposePasteCase {
+    source_values: [[Option<f64>; 3]; 2],
+    existing_value: String,
+}
+
+fn replay_paste_transposed() -> book::Result<()> {
+    let case: TransposePasteCase =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    for (row, cells) in (1..=2).zip(case.source_values) {
+        for (col, value) in (1..=3).zip(cells) {
+            if let Some(value) = value {
+                book.update_cell_with_number(0, row, col, value)?;
+            }
+        }
+    }
+    book.update_cell_with_text(0, 6, 4, &case.existing_value)?;
+    let copy = book.copy_grid(0, GridRange::between((1, 1), (2, 3)))?;
+    let snapshot =
+        |book: &book::Book| [5, 6, 7].map(|row| [4, 5].map(|col| cell(book, 0, row, col)));
+    let before = snapshot(&book);
+    let options = book::PasteOptions {
+        transpose: true,
+        skip_blanks: true,
+    };
+    let (mut edit, target) =
+        book.paste_cell_contents(0, (5, 4), &copy, book::PasteContent::All, options)?;
+    let values = snapshot(&book);
+    edit.swap(&mut book);
+    let restored = snapshot(&book) == before;
+    edit.swap(&mut book);
+    let undo_redo = restored && snapshot(&book) == values;
+    println!(
+        "{}",
+        json!({
+            "selected_range": [target.top, target.left, target.bottom, target.right],
+            "undo_redo": undo_redo,
+            "values": values,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1343,6 +1387,7 @@ fn run() -> book::Result<()> {
         Some("paste-column-widths") => return replay_paste_column_widths(),
         Some("paste-number-formats") => return replay_paste_number_formats(),
         Some("paste-skip-blanks") => return replay_paste_skip_blanks(),
+        Some("paste-transposed") => return replay_paste_transposed(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

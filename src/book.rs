@@ -51,7 +51,9 @@ mod tabs;
 mod totals;
 mod validation;
 pub use crate::xlsx_filter::SheetPosition;
-pub use clipboard::{BlockEdit, ClipboardBlock, FillDirection, GridRange, PasteContent};
+pub use clipboard::{
+    BlockEdit, ClipboardBlock, FillDirection, GridRange, PasteContent, PasteOptions,
+};
 pub use clipboard::{MergeAction, MergeEdit, MergeOutcome};
 pub use clipboard::{TextColumnsPlan, TextSplit};
 pub use conditional::{ConditionalEdit, ValueRule};

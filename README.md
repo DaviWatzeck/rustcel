@@ -26,6 +26,10 @@ Abra **Página Inicial → Colar** ou **Ctrl+Alt+V** para escolher **Fórmulas e
 
 Marque **Ignorar em branco** no diálogo **Colar especial** para preservar as posições do destino correspondentes a células vazias da origem. A opção combina com a colagem de conteúdo, formatos e validação. Zero e fórmulas que exibem texto vazio continuam sendo colados. Toda a colagem pode ser desfeita com **Ctrl+Z**.
 
+## Transpor
+
+Copie uma faixa no RUSTCEL e use **Página Inicial → Colar → Transpor**, ou marque **Transpor** em **Colar especial**. A faixa de destino começa na célula selecionada e troca a ordem dos eixos da origem. O comando pode combinar transposição com **Ignorar em branco**, formatos e validações. As fórmulas escalares seguem as regras normais de referências relativas e absolutas na nova posição. No modo **Tudo**, os resultados matriciais são colados como valores com o estilo da origem.
+
 ## Colar formatos
 
 Use **Página Inicial → Colar → Colar formatos** ou pressione **Ctrl+Alt+V**, **T** e **Enter** após copiar células no RUSTCEL. O comando aplica fontes, preenchimentos, bordas, alinhamentos e formatos numéricos dentro da mesma pasta de trabalho. Valores, fórmulas, regras de validação e regras de formatação condicional do destino são preservados.

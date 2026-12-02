@@ -279,6 +279,16 @@ impl DataValidations {
         next
     }
 
+    pub fn transposed(&self) -> Self {
+        let mut next = self.clone();
+        for rule in &mut next.rules {
+            for area in &mut rule.areas {
+                *area = area.transposed();
+            }
+        }
+        next
+    }
+
     pub fn filled(
         &self,
         source: GridRange,

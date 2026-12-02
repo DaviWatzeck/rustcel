@@ -401,12 +401,12 @@ enum PasteChoice {
 
 enum PasteSource {
     Text(String),
-    Cells(Arc<ClipboardBlock>, PasteChoice, bool),
+    Cells(Arc<ClipboardBlock>, PasteChoice, book::PasteOptions),
 }
 
 struct PasteSpecial {
     choice: PasteChoice,
-    skip_blanks: bool,
+    options: book::PasteOptions,
 }
 
 struct FilterPane {
@@ -2424,7 +2424,11 @@ impl App {
             formatted && (text == block.text || text == block.text.replace("\r\n", "\n"))
         });
         let source = match internal {
-            Some(block) => PasteSource::Cells(Arc::clone(block), PasteChoice::All, false),
+            Some(block) => PasteSource::Cells(
+                Arc::clone(block),
+                PasteChoice::All,
+                book::PasteOptions::default(),
+            ),
             None => PasteSource::Text(text),
         };
         self.start_paste(ctx, source);
@@ -2440,7 +2444,7 @@ impl App {
         if self.current_clipboard_block().is_some() {
             self.paste_special = Some(PasteSpecial {
                 choice: PasteChoice::All,
-                skip_blanks: false,
+                options: book::PasteOptions::default(),
             });
         } else {
             self.status = "Copie células no RUSTCEL para usar Colar especial.".into();
@@ -2448,28 +2452,24 @@ impl App {
     }
 
     fn paste_copied_cells(&mut self, ctx: &egui::Context, choice: PasteChoice) {
-        self.paste_copied_cells_with(ctx, choice, false);
+        self.paste_copied_cells_with(ctx, choice, book::PasteOptions::default());
     }
 
     fn paste_copied_cells_with(
         &mut self,
         ctx: &egui::Context,
         choice: PasteChoice,
-        skip_blanks: bool,
+        options: book::PasteOptions,
     ) {
         if let Some(block) = self.current_clipboard_block().cloned() {
-            self.start_paste(ctx, PasteSource::Cells(block, choice, skip_blanks));
+            self.start_paste(ctx, PasteSource::Cells(block, choice, options));
         } else {
             self.status = "Copie células no RUSTCEL para usar Colar especial.".into();
         }
     }
 
     fn show_paste_special(&mut self, ctx: &egui::Context) {
-        let Some(PasteSpecial {
-            choice,
-            skip_blanks,
-        }) = &mut self.paste_special
-        else {
+        let Some(PasteSpecial { choice, options }) = &mut self.paste_special else {
             return;
         };
         let modal = egui::Modal::new("paste_special".into()).show(ctx, |ui| {
@@ -2517,7 +2517,11 @@ impl App {
             ui.separator();
             ui.add_enabled(
                 *choice != PasteChoice::ColumnWidths,
-                egui::Checkbox::new(skip_blanks, "Ignorar em branco"),
+                egui::Checkbox::new(&mut options.skip_blanks, "Ignorar em branco"),
+            );
+            ui.add_enabled(
+                *choice != PasteChoice::ColumnWidths,
+                egui::Checkbox::new(&mut options.transpose, "Transpor"),
             );
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2536,7 +2540,7 @@ impl App {
             self.paste_copied_cells(ctx, PasteChoice::Link);
         } else if modal.inner.0 {
             let options = self.paste_special.take().unwrap();
-            self.paste_copied_cells_with(ctx, options.choice, options.skip_blanks);
+            self.paste_copied_cells_with(ctx, options.choice, options.options);
         }
     }
 
@@ -2551,9 +2555,12 @@ impl App {
         let (sheet, origin) = (self.sheet, (range.top, range.left));
         self.start(ctx.clone(), "Colando células…", move || {
             let (result, message) = match source {
-                PasteSource::Cells(block, choice, skip_blanks) => {
+                PasteSource::Cells(block, choice, options) => {
                     use book::PasteContent;
                     let (content, message) = match choice {
+                        PasteChoice::All if options.transpose => {
+                            (PasteContent::All, "Seleção transposta")
+                        }
                         PasteChoice::All => (PasteContent::All, "Seleção colada"),
                         PasteChoice::Values => (PasteContent::Values, "Valores colados"),
                         PasteChoice::Formulas => (PasteContent::Formulas, "Fórmulas coladas"),
@@ -2567,13 +2574,12 @@ impl App {
                         ),
                         PasteChoice::Formats => {
                             let result = model
-                                .paste_formats_with(sheet, origin, &block, skip_blanks)
+                                .paste_formats_with(sheet, origin, &block, options)
                                 .map(|(edit, range)| (edit, Some(range)));
                             return Finished::Styled(model, result);
                         }
                         PasteChoice::Validation => {
-                            let result =
-                                model.paste_validation_with(sheet, range, &block, skip_blanks);
+                            let result = model.paste_validation_with(sheet, range, &block, options);
                             return Finished::ValidationPasted(model, result);
                         }
                         PasteChoice::ColumnWidths => {
@@ -2590,7 +2596,7 @@ impl App {
                         }
                     };
                     (
-                        model.paste_cell_contents(sheet, origin, &block, content, skip_blanks),
+                        model.paste_cell_contents(sheet, origin, &block, content, options),
                         message,
                     )
                 }
@@ -9438,7 +9444,11 @@ mod tests {
 
         app.start_paste(
             &ctx,
-            PasteSource::Cells(Arc::new(copy), PasteChoice::Formulas, false),
+            PasteSource::Cells(
+                Arc::new(copy),
+                PasteChoice::Formulas,
+                book::PasteOptions::default(),
+            ),
         );
         finish_job(&mut app, &ctx);
         assert_eq!(app.selection(), GridRange::between((5, 4), (6, 4)));
@@ -9485,7 +9495,11 @@ mod tests {
         app.go_to("D5").unwrap();
         app.start_paste(
             &ctx,
-            PasteSource::Cells(Arc::new(copy), PasteChoice::Formats, false),
+            PasteSource::Cells(
+                Arc::new(copy),
+                PasteChoice::Formats,
+                book::PasteOptions::default(),
+            ),
         );
         finish_job(&mut app, &ctx);
         let bold = |app: &App| {
@@ -9533,7 +9547,11 @@ mod tests {
         app.go_to("D5:D8").unwrap();
         app.start_paste(
             &ctx,
-            PasteSource::Cells(Arc::new(copy), PasteChoice::Validation, false),
+            PasteSource::Cells(
+                Arc::new(copy),
+                PasteChoice::Validation,
+                book::PasteOptions::default(),
+            ),
         );
         finish_job(&mut app, &ctx);
         let has_list = |app: &App, row| app.model.as_ref().unwrap().has_list_choices(0, row, 4);
@@ -9566,7 +9584,11 @@ mod tests {
         app.go_to("D5").unwrap();
         app.start_paste(
             &ctx,
-            PasteSource::Cells(Arc::new(copy), PasteChoice::Link, false),
+            PasteSource::Cells(
+                Arc::new(copy),
+                PasteChoice::Link,
+                book::PasteOptions::default(),
+            ),
         );
         finish_job(&mut app, &ctx);
         assert_eq!(app.input, "=$A$2");
@@ -9602,7 +9624,11 @@ mod tests {
         assert_eq!(widths(&app), [72., 90.]);
         app.start_paste(
             &ctx,
-            PasteSource::Cells(Arc::new(copy), PasteChoice::ColumnWidths, false),
+            PasteSource::Cells(
+                Arc::new(copy),
+                PasteChoice::ColumnWidths,
+                book::PasteOptions::default(),
+            ),
         );
         finish_job(&mut app, &ctx);
         assert_eq!(widths(&app), [162., 162.]);
@@ -9618,6 +9644,48 @@ mod tests {
     }
 
     #[test]
+    fn transposed_paste_selects_the_new_rectangle_and_integrates_with_history() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        book.paste_text(0, (1, 1), "1\t2\t3\n4\t5\t6").unwrap();
+        let copy = book
+            .copy_grid(0, GridRange::between((1, 1), (2, 3)))
+            .unwrap();
+        app.load(book, "Transpor".into());
+        app.go_to("D5").unwrap();
+        app.start_paste(
+            &ctx,
+            PasteSource::Cells(
+                Arc::new(copy),
+                PasteChoice::All,
+                book::PasteOptions {
+                    transpose: true,
+                    ..Default::default()
+                },
+            ),
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.selection(), GridRange::between((5, 4), (7, 5)));
+        assert_eq!(app.active, (5, 4));
+        assert!(app.status.starts_with("Seleção transposta"));
+        let cell = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 7, 5)
+                .unwrap()
+        };
+        assert_eq!(cell(&app), "6");
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(cell(&app), "");
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(cell(&app), "6");
+    }
+
+    #[test]
     fn paste_special_shortcuts_select_modes_and_escape_keeps_the_selection() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
@@ -9626,7 +9694,7 @@ mod tests {
         let selection = app.selection();
         app.paste_special = Some(PasteSpecial {
             choice: PasteChoice::All,
-            skip_blanks: false,
+            options: book::PasteOptions::default(),
         });
         let choice = |app: &App| app.paste_special.as_ref().map(|options| options.choice);
         frame(&mut app, &ctx, vec![]);
@@ -9639,7 +9707,11 @@ mod tests {
         assert!(choice(&app) == Some(PasteChoice::Values));
         let checkbox = visible_label(&dialog, "Ignorar em branco").unwrap();
         click_position(&mut app, &ctx, checkbox, egui::PointerButton::Primary);
-        assert!(app.paste_special.as_ref().unwrap().skip_blanks);
+        assert!(app.paste_special.as_ref().unwrap().options.skip_blanks);
+        let current = frame(&mut app, &ctx, vec![]);
+        let transpose = visible_label(&current, "Transpor").unwrap();
+        click_position(&mut app, &ctx, transpose, egui::PointerButton::Primary);
+        assert!(app.paste_special.as_ref().unwrap().options.transpose);
         let dialog = frame(
             &mut app,
             &ctx,
@@ -9683,7 +9755,8 @@ mod tests {
         );
         assert!(visible_label(&dialog, "Valores e formatos de número").is_some());
         assert!(choice(&app) == Some(PasteChoice::ValuesAndNumberFormats));
-        assert!(app.paste_special.as_ref().unwrap().skip_blanks);
+        assert!(app.paste_special.as_ref().unwrap().options.skip_blanks);
+        assert!(app.paste_special.as_ref().unwrap().options.transpose);
         frame(
             &mut app,
             &ctx,

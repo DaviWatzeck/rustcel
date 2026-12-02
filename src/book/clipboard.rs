@@ -15,6 +15,7 @@ use ironcalc::base::{
     types::{Cell, CellXfs, FormulaValue, Link, SpillValue, Worksheet},
 };
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -76,6 +77,15 @@ impl GridRange {
             right: self.right.min(other.right),
         };
         (area.top <= area.bottom && area.left <= area.right).then_some(area)
+    }
+
+    pub(crate) fn transposed(self) -> Self {
+        Self {
+            top: self.left,
+            left: self.top,
+            bottom: self.right,
+            right: self.bottom,
+        }
     }
 
     pub(super) fn all(self, includes: impl Fn(i32, i32) -> bool) -> bool {
@@ -273,8 +283,63 @@ pub struct ClipboardBlock {
 }
 
 impl ClipboardBlock {
-    fn cell_at(&self, (top, left): (i32, i32), row: i32, column: i32) -> &RichCell {
-        &self.cells[(row - top) as usize][(column - left) as usize]
+    fn target_at(&self, origin: (i32, i32), transpose: bool) -> Result<GridRange> {
+        let (rows, columns) = (self.cells.len(), self.cells[0].len());
+        let (height, width) = if transpose {
+            (columns, rows)
+        } else {
+            (rows, columns)
+        };
+        GridRange::for_block(origin, height, width)
+    }
+
+    fn cell_at(
+        &self,
+        (top, left): (i32, i32),
+        row: i32,
+        column: i32,
+        transpose: bool,
+    ) -> &RichCell {
+        let (row, column) = ((row - top) as usize, (column - left) as usize);
+        if transpose {
+            &self.cells[column][row]
+        } else {
+            &self.cells[row][column]
+        }
+    }
+
+    fn overlaps_source(&self, sheet_id: u32, destination: GridRange) -> bool {
+        self.source_sheet_id == sheet_id
+            && self
+                .source_rows
+                .iter()
+                .any(|row| (destination.top..=destination.bottom).contains(row))
+            && self
+                .source_columns
+                .iter()
+                .any(|col| (destination.left..=destination.right).contains(col))
+    }
+
+    fn validations_for(&self, transpose: bool) -> Option<Cow<'_, DataValidations>> {
+        self.validations.as_ref().map(|rules| {
+            if transpose {
+                Cow::Owned(rules.transposed())
+            } else {
+                Cow::Borrowed(rules)
+            }
+        })
+    }
+
+    fn check_target(
+        &self,
+        worksheet: &Worksheet,
+        target: GridRange,
+        transpose: bool,
+    ) -> Result<()> {
+        if transpose && self.overlaps_source(worksheet.sheet_id, target) {
+            return Err("Escolha um destino que não se sobreponha às células copiadas.".into());
+        }
+        Ok(())
     }
 }
 
@@ -284,11 +349,7 @@ enum WriteValue<'a> {
     LinkedFormula(String),
     TableHeading(String),
     Copied(&'a RichCell, CopyStyle),
-    CopiedValue {
-        source: &'a RichCell,
-        inherited_style: i32,
-        number_format_source: Option<i32>,
-    },
+    CopiedValue(&'a RichCell, CopyStyle),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -307,6 +368,21 @@ pub enum PasteContent {
     Formulas,
     ValuesAndNumberFormats,
     FormulasAndNumberFormats,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct PasteOptions {
+    pub skip_blanks: bool,
+    pub transpose: bool,
+}
+
+impl From<bool> for PasteOptions {
+    fn from(skip_blanks: bool) -> Self {
+        Self {
+            skip_blanks,
+            transpose: false,
+        }
+    }
 }
 
 fn intern_cell_format(styles: &mut Vec<CellXfs>, format: CellXfs) -> i32 {
@@ -338,6 +414,10 @@ pub(crate) fn parse_tsv(text: &str) -> Result<Vec<Vec<String>>> {
 }
 
 fn parse_tsv_rows(text: &str, max_rows: usize) -> Result<Vec<Vec<String>>> {
+    parse_tsv_section(text, max_rows, usize::MAX)
+}
+
+fn parse_tsv_section(text: &str, max_rows: usize, max_columns: usize) -> Result<Vec<Vec<String>>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut block = Vec::new();
     let mut record = Vec::new();
@@ -362,14 +442,22 @@ fn parse_tsv_rows(text: &str, max_rows: usize) -> Result<Vec<Vec<String>>> {
         match ch {
             '"' if field.is_empty() && !quote_closed => quoted = true,
             '\t' => {
-                record.push(std::mem::take(&mut field));
+                if record.len() < max_columns {
+                    record.push(std::mem::take(&mut field));
+                } else {
+                    field.clear();
+                }
                 quote_closed = false;
             }
             '\r' | '\n' => {
                 if ch == '\r' {
                     chars.next_if_eq(&'\n');
                 }
-                record.push(std::mem::take(&mut field));
+                if record.len() < max_columns {
+                    record.push(std::mem::take(&mut field));
+                } else {
+                    field.clear();
+                }
                 block.push(std::mem::take(&mut record));
                 if block.len() == max_rows {
                     return Ok(block);
@@ -384,7 +472,9 @@ fn parse_tsv_rows(text: &str, max_rows: usize) -> Result<Vec<Vec<String>>> {
         return Err("O texto colado tem um campo entre aspas sem fechamento.".into());
     }
     if !record.is_empty() || !field.is_empty() || quote_closed || block.is_empty() {
-        record.push(field);
+        if record.len() < max_columns {
+            record.push(field);
+        }
         block.push(record);
     }
     Ok(block)
@@ -659,17 +749,22 @@ impl Book {
         sheet: u32,
         origin: (i32, i32),
         data: &ClipboardBlock,
-        skip_blanks: bool,
+        options: impl Into<PasteOptions>,
     ) -> Result<(StyleEdit, GridRange)> {
-        let range = GridRange::for_block(origin, data.cells.len(), data.cells[0].len())?;
+        let PasteOptions {
+            skip_blanks,
+            transpose,
+        } = options.into();
+        let range = data.target_at(origin, transpose)?;
+        data.check_target(self.workbook.worksheet(sheet)?, range, transpose)?;
         let mut variants = HashMap::new();
-        let includes = |row, column| data.cell_at(origin, row, column).has_value();
+        let includes = |row, column| data.cell_at(origin, row, column, transpose).has_value();
         let edit = self.restyle_grid(
             sheet,
             range,
             skip_blanks.then_some(&includes as &dyn Fn(i32, i32) -> bool),
             |book, row, column, destination| {
-                let source = data.cell_at(origin, row, column).style;
+                let source = data.cell_at(origin, row, column, transpose).style;
                 if source == destination {
                     return Ok(destination);
                 }
@@ -716,18 +811,24 @@ impl Book {
         sheet: u32,
         selection: GridRange,
         data: &ClipboardBlock,
-        skip_blanks: bool,
+        options: impl Into<PasteOptions>,
     ) -> Result<(Option<ListValidationEdit>, GridRange)> {
-        self.workbook.worksheet(sheet)?;
+        let PasteOptions {
+            skip_blanks,
+            transpose,
+        } = options.into();
+        let worksheet = self.workbook.worksheet(sheet)?;
         selection.validate()?;
         let height = data.cells.len();
         let width = data.cells[0].len();
         let single = height == 1 && width == 1;
+        let origin = (selection.top, selection.left);
         let destination = if single {
             selection
         } else {
-            GridRange::for_block((selection.top, selection.left), height, width)?
+            data.target_at(origin, transpose)?
         };
+        data.check_target(worksheet, destination, transpose)?;
         let current = self.data_validations.get(&sheet);
         if (skip_blanks && single && !data.cells[0][0].has_value())
             || (data.validations.is_none()
@@ -737,13 +838,13 @@ impl Book {
         }
         let empty = DataValidations::default();
         let current = current.unwrap_or(&empty);
+        let copied = data.validations_for(transpose);
         let next = if skip_blanks && !single {
-            current.pasted_sparse(destination, data.validations.as_ref(), |row, col| {
-                data.cell_at((destination.top, destination.left), row, col)
-                    .has_value()
+            current.pasted_sparse(destination, copied.as_deref(), |row, col| {
+                data.cell_at(origin, row, col, transpose).has_value()
             })
         } else {
-            current.pasted(destination, data.validations.as_ref(), single)
+            current.pasted(destination, copied.as_deref(), single)
         };
         Ok((ListValidationEdit::apply(self, sheet, next), destination))
     }
@@ -782,16 +883,7 @@ impl Book {
             .find(|(_, worksheet)| worksheet.sheet_id == data.source_sheet_id)
             .ok_or("A aba de origem do vínculo já não está disponível.")?;
         let same_sheet = sheet as usize == source_index;
-        if same_sheet
-            && data
-                .source_rows
-                .iter()
-                .any(|row| (range.top..=range.bottom).contains(row))
-            && data
-                .source_columns
-                .iter()
-                .any(|column| (range.left..=range.right).contains(column))
-        {
+        if same_sheet && data.overlaps_source(source_sheet.sheet_id, range) {
             return Err("O destino do vínculo se sobrepõe às células copiadas.".into());
         }
         let sheet_prefix = if same_sheet {
@@ -831,10 +923,15 @@ impl Book {
         origin: (i32, i32),
         data: &ClipboardBlock,
         content: PasteContent,
-        skip_blanks: bool,
+        options: impl Into<PasteOptions>,
     ) -> Result<(BlockEdit, GridRange)> {
-        let includes = |row, col| !skip_blanks || data.cell_at(origin, row, col).has_value();
-        if content == PasteContent::All && data.contains_arrays {
+        let PasteOptions {
+            skip_blanks,
+            transpose,
+        } = options.into();
+        let includes =
+            |row, col| !skip_blanks || data.cell_at(origin, row, col, transpose).has_value();
+        if content == PasteContent::All && data.contains_arrays && !transpose {
             return self.paste_text_filtered(sheet, origin, &data.text, includes);
         }
         if data.contains_arrays
@@ -853,21 +950,38 @@ impl Book {
             content,
             PasteContent::FormulasAndNumberFormats | PasteContent::ValuesAndNumberFormats
         );
-        let grid = &data.cells;
-        let range = GridRange::for_block(origin, grid.len(), grid[0].len())?;
+        let range = data.target_at(origin, transpose)?;
+        let worksheet = self.workbook.worksheet(sheet)?;
+        data.check_target(worksheet, range, transpose)?;
         let has_value = |overlap: GridRange| {
             (overlap.top..=overlap.bottom).any(|row| {
                 (overlap.left..=overlap.right)
-                    .any(|column| data.cell_at(origin, row, column).has_value())
+                    .any(|column| data.cell_at(origin, row, column, transpose).has_value())
             })
         };
         let mut appends = self.table_appends(sheet, range, has_value)?;
-        let header = parse_tsv_rows(&data.text, 1)?;
-        let mut widths = self.table_widths(sheet, range, has_value, |column| {
-            header[0]
-                .get((column - origin.1) as usize)
-                .map(String::as_str)
-        })?;
+        let mut widths = if self
+            .workbook
+            .tables
+            .values()
+            .any(|table| table.sheet_name == worksheet.name)
+        {
+            let header = if transpose {
+                parse_tsv_section(&data.text, data.cells.len(), 1)?
+            } else {
+                parse_tsv_rows(&data.text, 1)?
+            };
+            self.table_widths(sheet, range, has_value, |column| {
+                let offset = (column - origin.1) as usize;
+                if transpose {
+                    header.get(offset)?.first().map(String::as_str)
+                } else {
+                    header[0].get(offset).map(String::as_str)
+                }
+            })?
+        } else {
+            Vec::new()
+        };
         if skip_blanks {
             let complete = |added: GridRange| {
                 range
@@ -878,44 +992,31 @@ impl Book {
             widths.retain(|width| complete(width.added_area()));
         }
         let inherited_styles = if content != PasteContent::All {
-            Some(GridStyles::new(
-                self.workbook.worksheet(sheet)?,
-                range,
-                range.left..=range.right,
-            )?)
+            Some(GridStyles::new(worksheet, range, range.left..=range.right)?)
         } else {
             None
         };
         let inherited_styles = inherited_styles.as_ref();
-        let writes = grid.iter().enumerate().flat_map(|(offset, cells)| {
-            let row = origin.0 + offset as i32;
-            cells.iter().enumerate().filter_map(move |(column, cell)| {
-                let target_column = origin.1 + column as i32;
-                if !includes(row, target_column) {
+        let writes = (range.top..=range.bottom).flat_map(|row| {
+            (range.left..=range.right).filter_map(move |column| {
+                if !includes(row, column) {
                     return None;
                 }
-                let value = if let Some(styles) = inherited_styles {
-                    let inherited = styles.inherited(row, column);
-                    let number_format_source = include_number_formats.then_some(cell.style);
-                    if values_only {
-                        WriteValue::CopiedValue {
-                            source: cell,
-                            inherited_style: inherited,
-                            number_format_source,
-                        }
-                    } else {
-                        WriteValue::Copied(
-                            cell,
-                            CopyStyle::Destination {
-                                inherited,
-                                number_format_source,
-                            },
-                        )
+                let cell = data.cell_at(origin, row, column, transpose);
+                let style = if let Some(styles) = inherited_styles {
+                    CopyStyle::Destination {
+                        inherited: styles.inherited(row, (column - range.left) as usize),
+                        number_format_source: include_number_formats.then_some(cell.style),
                     }
                 } else {
-                    WriteValue::Copied(cell, CopyStyle::Source)
+                    CopyStyle::Source
                 };
-                Some((row, target_column, value))
+                let value = if values_only || cell.is_array() {
+                    WriteValue::CopiedValue(cell, style)
+                } else {
+                    WriteValue::Copied(cell, style)
+                };
+                Some((row, column, value))
             })
         });
         let mut edit = self.write_block(sheet, writes, &appends, &widths)?;
@@ -928,10 +1029,11 @@ impl Book {
                 .get(&sheet)
                 .cloned()
                 .unwrap_or_default();
+            let copied = data.validations_for(transpose);
             let updated = if skip_blanks {
-                prior.pasted_sparse(range, data.validations.as_ref(), includes)
+                prior.pasted_sparse(range, copied.as_deref(), includes)
             } else {
-                prior.pasted(range, data.validations.as_ref(), false)
+                prior.pasted(range, copied.as_deref(), false)
             };
             if updated != prior {
                 self.replace_block_rules(&mut edit, updated);
@@ -984,13 +1086,16 @@ impl Book {
         row: i32,
         column: i32,
         source: &RichCell,
-        inherited_style: i32,
+        formatting: CopyStyle,
     ) -> Result<()> {
-        let s = self
-            .workbook
-            .worksheet(sheet)?
-            .cell(row, column)
-            .map_or(inherited_style, |cell| cell.get_style());
+        let s = match formatting {
+            CopyStyle::Source => source.style,
+            CopyStyle::Destination { inherited, .. } => self
+                .workbook
+                .worksheet(sheet)?
+                .cell(row, column)
+                .map_or(inherited, |cell| cell.get_style()),
+        };
         let text = |book: &mut Self, value: &str| -> Result<Cell> {
             // Keep the style already chosen when the model interns the literal text.
             book.model.workbook.worksheets[sheet as usize]
@@ -1032,7 +1137,11 @@ impl Book {
         };
         let worksheet = &mut self.model.workbook.worksheets[sheet as usize];
         worksheet.sheet_data.set_cell(row, column, cell);
-        worksheet.links.remove(&(row, column));
+        if let (CopyStyle::Source, Some(link)) = (formatting, &source.link) {
+            worksheet.links.insert((row, column), link.clone());
+        } else {
+            worksheet.links.remove(&(row, column));
+        }
         Ok(())
     }
 
@@ -1279,17 +1388,21 @@ impl Book {
                             ..
                         },
                     )
-                    | WriteValue::CopiedValue {
-                        number_format_source,
-                        ..
-                    } => *number_format_source,
+                    | WriteValue::CopiedValue(
+                        _,
+                        CopyStyle::Destination {
+                            number_format_source,
+                            ..
+                        },
+                    ) => *number_format_source,
                     _ => None,
                 };
                 if let Some(heading) = widths
                     .iter()
                     .find_map(|width| width.heading_at(row, column))
                 {
-                    if let WriteValue::Copied(copied, CopyStyle::Source) = &value
+                    if let WriteValue::Copied(copied, CopyStyle::Source)
+                    | WriteValue::CopiedValue(copied, CopyStyle::Source) = &value
                         && let Some(cell) = &copied.value
                     {
                         self.model.workbook.worksheets[sheet as usize]
@@ -1440,17 +1553,13 @@ impl Book {
                             appended.format_paste(self, sheet, row, column)?;
                         }
                     }
-                    WriteValue::CopiedValue {
-                        source,
-                        inherited_style,
-                        ..
-                    } => {
+                    WriteValue::CopiedValue(source, formatting) => {
                         let table =
                             self.table_destination(sheet, row, column, source.has_value())?;
                         if let Some(appended) = appended {
                             appended.prepare_input(self, sheet, row, column)?;
                         }
-                        self.write_copied_value(sheet, row, column, source, inherited_style)?;
+                        self.write_copied_value(sheet, row, column, source, formatting)?;
                         self.mark_table_data(table);
                     }
                 }
@@ -2223,6 +2332,221 @@ mod tests {
             book.get_cell_formula(0, 3, 3).unwrap().as_deref(),
             Some("=3*4")
         );
+    }
+
+    #[test]
+    fn transpose_pastes_rectangles_with_formulas_styles_and_sparse_validation() {
+        use crate::book::{ListAlert, ListOrigin, ListSettings};
+        use ironcalc::base::cell::CellValue;
+
+        let mut book = crate::book::blank();
+        book.update_cell_with_number(0, 1, 1, 4.).unwrap();
+        book.set_user_input(0, 1, 2, "=A1+$A$1".into()).unwrap();
+        book.update_cell_with_text(0, 1, 3, "Fechado").unwrap();
+        book.update_cell_with_number(0, 2, 2, 0.125).unwrap();
+        book.set_user_input(0, 2, 3, "'0012".into()).unwrap();
+        book.update_cell_with_number(0, 6, 6, 3.).unwrap();
+        book.update_cell_with_text(0, 5, 8, "Preservado").unwrap();
+        let mut style = book.get_style_for_cell(0, 1, 2).unwrap();
+        style.font.b = true;
+        style.num_fmt = "0.0%".into();
+        book.set_cell_style(0, 1, 2, &style).unwrap();
+        let rule = |label: &str| ListSettings {
+            origin: ListOrigin::Values(vec![label.into()]),
+            allow_blank: true,
+            show_dropdown: true,
+            alert: ListAlert::Warning,
+        };
+        book.edit_validation_list(0, GridRange::between((1, 2), (2, 2)), Some(rule("Nova")))
+            .unwrap();
+        book.edit_validation_list(
+            0,
+            GridRange::between((5, 8), (5, 8)),
+            Some(rule("Anterior")),
+        )
+        .unwrap();
+        book.evaluate();
+        let source = GridRange::between((1, 1), (2, 3));
+        let copy = book.copy_grid(0, source).unwrap();
+        let options = PasteOptions {
+            transpose: true,
+            skip_blanks: true,
+        };
+        assert!(
+            book.paste_cell_contents(0, (2, 2), &copy, PasteContent::All, options)
+                .is_err()
+        );
+        let (mut edit, range) = book
+            .paste_cell_contents(0, (5, 7), &copy, PasteContent::All, options)
+            .unwrap();
+        assert_eq!(range, GridRange::between((5, 7), (7, 8)));
+        assert_eq!(edit.len(), 5);
+        let check = |book: &Book| {
+            assert_eq!(
+                book.get_cell_formula(0, 6, 7).unwrap().as_deref(),
+                Some("=F6+$A$1")
+            );
+            assert_eq!(
+                book.get_cell_value_by_index(0, 6, 7).unwrap(),
+                CellValue::Number(7.)
+            );
+            let style = book.get_style_for_cell(0, 6, 7).unwrap();
+            assert!(style.font.b);
+            assert_eq!(style.num_fmt, "0.0%");
+            assert_eq!(
+                book.get_formatted_cell_value(0, 5, 8).unwrap(),
+                "Preservado"
+            );
+            assert_eq!(
+                book.get_cell_value_by_index(0, 7, 8).unwrap(),
+                CellValue::String("0012".into())
+            );
+            assert_eq!(book.list_choices(0, 5, 8).unwrap().items[0].0, "Anterior");
+            for col in [7, 8] {
+                assert_eq!(book.list_choices(0, 6, col).unwrap().items[0].0, "Nova");
+            }
+        };
+        check(&book);
+        edit.swap(&mut book);
+        assert!(book.is_empty_cell(0, 6, 7).unwrap());
+        assert!(!book.has_list_choices(0, 6, 7));
+        edit.swap(&mut book);
+        check(&book);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transposto.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let (saved, limits) = crate::book::open(&path).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        check(&saved);
+    }
+
+    #[test]
+    fn transpose_maps_format_only_and_validation_only_to_the_new_axes() {
+        use crate::book::{ListAlert, ListOrigin, ListSettings};
+
+        let mut book = crate::book::blank();
+        book.update_cell_with_number(0, 3, 2, 34.).unwrap();
+        let mut style = book.get_style_for_cell(0, 3, 2).unwrap();
+        style.font.b = true;
+        book.set_cell_style(0, 3, 2, &style).unwrap();
+        book.edit_validation_list(
+            0,
+            GridRange::between((2, 2), (3, 2)),
+            Some(ListSettings {
+                origin: ListOrigin::Values(vec!["Opção".into()]),
+                show_dropdown: true,
+                allow_blank: true,
+                alert: ListAlert::Stop,
+            }),
+        )
+        .unwrap();
+        book.update_cell_with_text(0, 7, 6, "Intacto").unwrap();
+        let copy = book
+            .copy_grid(0, GridRange::between((1, 1), (3, 2)))
+            .unwrap();
+        let options = PasteOptions {
+            transpose: true,
+            ..Default::default()
+        };
+        let target = GridRange::between((6, 4), (7, 6));
+        assert_eq!(
+            book.paste_formats_with(0, (6, 4), &copy, options)
+                .unwrap()
+                .1,
+            target
+        );
+        assert!(book.get_style_for_cell(0, 7, 6).unwrap().font.b);
+        assert_eq!(
+            book.paste_validation_with(0, GridRange::between((6, 4), (6, 4)), &copy, options)
+                .unwrap()
+                .1,
+            target
+        );
+        assert!(book.has_list_choices(0, 7, 5));
+        assert!(book.has_list_choices(0, 7, 6));
+        assert!(!book.has_list_choices(0, 6, 6));
+        assert_eq!(book.get_formatted_cell_value(0, 7, 6).unwrap(), "Intacto");
+    }
+
+    #[test]
+    fn transpose_materializes_typed_matrix_results_and_checks_the_swapped_bounds() {
+        use ironcalc::base::cell::CellValue;
+
+        let mut book = crate::book::blank();
+        book.update_cell_with_number(0, 1, 1, 0.25).unwrap();
+        book.update_cell_with_number(0, 2, 1, 0.5).unwrap();
+        book.set_user_array_formula(0, 1, 2, 1, 2, "=A1:A2")
+            .unwrap();
+        book.evaluate();
+        let mut style = book.get_style_for_cell(0, 2, 2).unwrap();
+        style.num_fmt = "0.0%".into();
+        style.font.i = true;
+        book.set_cell_style(0, 2, 2, &style).unwrap();
+        let copy = book
+            .copy_grid(0, GridRange::between((1, 2), (2, 2)))
+            .unwrap();
+        let options = PasteOptions {
+            transpose: true,
+            ..Default::default()
+        };
+        assert!(
+            book.paste_cell_contents(0, (5, MAX_COLUMN), &copy, PasteContent::All, options)
+                .is_err()
+        );
+        assert!(book.is_empty_cell(0, 5, MAX_COLUMN).unwrap());
+        let (_, range) = book
+            .paste_cell_contents(0, (5, 4), &copy, PasteContent::All, options)
+            .unwrap();
+        assert_eq!(range, GridRange::between((5, 4), (5, 5)));
+        assert_eq!(
+            book.get_cell_value_by_index(0, 5, 4).unwrap(),
+            CellValue::Number(0.25)
+        );
+        assert_eq!(
+            book.get_cell_value_by_index(0, 5, 5).unwrap(),
+            CellValue::Number(0.5)
+        );
+        assert!(book.get_cell_formula(0, 5, 4).unwrap().is_none());
+        let pasted = book.get_style_for_cell(0, 5, 5).unwrap();
+        assert_eq!(pasted.num_fmt, "0.0%");
+        assert!(pasted.font.i);
+    }
+
+    #[test]
+    fn transpose_uses_the_source_first_column_for_new_table_headings() {
+        let mut book = crate::book::blank();
+        book.paste_text(0, (1, 1), "ID\tValor\n1\t10\n2\t20")
+            .unwrap();
+        book.create_table(0, GridRange::between((1, 1), (3, 2)), "Registros", true)
+            .unwrap();
+        book.update_cell_with_text(0, 1, 6, "Plano \"A\"").unwrap();
+        book.update_cell_with_text(0, 2, 6, "Previsto").unwrap();
+        book.update_cell_with_number(0, 1, 7, 35.).unwrap();
+        book.update_cell_with_number(0, 2, 7, 47.).unwrap();
+        let copy = book
+            .copy_grid(0, GridRange::between((1, 6), (2, 7)))
+            .unwrap();
+        let options = PasteOptions {
+            transpose: true,
+            ..Default::default()
+        };
+        let (mut edit, _) = book
+            .paste_cell_contents(0, (1, 3), &copy, PasteContent::All, options)
+            .unwrap();
+        let check = |book: &Book| {
+            let table = &book.workbook.tables["Registros"];
+            assert_eq!(table.reference, "A1:D3");
+            assert_eq!(table.columns[2].name, "Plano \"A\"");
+            assert_eq!(table.columns[3].name, "Previsto");
+            assert_eq!(book.get_formatted_cell_value(0, 2, 3).unwrap(), "35");
+            assert_eq!(book.get_formatted_cell_value(0, 2, 4).unwrap(), "47");
+        };
+        check(&book);
+        edit.swap(&mut book);
+        assert_eq!(book.workbook.tables["Registros"].reference, "A1:B3");
+        edit.swap(&mut book);
+        check(&book);
     }
 
     #[test]
