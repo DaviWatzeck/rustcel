@@ -409,14 +409,16 @@ fn replay_paste_validation() -> book::Result<()> {
         .into_iter()
         .all(|row| !book.has_list_choices(0, row, 3));
     edit.swap(&mut book);
+    let contents_preserved = [3, 4].map(|row| cell(&book, 0, row, 3)) == before
+        && book.get_cell_formula(0, 3, 3)? == formula;
+    let undo_redo = restored && [choices(&book, 3)?, choices(&book, 4)?] == lists;
     println!(
         "{}",
         json!({
-            "contents_preserved": [3, 4].map(|row| cell(&book, 0, row, 3)) == before
-                && book.get_cell_formula(0, 3, 3)? == formula,
+            "contents_preserved": contents_preserved,
             "lists": lists,
             "selected_range": [selection.top, selection.left, selection.bottom, selection.right],
-            "undo_redo": restored && [choices(&book, 3)?, choices(&book, 4)?] == lists,
+            "undo_redo": undo_redo,
         })
     );
     Ok(())
