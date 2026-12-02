@@ -34,6 +34,15 @@ pub(crate) use validation::{DataValidations, ListRule, ListSource};
 
 type Result<T> = std::result::Result<T, String>;
 
+pub(crate) const ADVANCED_CRITERIA: &str = "_xlnm.Criteria";
+pub(crate) const ADVANCED_UNIQUE: &str = "_Rustcel_AdvancedFilterUnique";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AdvancedFilterState {
+    pub criteria: Option<GridRange>,
+    pub unique: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SavedFilter {
     pub top: i32,
@@ -42,10 +51,24 @@ pub(crate) struct SavedFilter {
     pub right: i32,
     pub column: Option<i32>,
     pub criteria: Option<FilterCriteria>,
+    pub advanced: Option<AdvancedFilterState>,
     xml: String,
 }
 
 impl SavedFilter {
+    pub(crate) fn for_advanced(source: GridRange, options: AdvancedFilterState) -> Result<Self> {
+        let mut filter = Self::for_criteria(
+            source.top,
+            source.bottom,
+            source.left,
+            source.right,
+            FilterCriteria::new(),
+        )?;
+        filter.column = Some(source.left);
+        filter.advanced = Some(options);
+        Ok(filter)
+    }
+
     pub(crate) fn set_rows(&mut self, top: i32, bottom: i32) {
         self.top = top;
         self.bottom = bottom;
@@ -85,6 +108,7 @@ impl SavedFilter {
             right,
             column: None,
             criteria: None,
+            advanced: None,
             xml: String::new(),
         };
         filter.reset(0);
@@ -1297,6 +1321,7 @@ fn find_filter(xml: &str) -> Result<Option<(SavedFilter, std::ops::Range<usize>)
             } else {
                 None
             },
+            advanced: None,
             xml: saved_xml,
         },
         start..end,
@@ -2189,7 +2214,10 @@ pub(crate) fn write_workbook_with_parts(
                 if let Some(layout) = print_layouts.get(&(index as u32)) {
                     layout.ranges.write(dest, index, &worksheet.name)?;
                 }
-                let Some(filter) = filters.get(&(index as u32)) else {
+                let Some(filter) = filters
+                    .get(&(index as u32))
+                    .filter(|filter| filter.advanced.is_none() || filter.column.is_some())
+                else {
                     continue;
                 };
                 let name = worksheet.name.replace('\'', "''");
@@ -2199,6 +2227,21 @@ pub(crate) fn write_workbook_with_parts(
                     number_to_column(filter.left).unwrap(), filter.top,
                     number_to_column(filter.right).unwrap(), filter.bottom,
                 ).map_err(|e| e.to_string())?;
+                if let Some(advanced) = filter.advanced {
+                    if let Some(criteria) = advanced.criteria {
+                        let reference =
+                            crate::book::absolute_name_reference(&worksheet.name, criteria)?;
+                        let reference = quick_xml::escape::escape(&reference);
+                        write!(dest,
+                            r#"<definedName name="{ADVANCED_CRITERIA}" localSheetId="{index}" hidden="1">{reference}</definedName>"#,
+                        ).map_err(|e| e.to_string())?;
+                    }
+                    if advanced.unique {
+                        write!(dest,
+                            r#"<definedName name="{ADVANCED_UNIQUE}" localSheetId="{index}" hidden="1">TRUE</definedName>"#,
+                        ).map_err(|e| e.to_string())?;
+                    }
+                }
             }
             return dest
                 .write_all(xml[offset..].as_bytes())
@@ -2286,7 +2329,7 @@ pub(crate) fn write_workbook_with_parts(
         if let Some(sort) = sort {
             xml.insert_str(0, &sort.0);
         }
-        if let Some(filter) = filter {
+        if let Some(filter) = filter.filter(|filter| filter.advanced.is_none()) {
             xml.insert_str(0, &filter.xml);
         }
         sheet

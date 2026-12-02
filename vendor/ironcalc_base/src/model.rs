@@ -672,6 +672,15 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Evaluate a parsed predicate relative to the supplied worksheet cell.
+    pub fn matches_row_predicate(&mut self, node: &Node, sheet: u32, row: i32, column: i32) -> bool {
+        match self.evaluate_node_in_context(node, CellReferenceIndex { sheet, row, column }) {
+            CalcResult::Boolean(value) => value,
+            CalcResult::Number(value) => value != 0.,
+            _ => false,
+        }
+    }
+
     pub(crate) fn evaluate_node_in_context(
         &mut self,
         node: &Node,

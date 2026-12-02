@@ -36,6 +36,7 @@ use std::{
     time::SystemTime,
 };
 
+mod advanced_filter;
 mod autosum;
 mod clipboard;
 mod conditional;
@@ -53,6 +54,7 @@ mod tabs;
 mod totals;
 mod validation;
 pub use crate::xlsx_filter::SheetPosition;
+pub use advanced_filter::{AdvancedFilterOptions, AdvancedFilterPlan};
 pub use clipboard::{
     BlockEdit, ClipboardBlock, FillDirection, GridRange, PasteContent, PasteOperation, PasteOptions,
 };
@@ -1289,6 +1291,14 @@ impl Book {
         row: i32,
         column: i32,
     ) -> Option<(Option<&str>, &SavedFilter)> {
+        if let Some(filter) = self.saved_filters.get(&sheet).filter(|filter| {
+            filter.advanced.is_some()
+                && filter.column.is_some()
+                && (filter.top..=filter.bottom).contains(&row)
+                && (filter.left..=filter.right).contains(&column)
+        }) {
+            return Some((None, filter));
+        }
         if let Some(table) = table_limits(self, sheet, row, column) {
             return self
                 .active_filters(sheet)
@@ -1396,9 +1406,12 @@ impl Book {
     }
 
     pub fn range_auto_filter(&self, sheet: u32) -> Option<GridRange> {
-        self.saved_filters.get(&sheet).map(|filter| {
-            GridRange::between((filter.top, filter.left), (filter.bottom, filter.right))
-        })
+        self.saved_filters
+            .get(&sheet)
+            .filter(|filter| filter.advanced.is_none())
+            .map(|filter| {
+                GridRange::between((filter.top, filter.left), (filter.bottom, filter.right))
+            })
     }
 
     pub fn range_filter_contains_rows(&self, sheet: u32, first: i32, last: i32) -> bool {
@@ -1544,6 +1557,13 @@ impl Book {
         let enabled = state.is_some();
         let (_, edit) = self.track_filter_change(sheet, |book| {
             if let Some(state) = state {
+                if book
+                    .saved_filters
+                    .get(&sheet)
+                    .is_some_and(|filter| filter.advanced.is_some())
+                {
+                    book.clear_filter_area(sheet, None);
+                }
                 book.saved_filters.insert(sheet, state);
             } else {
                 book.clear_filter_area(sheet, None);
@@ -1609,6 +1629,15 @@ impl Book {
         let (table, saved) = self
             .active_filter_at(sheet, row, column)
             .ok_or("Selecione uma área com filtro ativo.")?;
+        if let Some(advanced) = saved.advanced {
+            let options = AdvancedFilterOptions {
+                source: GridRange::between((saved.top, saved.left), (saved.bottom, saved.right)),
+                criteria: advanced.criteria,
+                unique: advanced.unique,
+            };
+            let plan = self.plan_advanced_filter(sheet, options)?;
+            return self.apply_advanced_filter(plan);
+        }
         let target = FilterTarget {
             sheet,
             column: saved.column.unwrap_or(column),
@@ -2102,12 +2131,16 @@ pub fn open_with_progress(
     if workbook.worksheets.is_empty() {
         return Err("Arquivo sem planilhas.".into());
     }
+    advanced_filter::restore_advanced_filters(&workbook, &mut parts.sheets)?;
     let worksheets = &workbook.worksheets;
     workbook.defined_names.retain(|definition| {
         let filter_database = definition
             .name
             .eq_ignore_ascii_case("_xlnm._FilterDatabase");
-        if !filter_database && !is_print_name(&definition.name) {
+        let advanced_marker = [xlsx_filter::ADVANCED_CRITERIA, xlsx_filter::ADVANCED_UNIQUE]
+            .into_iter()
+            .any(|name| name.eq_ignore_ascii_case(&definition.name));
+        if !filter_database && !advanced_marker && !is_print_name(&definition.name) {
             return true;
         }
         let Some((sheet, _)) = worksheets
@@ -2119,6 +2152,12 @@ pub fn open_with_progress(
         };
         if filter_database {
             return !parts.sheets.contains_key(&(sheet as u32));
+        }
+        if advanced_marker {
+            return parts
+                .sheets
+                .get(&(sheet as u32))
+                .is_none_or(|filter| filter.advanced.is_none());
         }
         !parts
             .print_layouts
@@ -2946,6 +2985,16 @@ pub fn deletion_with_filter(
         Some(saved) if targets_sheet_filter => {
             let mut updated = saved.clone();
             resize_filter(&mut updated, count, keep_filter);
+            if let Some(advanced) = updated.advanced.as_mut() {
+                if keep_filter {
+                    advanced.criteria = advanced
+                        .criteria
+                        .and_then(|area| transform.map_validation_area(area).into_iter().next());
+                }
+                if updated.bottom <= updated.top {
+                    updated.reset(0);
+                }
+            }
             Some(updated)
         }
         Some(saved) => {

@@ -667,6 +667,26 @@ impl Book {
         if columns.is_empty() {
             return Err("A seleção não contém células visíveis.".into());
         }
+        let hidden: HashSet<_> = worksheet
+            .rows
+            .iter()
+            .filter(|row| row.hidden)
+            .map(|row| row.r)
+            .collect();
+        let rows = (range.top..=range.bottom)
+            .filter(|row| !hidden.contains(row) && areas.is_none_or(|areas| areas.has_row(*row)));
+        self.capture_grid(sheet, range, columns, rows, true)
+    }
+
+    pub(super) fn capture_grid(
+        &self,
+        sheet: u32,
+        range: GridRange,
+        columns: Vec<i32>,
+        rows: impl IntoIterator<Item = i32>,
+        clipboard: bool,
+    ) -> Result<ClipboardBlock> {
+        let worksheet = self.workbook.worksheet(sheet)?;
         let source_widths = columns
             .iter()
             .map(|&column| {
@@ -676,30 +696,24 @@ impl Book {
             })
             .collect::<Result<Vec<_>>>()?;
         let styles = GridStyles::new(worksheet, range, columns.iter().copied())?;
-        let hidden: HashSet<_> = worksheet
-            .rows
-            .iter()
-            .filter(|row| row.hidden)
-            .map(|row| row.r)
-            .collect();
         let mut text = String::new();
         let mut cells = Vec::new();
         let mut contains_arrays = false;
-        let rules = self.data_validations.get(&sheet);
+        let rules = self.data_validations.get(&sheet).filter(|_| clipboard);
         let mut copied_rows = Vec::new();
-        let rows = (range.top..=range.bottom)
-            .filter(|row| !hidden.contains(row) && areas.is_none_or(|areas| areas.has_row(*row)));
         for row in rows {
             copied_rows.push(row);
             let mut captured = Vec::new();
             for (index, &column) in columns.iter().enumerate() {
-                if index != 0 {
-                    text.push('\t');
+                if clipboard {
+                    if index != 0 {
+                        text.push('\t');
+                    }
+                    append_tsv_field(
+                        &mut text,
+                        &self.get_formatted_cell_value(sheet, row, column)?,
+                    );
                 }
-                append_tsv_field(
-                    &mut text,
-                    &self.get_formatted_cell_value(sheet, row, column)?,
-                );
                 let mut cell = RichCell::snapshot(self, sheet, row, column)?;
                 if cell.value.is_none() {
                     cell.style = styles.inherited(row, index);
@@ -708,7 +722,9 @@ impl Book {
                 captured.push(cell);
             }
             cells.push(captured);
-            text.push_str("\r\n");
+            if clipboard {
+                text.push_str("\r\n");
+            }
         }
         if cells.is_empty() {
             return Err("A seleção não contém células visíveis.".into());

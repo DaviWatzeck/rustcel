@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod advanced_filter_ui;
 mod cell_editor;
 mod conditional_ui;
 mod duplicates_ui;
@@ -96,6 +97,8 @@ const UNDO_LIMIT: usize = 100;
 enum Finished {
     Opened(Book, PathBuf, Vec<String>, Option<FileRevision>),
     Filtered(Book, book::Result<FilterUpdate>),
+    AdvancedOptions(Book, book::Result<book::AdvancedFilterOptions>),
+    AdvancedFiltered(Book, book::Result<AdvancedOutcome>),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
     AutoFilter(Book, book::Result<(bool, FilterEdit)>),
     FilterValues(Book, book::Result<FilterPane>),
@@ -165,6 +168,12 @@ enum Finished {
         Option<WorkbookTransition>,
     ),
     Error(String),
+}
+
+enum AdvancedOutcome {
+    InPlace(FilterUpdate),
+    Copied(BlockEdit, GridRange),
+    Review(advanced_filter_ui::CopyReview),
 }
 
 struct DeletedResult {
@@ -675,6 +684,7 @@ struct App {
     color_filter: Option<filter_ui::ColorFilterDialog>,
     conditions: Option<ConditionDialog>,
     sort_dialog: Option<SortDialog>,
+    advanced_filter_dialog: Option<advanced_filter_ui::Dialog>,
     duplicates_dialog: Option<DuplicatesDialog>,
     series_dialog: Option<SeriesDialog>,
     format_dialog: Option<FormatDialog>,
@@ -819,6 +829,7 @@ impl App {
             color_filter: None,
             conditions: None,
             sort_dialog: None,
+            advanced_filter_dialog: None,
             duplicates_dialog: None,
             series_dialog: None,
             format_dialog: None,
@@ -1032,6 +1043,49 @@ impl App {
                         }
                     }
                     Err(err) => self.status = err,
+                }
+            }
+            Finished::AdvancedOptions(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(options) => {
+                        self.advanced_filter_dialog = Some(advanced_filter_ui::Dialog::new(options))
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+            Finished::AdvancedFiltered(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(AdvancedOutcome::InPlace((view, edit))) => {
+                        let count = view.as_ref().map_or(0, |(_, rows)| rows.len());
+                        self.advanced_filter_dialog = None;
+                        self.set_restored_view(view);
+                        self.load_active();
+                        if let Some(edit) = edit {
+                            self.history.record(Some(SheetEdit::Filter(edit)));
+                        }
+                        self.status = format!("Filtro avançado · {count} registros visíveis");
+                    }
+                    Ok(AdvancedOutcome::Copied(edit, range)) => {
+                        self.advanced_filter_dialog = None;
+                        self.finish_block_edit(
+                            edit,
+                            Some(range),
+                            "Resultado do filtro avançado copiado",
+                        );
+                    }
+                    Ok(AdvancedOutcome::Review(review)) => {
+                        if let Some(dialog) = &mut self.advanced_filter_dialog {
+                            dialog.review = Some(review);
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.advanced_filter_dialog {
+                            dialog.error = Some(error.clone());
+                        }
+                        self.status = error;
+                    }
                 }
             }
             Finished::SheetFiltersCleared(model, result) => {
@@ -1691,6 +1745,7 @@ impl App {
         self.color_filter = None;
         self.conditions = None;
         self.sort_dialog = None;
+        self.advanced_filter_dialog = None;
         self.duplicates_dialog = None;
         self.series_dialog = None;
         self.format_dialog = None;
@@ -1811,6 +1866,84 @@ impl App {
             let result = model.edit_clear_filter_at(sheet, row, column);
             Finished::Filtered(model, result)
         });
+    }
+
+    fn open_advanced_filter(&mut self, ctx: &egui::Context) {
+        if !self.require_single_area() {
+            return;
+        }
+        let (sheet, selection) = (self.sheet, self.selection());
+        let Some(model) = self.model.take() else {
+            return;
+        };
+        self.start(
+            ctx.clone(),
+            "Identificando o intervalo da lista…",
+            move || {
+                let result = model.advanced_filter_options(sheet, selection);
+                Finished::AdvancedOptions(model, result)
+            },
+        );
+    }
+
+    fn show_advanced_filter(&mut self, ctx: &egui::Context) {
+        use advanced_filter_ui::{Action, CopyReview};
+        let Some(dialog) = &mut self.advanced_filter_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.is_none()) {
+            Some(Action::Close) => self.advanced_filter_dialog = None,
+            Some(Action::Back) => dialog.review = None,
+            Some(Action::Apply(options, destination)) => {
+                dialog.error = None;
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                let sheet = self.sheet;
+                self.start(ctx.clone(), "Avaliando o filtro avançado…", move || {
+                    let result = model.plan_advanced_filter(sheet, options).and_then(|plan| {
+                        let Some(destination) = destination else {
+                            return model
+                                .apply_advanced_filter(plan)
+                                .map(AdvancedOutcome::InPlace);
+                        };
+                        let (output, _, overwrite) =
+                            model.plan_advanced_copy(&plan, destination)?;
+                        if overwrite {
+                            Ok(AdvancedOutcome::Review(CopyReview {
+                                plan,
+                                destination,
+                                output,
+                            }))
+                        } else {
+                            model
+                                .copy_advanced_filter(plan, destination)
+                                .map(|(edit, area)| AdvancedOutcome::Copied(edit, area))
+                        }
+                    });
+                    Finished::AdvancedFiltered(model, result)
+                });
+            }
+            Some(Action::Confirm) => {
+                let Some(review) = dialog.review.take() else {
+                    return;
+                };
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                self.start(
+                    ctx.clone(),
+                    "Copiando os registros filtrados…",
+                    move || {
+                        let result = model
+                            .copy_advanced_filter(review.plan, review.destination)
+                            .map(|(edit, area)| AdvancedOutcome::Copied(edit, area));
+                        Finished::AdvancedFiltered(model, result)
+                    },
+                );
+            }
+            None => {}
+        }
     }
 
     fn clear_sheet_filters(&mut self, ctx: &egui::Context) {
@@ -5741,6 +5874,7 @@ impl App {
             && self.color_filter.is_none()
             && self.conditions.is_none()
             && self.sort_dialog.is_none()
+            && self.advanced_filter_dialog.is_none()
             && self.format_dialog.is_none()
             && self.conditional_dialog.is_none()
             && self.dimension_dialog.is_none()
@@ -7157,6 +7291,7 @@ impl App {
         self.show_condition_dialog(ctx);
         self.show_tab_dialog(ctx);
         self.show_sort_dialog(ctx);
+        self.show_advanced_filter(ctx);
         self.show_duplicates_dialog(ctx);
         self.show_series_dialog(ctx);
         self.show_format_dialog(ctx);
@@ -8758,6 +8893,37 @@ mod tests {
         assert!(app.status.contains("Salvar como (F12)"));
         assert_eq!(get_a1(app.model.as_ref().unwrap()), "Edição local pendente");
         assert_eq!(get_a1(&book::open(&second).unwrap().0), "Alteração externa");
+    }
+
+    #[test]
+    fn advanced_filter_ribbon_opens_the_dialog_and_filters_the_grid() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(0, (5, 1), "Nome\tValor\nAna\t40\nBia\t80\nCaio\t120")
+            .unwrap();
+        model.paste_text(0, (1, 5), "Valor\n>=80").unwrap();
+        app.load(model, "Exemplo".into());
+        app.go_to("A5").unwrap();
+        for label in ["Dados", "Filtrar", "Filtro Avançado…"] {
+            let output = frame(&mut app, &ctx, vec![]);
+            let pos = visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(&mut app, &ctx, pos, egui::PointerButton::Primary);
+        }
+        finish_job(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("advanced_filter_criteria")));
+        let output = frame(&mut app, &ctx, vec![egui::Event::Text("E1:E2".into())]);
+        let apply = visible_label(&output, "Aplicar filtro avançado").unwrap();
+        click_position(&mut app, &ctx, apply, egui::PointerButton::Primary);
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        assert_eq!(model.saved_view(0).unwrap().1, [7, 8]);
+        assert!(model.is_row_hidden(0, 6).unwrap());
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(!app.model.as_ref().unwrap().is_row_hidden(0, 6).unwrap());
     }
 
     #[test]

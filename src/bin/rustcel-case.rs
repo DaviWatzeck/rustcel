@@ -1177,6 +1177,41 @@ fn replay_sort_appearance() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_advanced_filter() -> book::Result<()> {
+    let input: String =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (5, 1), &input)?;
+    book.paste_text(
+        0,
+        (1, 5),
+        "Frente\tValor\tValor\nNAO\t>=100\t<300\nSIM\t>=300",
+    )?;
+    let options = book::AdvancedFilterOptions {
+        source: GridRange::between((5, 1), (10, 3)),
+        criteria: Some(GridRange::between((1, 5), (3, 7))),
+        unique: true,
+    };
+    let plan = book.plan_advanced_filter(0, options)?;
+    let (view, undo) = book.apply_advanced_filter(plan)?;
+    let hidden = (6..=10)
+        .map(|row| book.is_row_hidden(0, row))
+        .collect::<Result<Vec<_>, _>>()?;
+    undo.ok_or("Filtro sem histórico")?.swap(&mut book);
+    let plan = book.plan_advanced_filter(0, options)?;
+    book.copy_advanced_filter(plan, GridRange::between((1, 10), (1, 10)))?;
+    println!(
+        "{}",
+        json!({
+            "cleared": book.saved_view(0).is_none(),
+            "copied": [cell(&book, 0, 2, 10), cell(&book, 0, 3, 10)],
+            "hidden": hidden,
+            "rows": view.ok_or("Filtro sem linhas")?.1,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1922,6 +1957,7 @@ fn run() -> book::Result<()> {
         Some("fill-series") => return replay_fill_series(),
         Some("conditional-highlight") => return replay_conditional_highlight(),
         Some("sort-appearance") => return replay_sort_appearance(),
+        Some("advanced-filter") => return replay_advanced_filter(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

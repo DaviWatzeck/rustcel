@@ -3529,6 +3529,10 @@ impl App {
                         self.open_condition_dialog();
                         ui.close();
                     }
+                    if ui.button("Filtro Avançado…").clicked() {
+                        self.open_advanced_filter(ctx);
+                        ui.close();
+                    }
                     self.show_active_filter_areas(ui);
                     ui.separator();
                     let (row, column) = self.active;

@@ -90,6 +90,14 @@ Em **Dados → Classificar**, escolha uma coluna e classifique por valor, cor da
 
 A classificação mantém as linhas ocultas nas posições originais. Os critérios são salvos no XLSX, e **Ctrl+Z** restaura a ordem anterior.
 
+## Filtro Avançado
+
+Selecione uma célula na lista e abra **Dados → Filtrar → Filtro Avançado…**. Informe um intervalo de critérios na mesma aba, com os cabeçalhos da lista na primeira linha. As condições da mesma linha são combinadas, e cada linha adicional é uma alternativa. Repita um cabeçalho para definir dois limites do mesmo valor.
+
+Use **Somente registros exclusivos** para remover repetições do resultado. Uma fórmula sob um cabeçalho diferente pode testar cada registro. **Copiar para outro local** extrai valores com seus formatos numéricos. Informe uma célula para copiar a lista completa ou uma linha de cabeçalhos para escolher quais colunas copiar.
+
+**Limpar filtro** volta a mostrar os registros, **Reaplicar filtro** lê novamente os critérios e **Ctrl+Z** desfaz a filtragem ou a cópia.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.
