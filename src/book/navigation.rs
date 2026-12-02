@@ -2,6 +2,9 @@ use super::{Book, GridRange, LAST_COLUMN, LAST_ROW, Result, sort::current_region
 use ironcalc::base::types::{Cell, FormulaValue, Worksheet};
 use std::{collections::BTreeSet, ops::RangeInclusive, sync::Arc};
 
+mod differences;
+pub use differences::DifferenceAxis;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecialSelection {
     CurrentRegion,

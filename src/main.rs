@@ -2542,6 +2542,7 @@ impl App {
                     }
                     go_to::SpecialMode::ByType(_)
                     | go_to::SpecialMode::Blanks
+                    | go_to::SpecialMode::Differences(_)
                     | go_to::SpecialMode::Visible => {
                         self.start_special_search(ctx, options);
                     }
@@ -2554,6 +2555,7 @@ impl App {
 
     fn start_special_search(&mut self, ctx: &egui::Context, options: go_to::SpecialOptions) {
         let sheet = self.sheet;
+        let active = self.active;
         let range = self.selection();
         let search_sheet = self.single_selection()
             && matches!(
@@ -2578,6 +2580,9 @@ impl App {
                     model.select_by_type(sheet, scope, criteria, options.kinds)
                 }
                 go_to::SpecialMode::Blanks => model.select_blank_cells(sheet, scope),
+                go_to::SpecialMode::Differences(axis) => {
+                    model.select_differences(sheet, scope, active, axis)
+                }
                 go_to::SpecialMode::Visible => model.select_visible_cells(sheet, scope),
                 go_to::SpecialMode::Range(_) => unreachable!(),
             };
@@ -10794,6 +10799,57 @@ mod tests {
         let model = app.model.as_ref().unwrap();
         assert_eq!(ids(model, 6), ["1", "2", "3", "4", "5"]);
         assert_eq!(model.saved_view_at(0, 1, 2).unwrap().1, [2, 4, 6]);
+    }
+
+    #[test]
+    fn go_to_special_selects_differences_from_the_active_cell_axes() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(0, (1, 1), "1\t2\t1\n1\t2\t\n3\t2\t3")
+            .unwrap();
+        app.load(model, "Diferenças".into());
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+        };
+        for (label, expected) in [
+            (
+                "Diferenças de linha",
+                vec![(1, 1), (1, 3), (2, 1), (2, 3), (3, 1), (3, 3)],
+            ),
+            ("Diferenças de coluna", vec![(1, 3), (3, 1), (3, 3)]),
+        ] {
+            app.select_cell((2, 2), false);
+            app.selection_anchor = Some((1, 1));
+            app.selection_end = (3, 3);
+            frame(&mut app, &ctx, vec![]);
+            frame(
+                &mut app,
+                &ctx,
+                vec![shortcut(Key::G, egui::Modifiers::CTRL)],
+            );
+            click(&mut app, "Especial…");
+            click(&mut app, label);
+            click(&mut app, "OK");
+            finish_job(&mut app, &ctx);
+            assert_eq!(
+                app.selection_areas
+                    .as_ref()
+                    .unwrap()
+                    .coordinates()
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(!app.history.is_dirty());
+        }
     }
 
     #[test]

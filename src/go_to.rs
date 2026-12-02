@@ -4,8 +4,8 @@ use ironcalc::base::{
     types::{DefinedName, SheetState, Table},
 };
 use rustcel::book::{
-    Book, CellKinds, GridRange, Result, SpecialCriteria, SpecialSelection, is_name_identifier,
-    is_user_defined_name,
+    Book, CellKinds, DifferenceAxis, GridRange, Result, SpecialCriteria, SpecialSelection,
+    is_name_identifier, is_user_defined_name,
 };
 use std::collections::HashSet;
 
@@ -326,6 +326,7 @@ pub(crate) enum SpecialMode {
     Range(SpecialSelection),
     ByType(SpecialCriteria),
     Blanks,
+    Differences(DifferenceAxis),
     Visible,
 }
 
@@ -450,6 +451,20 @@ impl Dialog {
                     "Última célula",
                 );
                 ranges.radio_value(&mut options.mode, SpecialMode::Blanks, "Em branco");
+                ranges
+                    .radio_value(
+                        &mut options.mode,
+                        SpecialMode::Differences(DifferenceAxis::Rows),
+                        "Diferenças de linha",
+                    )
+                    .on_hover_text("Usa a coluna da célula ativa como referência em cada linha.");
+                ranges
+                    .radio_value(
+                        &mut options.mode,
+                        SpecialMode::Differences(DifferenceAxis::Columns),
+                        "Diferenças de coluna",
+                    )
+                    .on_hover_text("Usa a linha da célula ativa como referência em cada coluna.");
                 ranges
                     .radio_value(
                         &mut options.mode,

@@ -924,6 +924,48 @@ fn replay_blank_special_cells() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_special_differences() -> book::Result<()> {
+    let grid: String =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (1, 1), &grid)?;
+    let range = GridRange::between((1, 1), (3, 3));
+    let rows = book.select_differences(
+        0,
+        CellScope::Range(range),
+        (2, 2),
+        book::DifferenceAxis::Rows,
+    )?;
+    let columns = book.select_differences(
+        0,
+        CellScope::Range(range),
+        (2, 2),
+        book::DifferenceAxis::Columns,
+    )?;
+    let mut edit = book.format_cell_areas(
+        0,
+        &columns,
+        &FormatPatch {
+            bold: Some(true),
+            ..Default::default()
+        },
+    )?;
+    let styled = edit.len();
+    let reference_preserved = !book.get_style_for_cell(0, 2, 2)?.font.b;
+    edit.swap(&mut book);
+    println!(
+        "{}",
+        json!({
+            "column_differences": columns.coordinates().collect::<Vec<_>>(),
+            "reference_preserved": reference_preserved,
+            "row_differences": rows.coordinates().collect::<Vec<_>>(),
+            "styled": styled,
+            "undo": !book.get_style_for_cell(0, 3, 1)?.font.b,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1663,6 +1705,7 @@ fn run() -> book::Result<()> {
         Some("special-cell-types") => return replay_special_cell_types(),
         Some("visible-special-cells") => return replay_visible_special_cells(),
         Some("blank-special-cells") => return replay_blank_special_cells(),
+        Some("special-differences") => return replay_special_differences(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

@@ -52,6 +52,8 @@ Em **Fórmulas** e **Constantes**, marque **Números**, **Texto**, **Valores ló
 
 Use **Em branco** para selecionar células sem conteúdo, inclusive as que já têm formatação. O comando procura no intervalo selecionado ou na área usada da planilha quando há uma única célula ativa. Fórmulas que exibem texto vazio, valores zero e regiões mescladas com conteúdo ficam fora da seleção.
 
+**Diferenças de linha** usa a coluna da célula ativa como referência em cada linha. **Diferenças de coluna** usa a linha da célula ativa como referência em cada coluna. Os comandos comparam o conteúdo das células e o padrão de referências relativas das fórmulas.
+
 Selecione uma faixa e use **Somente células visíveis** ou `Alt+;` para retirar da seleção as linhas e colunas ocultas, inclusive pelas regras de um filtro. **Ctrl+C** copia a faixa visível. Em um filtro ativo, **Excluir linhas visíveis → Na seleção** exclui somente os registros correspondentes e permite desfazer.
 
 ## Colar validação
