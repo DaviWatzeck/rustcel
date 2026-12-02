@@ -48,6 +48,8 @@ Em **Colar especial**, escolha **Tudo, exceto bordas** ou use **Ctrl+Alt+V → X
 
 Abra **Página Inicial → Localizar → Ir para especial…** ou **Ctrl+G → Especial…**. Use **Região atual** para selecionar o bloco de dados ao redor da célula ativa, **Matriz atual** para selecionar a faixa de uma fórmula matricial, ou **Última célula** para ir ao canto inferior direito da área usada, incluindo células formatadas.
 
+Em **Fórmulas** e **Constantes**, marque **Números**, **Texto**, **Valores lógicos** ou **Erros**. Selecione uma faixa para limitar a busca. Com uma única célula ativa, a busca abrange a planilha. **Delete** e a formatação atuam nas células encontradas. A cópia de áreas separadas funciona quando todas as linhas da seleção têm as mesmas colunas.
+
 ## Colar validação
 
 Copie as células e use **Página Inicial → Colar → Colar validação** ou **Ctrl+Alt+V → N → Enter**. Ao copiar uma única célula, a regra de lista suspensa se aplica a toda a seleção de destino. Ao copiar um bloco, as regras seguem as posições das células copiadas. As células de origem sem regra removem a validação na posição correspondente. Os dados, as fórmulas e a formatação do destino são preservados. Use **Ctrl+Z** para desfazer.

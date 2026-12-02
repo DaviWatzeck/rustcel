@@ -1,0 +1,4 @@
+bin.name = "rustcel-case"
+args = ["special-cell-types"]
+status.code = 0
+fs.sandbox = true

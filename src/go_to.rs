@@ -4,7 +4,8 @@ use ironcalc::base::{
     types::{DefinedName, SheetState, Table},
 };
 use rustcel::book::{
-    Book, GridRange, Result, SpecialSelection, is_name_identifier, is_user_defined_name,
+    Book, CellKinds, GridRange, Result, SpecialCriteria, SpecialSelection, is_name_identifier,
+    is_user_defined_name,
 };
 use std::collections::HashSet;
 
@@ -311,12 +312,24 @@ pub(crate) struct Dialog {
     draft: String,
     focus: bool,
     error: Option<String>,
-    special: Option<SpecialSelection>,
+    special: Option<SpecialOptions>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SpecialOptions {
+    pub mode: SpecialMode,
+    pub kinds: CellKinds,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpecialMode {
+    Range(SpecialSelection),
+    ByType(SpecialCriteria),
 }
 
 pub(crate) enum Action {
     Apply(String),
-    ApplySpecial(SpecialSelection),
+    ApplySpecial(SpecialOptions),
     Close,
 }
 
@@ -331,8 +344,18 @@ impl Dialog {
     }
 
     pub fn special(selection: SpecialSelection, error: Option<String>) -> Self {
+        Self::special_with(
+            SpecialOptions {
+                mode: SpecialMode::Range(selection),
+                kinds: CellKinds::default(),
+            },
+            error,
+        )
+    }
+
+    pub fn special_with(options: SpecialOptions, error: Option<String>) -> Self {
         Self {
-            special: Some(selection),
+            special: Some(options),
             ..Self::new(String::new(), error)
         }
     }
@@ -380,27 +403,52 @@ impl Dialog {
         }
     }
 
-    fn show_special(
-        &mut self,
-        ctx: &egui::Context,
-        mut selection: SpecialSelection,
-    ) -> Option<Action> {
+    fn show_special(&mut self, ctx: &egui::Context, mut options: SpecialOptions) -> Option<Action> {
+        use SpecialMode::{ByType, Range};
         let mut apply = false;
         let mut close = false;
         let modal = egui::Modal::new("go_to".into()).show(ctx, |ui| {
+            ui.set_min_width(292.);
             ui.heading("Ir para especial");
-            ui.radio_value(
-                &mut selection,
-                SpecialSelection::CurrentRegion,
-                "Região atual",
-            );
-            ui.radio_value(
-                &mut selection,
-                SpecialSelection::CurrentArray,
-                "Matriz atual",
-            );
-            ui.radio_value(&mut selection, SpecialSelection::LastCell, "Última célula");
-            if self.special == Some(selection) {
+            ui.columns(2, |columns| {
+                let [types, ranges] = columns else {
+                    unreachable!()
+                };
+                types.radio_value(
+                    &mut options.mode,
+                    ByType(SpecialCriteria::Constants),
+                    "Constantes",
+                );
+                types.radio_value(
+                    &mut options.mode,
+                    ByType(SpecialCriteria::Formulas),
+                    "Fórmulas",
+                );
+                types.add_enabled_ui(matches!(options.mode, ByType(_)), |ui| {
+                    ui.indent("tipos-de-celula", |ui| {
+                        ui.checkbox(&mut options.kinds.numbers, "Números");
+                        ui.checkbox(&mut options.kinds.text, "Texto");
+                        ui.checkbox(&mut options.kinds.logical, "Valores lógicos");
+                        ui.checkbox(&mut options.kinds.errors, "Erros");
+                    });
+                });
+                ranges.radio_value(
+                    &mut options.mode,
+                    Range(SpecialSelection::CurrentRegion),
+                    "Região atual",
+                );
+                ranges.radio_value(
+                    &mut options.mode,
+                    Range(SpecialSelection::CurrentArray),
+                    "Matriz atual",
+                );
+                ranges.radio_value(
+                    &mut options.mode,
+                    Range(SpecialSelection::LastCell),
+                    "Última célula",
+                );
+            });
+            if self.special == Some(options) {
                 if let Some(error) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
@@ -418,11 +466,11 @@ impl Dialog {
                     || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter));
             });
         });
-        self.special = Some(selection);
+        self.special = Some(options);
         if close || modal.should_close() {
             Some(Action::Close)
         } else if apply {
-            Some(Action::ApplySpecial(selection))
+            Some(Action::ApplySpecial(options))
         } else {
             None
         }

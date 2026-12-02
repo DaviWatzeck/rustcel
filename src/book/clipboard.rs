@@ -637,11 +637,25 @@ impl Book {
     }
 
     pub fn copy_grid(&self, sheet: u32, range: GridRange) -> Result<ClipboardBlock> {
-        self.copy_grid_with_visibility(sheet, range, false)
+        self.copy_grid_with_visibility(sheet, range, false, None)
     }
 
     pub fn copy_visible_grid(&self, sheet: u32, range: GridRange) -> Result<ClipboardBlock> {
-        self.copy_grid_with_visibility(sheet, range, true)
+        self.copy_grid_with_visibility(sheet, range, true, None)
+    }
+
+    pub fn copy_cell_areas(
+        &self,
+        sheet: u32,
+        areas: &super::CellAreas,
+        visible_only: bool,
+    ) -> Result<ClipboardBlock> {
+        if !areas.has_matching_columns() {
+            return Err(
+                "Para copiar áreas separadas, selecione as mesmas colunas em cada linha.".into(),
+            );
+        }
+        self.copy_grid_with_visibility(sheet, areas.bounds(), visible_only, Some(areas))
     }
 
     fn copy_grid_with_visibility(
@@ -649,6 +663,7 @@ impl Book {
         sheet: u32,
         range: GridRange,
         visible_columns_only: bool,
+        areas: Option<&super::CellAreas>,
     ) -> Result<ClipboardBlock> {
         if range.top < 1 || range.left < 1 || range.bottom > MAX_ROW || range.right > MAX_COLUMN {
             return Err("A seleção ultrapassa os limites da planilha.".into());
@@ -656,7 +671,9 @@ impl Book {
         let worksheet = self.workbook.worksheet(sheet)?;
         let mut columns = Vec::new();
         for column in range.left..=range.right {
-            if !visible_columns_only || !worksheet.is_column_hidden(column)? {
+            if areas.is_none_or(|areas| areas.has_column(column))
+                && (!visible_columns_only || !worksheet.is_column_hidden(column)?)
+            {
                 columns.push(column);
             }
         }
@@ -683,7 +700,9 @@ impl Book {
         let mut contains_arrays = false;
         let rules = self.data_validations.get(&sheet);
         let mut copied_rows = Vec::new();
-        for row in (range.top..=range.bottom).filter(|row| !hidden.contains(row)) {
+        let rows = (range.top..=range.bottom)
+            .filter(|row| !hidden.contains(row) && areas.is_none_or(|areas| areas.has_row(*row)));
+        for row in rows {
             copied_rows.push(row);
             let mut captured = Vec::new();
             for (index, &column) in columns.iter().enumerate() {
@@ -1304,6 +1323,21 @@ impl Book {
                     merge.contains(row, column) && (merge.row, merge.column) != (row, column)
                 })
             });
+        self.write_block(sheet, writes, &[], &[])
+    }
+
+    pub fn clear_cell_areas(&mut self, sheet: u32, areas: &super::CellAreas) -> Result<BlockEdit> {
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let hidden: HashSet<_> = worksheet
+            .rows
+            .iter()
+            .filter(|row| row.hidden)
+            .map(|row| row.r)
+            .collect();
+        let writes = areas
+            .coordinates()
+            .filter(|(row, _)| !hidden.contains(row))
+            .map(|(row, column)| (row, column, WriteValue::Input(String::new())));
         self.write_block(sheet, writes, &[], &[])
     }
 

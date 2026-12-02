@@ -6,8 +6,9 @@ use ironcalc::base::{
 };
 use rustcel::{
     book::{
-        self, FillDirection, Filter, FormatPatch, GridRange, Scope, SearchAddress, SearchQuery,
-        SearchScope, SortKey, SpecialSelection, TabAction, TotalFunction,
+        self, CellKinds, CellScope, FillDirection, Filter, FormatPatch, GridRange, Scope,
+        SearchAddress, SearchQuery, SearchScope, SortKey, SpecialCriteria, SpecialSelection,
+        TabAction, TotalFunction,
     },
     filter::{
         ColorFilterKind, DateGroup, DynamicFilter, FilterCondition, FilterData, FilterOperator,
@@ -795,6 +796,49 @@ fn replay_go_to_special() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_special_cell_types() -> book::Result<()> {
+    let grid: String =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (1, 1), &grid)?;
+    let number = CellKinds {
+        numbers: true,
+        text: false,
+        logical: false,
+        errors: false,
+    };
+    let formulas = book.select_by_type(0, CellScope::Sheet, SpecialCriteria::Formulas, number)?;
+    let constants = book.select_by_type(0, CellScope::Sheet, SpecialCriteria::Constants, number)?;
+    let copied = book.copy_cell_areas(0, &formulas, false)?.text;
+    let mut style = book.format_cell_areas(
+        0,
+        &formulas,
+        &FormatPatch {
+            bold: Some(true),
+            ..Default::default()
+        },
+    )?;
+    let styled = style.len();
+    let mut clear = book.clear_cell_areas(0, &formulas)?;
+    let cleared = clear.len();
+    let untouched = cell(&book, 0, 1, 2);
+    clear.swap(&mut book);
+    style.swap(&mut book);
+    println!(
+        "{}",
+        json!({
+            "cleared": cleared,
+            "constants": constants.coordinates().collect::<Vec<_>>(),
+            "copied": copied,
+            "formulas": formulas.coordinates().collect::<Vec<_>>(),
+            "restored": cell(&book, 0, 1, 1),
+            "styled": styled,
+            "untouched": untouched,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1531,6 +1575,7 @@ fn run() -> book::Result<()> {
         Some("paste-arithmetic") => return replay_paste_arithmetic(),
         Some("paste-except-borders") => return replay_paste_except_borders(),
         Some("go-to-special") => return replay_go_to_special(),
+        Some("special-cell-types") => return replay_special_cell_types(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

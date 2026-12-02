@@ -2730,7 +2730,10 @@ impl App {
                 conditional,
                 |ui| {
                     if ui
-                        .add_enabled(editable, egui::Button::new("Realçar por valor…"))
+                        .add_enabled(
+                            editable && self.selection_areas.is_none(),
+                            egui::Button::new("Realçar por valor…"),
+                        )
                         .clicked()
                     {
                         self.conditional_dialog =

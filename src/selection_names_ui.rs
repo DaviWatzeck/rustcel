@@ -142,6 +142,9 @@ impl SelectionNamesDialog {
 
 impl App {
     pub(crate) fn open_selection_names(&mut self) {
+        if !self.require_single_area() {
+            return;
+        }
         let source = self.selection();
         let top = source.top < source.bottom;
         if !top && source.left == source.right {

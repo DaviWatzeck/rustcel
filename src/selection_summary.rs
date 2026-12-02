@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{self, RichText, Sense};
 use ironcalc::base::{
@@ -6,7 +9,7 @@ use ironcalc::base::{
     locale::Locale,
     types::{Cell, FormulaValue, SpillValue, Worksheet},
 };
-use rustcel::book::GridRange;
+use rustcel::book::{CellAreas, GridRange};
 
 use crate::workspace_ui::MUTED;
 
@@ -66,6 +69,7 @@ impl Stats {
 }
 
 pub(super) struct SummaryScan {
+    pub(super) areas: Option<Arc<CellAreas>>,
     range: GridRange,
     next_row: i32,
     hidden_columns: Vec<bool>,
@@ -85,6 +89,7 @@ impl SummaryScan {
             }
         }
         Self {
+            areas: None,
             range,
             next_row: range.top,
             hidden_columns,
@@ -104,6 +109,18 @@ impl SummaryScan {
             .copied()
             .peekable();
         while self.next_row <= self.range.bottom {
+            if let Some(areas) = &self.areas {
+                let Some(next) = areas.next_row_at(self.next_row) else {
+                    self.next_row = self.range.bottom + 1;
+                    break;
+                };
+                if next != self.next_row {
+                    self.next_row = next;
+                    while hidden.peek().is_some_and(|row| *row < next) {
+                        hidden.next();
+                    }
+                }
+            }
             let end = (self.next_row + rows_per_batch).min(self.range.bottom + 1);
             for row in self.next_row..end {
                 if hidden.next_if_eq(&row).is_some() {
@@ -114,7 +131,12 @@ impl SummaryScan {
                         .sheet_data
                         .cells_in_row_between(row, self.range.left, self.range.right)
                 {
-                    if !self.hidden_columns[(column - self.range.left) as usize] {
+                    if !self.hidden_columns[(column - self.range.left) as usize]
+                        && self
+                            .areas
+                            .as_ref()
+                            .is_none_or(|areas| areas.contains(row, column))
+                    {
                         self.stats.add_cell(&cell);
                     }
                 }

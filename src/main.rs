@@ -111,6 +111,7 @@ enum Finished {
     ColumnWidthsPasted(Book, book::Result<Option<DimensionEdit>>),
     RowVisibility(Book, book::Result<Option<RowVisibilityEdit>>, i32, bool),
     Found(Book, book::Result<Vec<SearchAddress>>, SearchIntent),
+    SpecialSelected(Book, book::Result<book::CellAreas>, go_to::SpecialOptions),
     Replaced(Book, book::Result<SearchEdit>),
     TableOptions(Book, book::Result<TableDialog>),
     TableCreated(Book, book::Result<CreateTableEdit>),
@@ -665,6 +666,7 @@ struct App {
     sheet: u32,
     active: (i32, i32),
     selection_anchor: Option<(i32, i32)>,
+    selection_areas: Option<Arc<book::CellAreas>>,
     selection_end: (i32, i32),
     dragging_selection: bool,
     selection_summary: Option<((u32, GridRange), selection_summary::SummaryScan)>,
@@ -806,6 +808,7 @@ impl App {
             sheet: 0,
             active: (1, 1),
             selection_anchor: None,
+            selection_areas: None,
             selection_end: (1, 1),
             dragging_selection: false,
             selection_summary: None,
@@ -1106,6 +1109,15 @@ impl App {
                     }
                     Ok(_) => self.status = "A ordem das linhas foi mantida.".into(),
                     Err(err) => self.status = err,
+                }
+            }
+            Finished::SpecialSelected(model, result, options) => {
+                self.model = Some(model);
+                match result {
+                    Ok(areas) => self.select_areas(areas),
+                    Err(error) => {
+                        self.go_to_dialog = Some(go_to::Dialog::special_with(options, Some(error)));
+                    }
                 }
             }
             Finished::Styled(model, result) => {
@@ -1911,6 +1923,9 @@ impl App {
     }
 
     fn edit_row_visibility(&mut self, ctx: &egui::Context, first: i32, last: i32, hidden: bool) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(mut model) = self.model.take() else {
             return;
         };
@@ -1948,6 +1963,9 @@ impl App {
     }
 
     fn edit_column_visibility(&mut self, first: i32, last: i32, hidden: bool) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(book) = &mut self.model else { return };
         match book.edit_columns_hidden(self.sheet, first, last, hidden) {
             Ok(Some(edit)) => {
@@ -2126,6 +2144,9 @@ impl App {
     }
 
     fn change_print_area(&mut self, area: Option<GridRange>) {
+        if area.is_some() && !self.require_single_area() {
+            return;
+        }
         let Some(book) = &mut self.model else { return };
         if !self.limitations.is_empty() {
             return;
@@ -2158,6 +2179,9 @@ impl App {
     }
 
     fn select_cell(&mut self, location: (i32, i32), extend: bool) {
+        if self.selection_areas.take().is_some() {
+            self.selection_summary = None;
+        }
         if !extend {
             let anchor = self.merge_anchor(location);
             self.active = anchor;
@@ -2170,7 +2194,18 @@ impl App {
     }
 
     fn single_selection(&self) -> bool {
-        self.selection_anchor.is_none() && self.active == self.selection_end
+        self.selection_areas.is_none()
+            && self.selection_anchor.is_none()
+            && self.active == self.selection_end
+    }
+
+    fn require_single_area(&mut self) -> bool {
+        if self.selection_areas.is_some() {
+            self.status = "Este comando exige uma seleção contínua.".into();
+            false
+        } else {
+            true
+        }
     }
 
     fn selection(&self) -> GridRange {
@@ -2221,7 +2256,9 @@ impl App {
             .as_ref()
             .is_none_or(|(cached, _)| *cached != key)
         {
-            self.selection_summary = Some((key, selection_summary::SummaryScan::new(sheet, range)));
+            let mut scan = selection_summary::SummaryScan::new(sheet, range);
+            scan.areas = self.selection_areas.clone();
+            self.selection_summary = Some((key, scan));
         }
         let (_, scan) = self.selection_summary.as_mut().unwrap();
         if !scan.advance(sheet, &self.hidden_rows) {
@@ -2278,6 +2315,9 @@ impl App {
             return Err("Abra uma pasta de trabalho primeiro.".into());
         };
         let range = book.special_selection(self.sheet, self.active, selection)?;
+        if self.selection_areas.take().is_some() {
+            self.selection_summary = None;
+        }
         if selection == book::SpecialSelection::LastCell {
             return self.go_to_target(go_to::Target {
                 sheet: self.sheet,
@@ -2291,6 +2331,27 @@ impl App {
         self.reveal_cell(self.active);
         self.load_active();
         Ok(())
+    }
+
+    fn select_areas(&mut self, areas: book::CellAreas) {
+        let count = areas.count();
+        let range = areas.first_range();
+        self.select_cell((range.top, range.left), false);
+        if range.top != range.bottom || range.left != range.right {
+            self.select_cell((range.bottom, range.right), true);
+        }
+        if areas.rectangle().is_none() {
+            self.selection_areas = Some(Arc::new(areas));
+        }
+        self.selection_summary = None;
+        self.dragging_selection = false;
+        self.reveal_cell(self.active);
+        self.load_active();
+        self.status = if count == 1 {
+            "1 célula encontrada".to_owned()
+        } else {
+            format!("{count} células encontradas")
+        };
     }
 
     fn show_address_box(&mut self, ui: &mut egui::Ui, display: String, enabled: bool) {
@@ -2342,6 +2403,7 @@ impl App {
         if let Err(error) = self.go_to(&draft) {
             let name = draft.trim();
             if self.limitations.is_empty()
+                && self.selection_areas.is_none()
                 && self
                     .model
                     .as_ref()
@@ -2432,11 +2494,35 @@ impl App {
                     .err()
                     .map(|error| go_to::Dialog::new(address, Some(error)));
             }
-            Some(go_to::Action::ApplySpecial(selection)) => {
-                self.go_to_dialog = self
-                    .go_to_special(selection)
-                    .err()
-                    .map(|error| go_to::Dialog::special(selection, Some(error)));
+            Some(go_to::Action::ApplySpecial(options)) => {
+                self.go_to_dialog = None;
+                match options.mode {
+                    go_to::SpecialMode::Range(selection) => {
+                        if let Err(error) = self.go_to_special(selection) {
+                            self.go_to_dialog =
+                                Some(go_to::Dialog::special_with(options, Some(error)));
+                        }
+                    }
+                    go_to::SpecialMode::ByType(criteria) => {
+                        let sheet = self.sheet;
+                        let range = (!self.single_selection()).then(|| self.selection());
+                        let areas = self.selection_areas.clone();
+                        let Some(mut model) = self.model.take() else {
+                            return;
+                        };
+                        self.start(ctx.clone(), "Localizando células…", move || {
+                            use book::CellScope;
+                            let scope = if let Some(areas) = &areas {
+                                CellScope::Areas(areas)
+                            } else {
+                                range.map_or(CellScope::Sheet, CellScope::Range)
+                            };
+                            let result =
+                                model.select_by_type(sheet, scope, criteria, options.kinds);
+                            Finished::SpecialSelected(model, result, options)
+                        });
+                    }
+                }
             }
             Some(go_to::Action::Close) => self.go_to_dialog = None,
             None => {}
@@ -2448,8 +2534,11 @@ impl App {
             return;
         };
         let sheet = self.sheet;
+        let areas = self.selection_areas.clone();
         self.start(ctx.clone(), "Copiando seleção…", move || {
-            let result = if visible_only {
+            let result = if let Some(areas) = &areas {
+                model.copy_cell_areas(sheet, areas, visible_only)
+            } else if visible_only {
                 model.copy_visible_grid(sheet, range)
             } else {
                 model.copy_grid(sheet, range)
@@ -2490,6 +2579,9 @@ impl App {
     }
 
     fn open_paste_special(&mut self) {
+        if !self.require_single_area() {
+            return;
+        }
         if self.current_clipboard_block().is_some() {
             self.paste_special = Some(PasteSpecial {
                 choice: PasteChoice::All,
@@ -2627,7 +2719,7 @@ impl App {
     }
 
     fn start_paste(&mut self, ctx: &egui::Context, source: PasteSource) {
-        if !self.limitations.is_empty() {
+        if !self.limitations.is_empty() || !self.require_single_area() {
             return;
         }
         let Some(mut model) = self.model.take() else {
@@ -2703,7 +2795,7 @@ impl App {
     }
 
     fn fill_selection(&mut self, ctx: &egui::Context, direction: FillDirection) {
-        if !self.limitations.is_empty() {
+        if !self.limitations.is_empty() || !self.require_single_area() {
             return;
         }
         let Some(mut model) = self.model.take() else {
@@ -2719,7 +2811,11 @@ impl App {
     }
 
     fn autosum(&mut self, ctx: &egui::Context) {
-        if !self.limitations.is_empty() || self.cell_editor.is_some() || self.task.is_some() {
+        if !self.limitations.is_empty()
+            || self.cell_editor.is_some()
+            || self.task.is_some()
+            || !self.require_single_area()
+        {
             return;
         }
         let Some(model) = &self.model else { return };
@@ -2756,6 +2852,15 @@ impl App {
             return;
         };
         let sheet = self.sheet;
+        if let Some(areas) = self.selection_areas.clone() {
+            self.start(ctx.clone(), "Limpando seleção…", move || {
+                let result = model
+                    .clear_cell_areas(sheet, &areas)
+                    .map(|edit| (edit, None));
+                Finished::BlockEdited(model, result, "Seleção limpa")
+            });
+            return;
+        }
         if range.top == range.bottom
             && range.left == range.right
             && model.workbook.worksheets[sheet as usize]
@@ -3199,7 +3304,7 @@ impl App {
     }
 
     fn open_validation_setup(&mut self) {
-        if !self.limitations.is_empty() {
+        if !self.limitations.is_empty() || !self.require_single_area() {
             return;
         }
         if let Some(book) = &self.model {
@@ -3213,6 +3318,9 @@ impl App {
     }
 
     fn open_text_columns(&mut self) {
+        if !self.require_single_area() {
+            return;
+        }
         let source = self.selection();
         if source.left != source.right {
             self.status = "Selecione os dados de uma única coluna.".into();
@@ -3431,6 +3539,9 @@ impl App {
     }
 
     fn toggle_auto_filter(&mut self, ctx: &egui::Context) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(mut model) = self.model.take() else {
             return;
         };
@@ -3756,6 +3867,9 @@ impl App {
     }
 
     fn open_sort_dialog(&mut self, ctx: &egui::Context) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(model) = self.model.take() else {
             return;
         };
@@ -3886,6 +4000,9 @@ impl App {
     }
 
     fn open_table_dialog(&mut self, ctx: &egui::Context) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(model) = self.model.take() else {
             return;
         };
@@ -3947,6 +4064,9 @@ impl App {
     }
 
     fn open_find_dialog(&mut self, replace: bool) {
+        if !self.require_single_area() {
+            return;
+        }
         if let Some(dialog) = &mut self.find_dialog {
             dialog.change_mode(replace);
         } else {
@@ -4163,6 +4283,9 @@ impl App {
     }
 
     fn open_dimension_dialog(&mut self, first: Dimension, last: i32) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(worksheet) = self
             .model
             .as_ref()
@@ -4291,10 +4414,14 @@ impl App {
     ) {
         if let Some(mut model) = self.model.take() {
             let sheet = self.sheet;
+            let areas = self.selection_areas.clone();
             self.start(ctx.clone(), "Formatando células…", move || {
-                let result = model
-                    .format_grid(sheet, range, &patch)
-                    .map(|edit| (edit, None));
+                let result = if let Some(areas) = &areas {
+                    model.format_cell_areas(sheet, areas, &patch)
+                } else {
+                    model.format_grid(sheet, range, &patch)
+                }
+                .map(|edit| (edit, None));
                 Finished::Styled(model, result)
             });
         }
@@ -4311,7 +4438,11 @@ impl App {
         action: MergeAction,
         confirmed: bool,
     ) {
-        if !self.limitations.is_empty() || self.task.is_some() || self.cell_editor.is_some() {
+        if !self.limitations.is_empty()
+            || self.task.is_some()
+            || self.cell_editor.is_some()
+            || !self.require_single_area()
+        {
             return;
         }
         if let Some(mut model) = self.model.take() {
@@ -4395,6 +4526,9 @@ impl App {
         last: i32,
         action: StructureAction,
     ) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(mut model) = self.model.take() else {
             return;
         };
@@ -4464,6 +4598,9 @@ impl App {
     }
 
     fn open_delete_dialog(&mut self) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(target) = self.filter_at_selection() else {
             return;
         };
@@ -5655,6 +5792,8 @@ impl App {
                         let top = address(range.top, range.left);
                         let name = if let Some(editor) = &self.cell_editor {
                             address(editor.origin.cell.0, editor.origin.cell.1)
+                        } else if self.selection_areas.is_some() {
+                            address(self.active.0, self.active.1)
                         } else if let Some(name) = self
                             .model
                             .as_ref()
@@ -5889,7 +6028,10 @@ impl App {
             .show(ctx, |ui| {
                 let (zoom, grid_lines) = self.sheet_view();
                 let mut requested_zoom = None;
-                let range = self.selection();
+                let range = self
+                    .selection_areas
+                    .as_ref()
+                    .map_or_else(|| self.selection(), |areas| areas.bounds());
                 let (metrics, pending) = self.selection_metrics(ctx, range);
                 let status = if pointing
                     && self
@@ -5901,7 +6043,11 @@ impl App {
                 } else {
                     &self.status
                 };
-                let dimensions = (range.bottom - range.top + 1, range.right - range.left + 1);
+                let dimensions = if self.selection_areas.is_some() {
+                    (1, 1)
+                } else {
+                    (range.bottom - range.top + 1, range.right - range.left + 1)
+                };
                 selection_summary::show(
                     ui,
                     status,
@@ -6081,7 +6227,10 @@ impl App {
                                 width,
                                 column_header_height,
                                 &number_to_column(col).unwrap(),
-                                (range.left..=range.right).contains(&col),
+                                self.selection_areas.as_ref().map_or_else(
+                                    || (range.left..=range.right).contains(&col),
+                                    |areas| areas.has_column(col),
+                                ),
                                 false,
                                 zoom,
                             );
@@ -6180,7 +6329,10 @@ impl App {
                                     row_header_width,
                                     height,
                                     &row.to_string(),
-                                    (range.top..=range.bottom).contains(&row),
+                                    self.selection_areas.as_ref().map_or_else(
+                                        || (range.top..=range.bottom).contains(&row),
+                                        |areas| areas.has_row(row),
+                                    ),
                                     true,
                                     zoom,
                                 );
@@ -6239,8 +6391,13 @@ impl App {
                                 } else {
                                     None
                                 };
-                                let in_selection = (range.top..=range.bottom).contains(&row)
-                                    && (range.left..=range.right).contains(&col);
+                                let in_selection = self.selection_areas.as_ref().map_or_else(
+                                    || {
+                                        (range.top..=range.bottom).contains(&row)
+                                            && (range.left..=range.right).contains(&col)
+                                    },
+                                    |areas| areas.contains(anchor.0, anchor.1),
+                                );
                                 let (slot, response) = ui.allocate_exact_size(
                                     Vec2::new(width, height),
                                     Sense::click_and_drag(),
@@ -6332,22 +6489,35 @@ impl App {
                                             validation_anchor = Some(anchor);
                                         }
                                     }
-                                    let edges = merge.map_or(
+                                    let edges = if let Some(areas) = &self.selection_areas {
+                                        let (top, left, bottom, right) = merge
+                                            .map_or((row, col, row, col), |m| {
+                                                (m.row, m.column, m.last_row(), m.last_column())
+                                            });
                                         [
-                                            col == range.left,
-                                            index == selection_rows.start,
-                                            col == range.right,
-                                            index + 1 == selection_rows.end,
-                                        ],
-                                        |merge| {
+                                            !areas.contains(row, left - 1),
+                                            !areas.contains(top - 1, col),
+                                            !areas.contains(row, right + 1),
+                                            !areas.contains(bottom + 1, col),
+                                        ]
+                                    } else {
+                                        merge.map_or(
                                             [
-                                                merge.column == range.left,
-                                                merge.row == range.top,
-                                                merge.last_column() == range.right,
-                                                merge.last_row() == range.bottom,
-                                            ]
-                                        },
-                                    );
+                                                col == range.left,
+                                                index == selection_rows.start,
+                                                col == range.right,
+                                                index + 1 == selection_rows.end,
+                                            ],
+                                            |merge| {
+                                                [
+                                                    merge.column == range.left,
+                                                    merge.row == range.top,
+                                                    merge.last_column() == range.right,
+                                                    merge.last_row() == range.bottom,
+                                                ]
+                                            },
+                                        )
+                                    };
                                     GridCell {
                                         zoom,
                                         value,
@@ -6436,7 +6606,16 @@ impl App {
                                 }
                                 if editable && !editing {
                                     response.context_menu(|ui| {
-                                        if workspace_ui::copy_visible_menu_item(ui).clicked() {
+                                        let can_copy =
+                                            in_selection || self.selection_areas.is_none();
+                                        if ui
+                                            .add_enabled_ui(
+                                                can_copy,
+                                                workspace_ui::copy_visible_menu_item,
+                                            )
+                                            .inner
+                                            .clicked()
+                                        {
                                             copy_visible_from_menu = Some(if in_selection {
                                                 range
                                             } else {
@@ -10443,6 +10622,109 @@ mod tests {
         assert_eq!(app.active, (12, 5));
         assert_eq!(app.selection(), GridRange::between((12, 5), (12, 5)));
         assert!(!app.history.is_dirty());
+    }
+
+    #[test]
+    fn go_to_special_formats_and_clears_only_the_matching_formulas() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 1), "=2+3\tResguardado\t=1+2\n55\t=1+1\tFim")
+            .unwrap();
+        app.load(book, "Fórmulas".into());
+        app.select_cell((1, 1), false);
+        app.select_cell((1, 3), true);
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::G, egui::Modifiers::CTRL)],
+        );
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Especial…");
+        click(&mut app, "Fórmulas");
+        click(&mut app, "Texto");
+        click(&mut app, "Valores lógicos");
+        click(&mut app, "Erros");
+        click(&mut app, "OK");
+        finish_job(&mut app, &ctx);
+
+        let areas = app.selection_areas.as_deref().unwrap();
+        assert_eq!(
+            areas.coordinates().collect::<Vec<_>>(),
+            vec![(1, 1), (1, 3)]
+        );
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&output, "2 células encontradas").is_some());
+        assert!(!app.history.is_dirty());
+        frame(&mut app, &ctx, vec![egui::Event::Copy]);
+        let finished = app
+            .task
+            .take()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let Finished::Copied(book, result) = finished else {
+            panic!("Cópia não iniciada");
+        };
+        assert_eq!(result.unwrap().text, "5\t3\r\n");
+        app.model = Some(book);
+        app.format_selection(
+            &ctx,
+            app.selection(),
+            book::FormatPatch {
+                bold: Some(true),
+                ..Default::default()
+            },
+        );
+        finish_job(&mut app, &ctx);
+        let book = app.model.as_ref().unwrap();
+        assert!(book.get_style_for_cell(0, 1, 1).unwrap().font.b);
+        assert!(!book.get_style_for_cell(0, 1, 2).unwrap().font.b);
+        assert!(book.get_style_for_cell(0, 1, 3).unwrap().font.b);
+
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Delete, egui::Modifiers::NONE)],
+        );
+        finish_job(&mut app, &ctx);
+        let book = app.model.as_ref().unwrap();
+        assert!(book.get_localized_cell_content(0, 1, 1).unwrap().is_empty());
+        assert_eq!(
+            book.get_localized_cell_content(0, 1, 2).unwrap(),
+            "Resguardado"
+        );
+        assert!(book.get_localized_cell_content(0, 1, 3).unwrap().is_empty());
+        assert_eq!(book.get_formatted_cell_value(0, 2, 2).unwrap(), "2");
+        assert!(app.selection_areas.is_some());
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Z, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 1, 3)
+                .unwrap(),
+            "3"
+        );
+        app.start_paste(&ctx, PasteSource::Text("Alteração".into()));
+        assert_eq!(app.status, "Este comando exige uma seleção contínua.");
+        app.select_cell((1, 2), false);
+        assert!(app.selection_areas.is_none());
     }
 
     #[test]
