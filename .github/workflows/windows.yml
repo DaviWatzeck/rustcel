@@ -1,0 +1,28 @@
+name: Windows Rust
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows Rust checks
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+      - name: Check formatting
+        run: cargo +1.100.0 fmt -- --check
+      - name: Run tests
+        run: cargo +1.100.0 test --locked
+      - name: Build application
+        run: cargo +1.100.0 build --locked --bin RUSTCEL
