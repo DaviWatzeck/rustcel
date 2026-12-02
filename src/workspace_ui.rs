@@ -648,6 +648,17 @@ fn ribbon_action_row(
     } else {
         21.
     };
+    ribbon_action_row_at_height(ui, enabled, icon, label, dropdown, height)
+}
+
+fn ribbon_action_row_at_height(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    icon: Icon,
+    label: &str,
+    dropdown: bool,
+    height: f32,
+) -> egui::Response {
     let size = Vec2::new(ui.available_width(), height);
     let response = ui.add_enabled(
         enabled,
@@ -3657,52 +3668,32 @@ impl App {
                         .galley(rect.min + Vec2::new(7., 2.), text, MUTED);
                 }
             });
-            ribbon_group(ui, "Ferramentas de Dados", 251., None, |ui| {
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(155., 0.),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 1.;
-                            if ribbon_action_row(
-                                ui,
-                                true,
-                                Icon::Validation,
-                                "Validação de Dados",
-                                false,
-                            )
-                            .clicked()
-                            {
-                                self.open_validation_setup();
-                            }
-                            if ribbon_action_row(
-                                ui,
-                                true,
-                                Icon::TextColumns,
-                                "Texto para Colunas",
-                                false,
-                            )
-                            .clicked()
-                            {
-                                self.open_text_columns();
-                            }
-                            if ribbon_action_row(
-                                ui,
-                                true,
-                                Icon::RemoveDuplicates,
-                                "Remover Duplicatas",
-                                false,
-                            )
-                            .clicked()
-                            {
-                                self.open_duplicates_dialog(ctx);
-                            }
-                        },
-                    );
-                    if ribbon_tile(ui, true, Icon::Consolidate, "Consolidar", ACCENT).clicked() {
-                        self.open_consolidation();
+            ribbon_group(ui, "Ferramentas de Dados", 176., None, |ui| {
+                let height = if ui.ctx().content_rect().width() < 900. {
+                    14.
+                } else {
+                    16.
+                };
+                let spacing = ui.spacing_mut();
+                spacing.item_spacing.y = 1.;
+                spacing.interact_size.y = height;
+                spacing.button_padding.y = 0.;
+                for (icon, label) in [
+                    (Icon::Validation, "Validação de Dados"),
+                    (Icon::TextColumns, "Texto para Colunas"),
+                    (Icon::RemoveDuplicates, "Remover Duplicatas"),
+                    (Icon::Consolidate, "Consolidar"),
+                ] {
+                    if ribbon_action_row_at_height(ui, true, icon, label, false, height).clicked() {
+                        match icon {
+                            Icon::Validation => self.open_validation_setup(),
+                            Icon::TextColumns => self.open_text_columns(),
+                            Icon::RemoveDuplicates => self.open_duplicates_dialog(ctx),
+                            Icon::Consolidate => self.open_consolidation(),
+                            _ => unreachable!(),
+                        }
                     }
-                });
+                }
             });
         });
     }
