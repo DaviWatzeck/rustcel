@@ -1,5 +1,7 @@
 use super::egui;
-use rustcel::book::{Book, GridRange, Result, Scenario, ScenarioValue, parse_scenario_cells};
+use rustcel::book::{
+    Book, GridRange, Result, Scenario, ScenarioValue, parse_scenario_cells, parse_scenario_results,
+};
 
 pub(super) enum Change {
     Save(Option<usize>, Scenario),
@@ -370,7 +372,7 @@ impl Dialog {
                     );
                     ui.horizontal(|ui| {
                         if ui.button("Gerar resumo").clicked() {
-                            match parse_scenario_cells(results) {
+                            match parse_scenario_results(results) {
                                 Ok(cells) => action = Some(Action::Summary(cells)),
                                 Err(error) => self.error = Some(error),
                             }

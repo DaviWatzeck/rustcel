@@ -1,4 +1,4 @@
-use super::{Book, Result, TabStripView, clipboard::ScenarioReport};
+use super::{Book, GridRange, Result, TabStripView, clipboard::ScenarioReport};
 use ironcalc::base::{
     Model,
     types::{Color, SheetState},
@@ -26,7 +26,7 @@ enum TabChange {
     Duplicate(u32, String),
     RemoveDuplicate(u32),
     CreateScenarioSummary(Arc<ScenarioReport>),
-    RemoveScenarioSummary(u32, Arc<ScenarioReport>),
+    RemoveScenarioSummary(u32, Arc<ScenarioReport>, Vec<GridRange>),
 }
 
 pub struct TabEdit {
@@ -324,19 +324,30 @@ impl Book {
             }
             TabChange::CreateScenarioSummary(report) => {
                 let index = self.workbook.worksheets.len() as u32;
+                if !self.scenarios.contains_key(&report.source) {
+                    return Err("Os cenários de origem do resumo foram removidos.".into());
+                }
                 self.model.add_sheet(&report.name)?;
                 if let Err(error) = self.fill_scenario_report(index, &report) {
                     self.model.delete_sheet(index)?;
                     self.evaluate();
                     return Err(error);
                 }
-                TabChange::RemoveScenarioSummary(index, report)
+                let set = self
+                    .scenarios
+                    .get_mut(&report.source)
+                    .expect("scenario summary source");
+                let previous = mem::replace(&mut set.results, report.results.clone());
+                TabChange::RemoveScenarioSummary(index, report, previous)
             }
-            TabChange::RemoveScenarioSummary(index, report) => {
+            TabChange::RemoveScenarioSummary(index, report, previous) => {
                 if self.workbook.worksheet(index)?.name != report.name {
                     return Err("A aba de resumo mudou desde que foi criada.".into());
                 }
                 self.model.delete_sheet(index)?;
+                if let Some(set) = self.scenarios.get_mut(&report.source) {
+                    set.results = previous;
+                }
                 self.remap_tab_parts(|i| match i.cmp(&index) {
                     std::cmp::Ordering::Less => Some(i),
                     std::cmp::Ordering::Equal => None,

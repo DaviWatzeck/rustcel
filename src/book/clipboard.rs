@@ -40,7 +40,7 @@ pub use fill::FillDirection;
 pub use goal_seek::{GoalEstimate, GoalSeekPlan, GoalSeekRequest};
 pub use merging::{MergeAction, MergeEdit, MergeOutcome};
 pub(super) use scenarios::ScenarioReport;
-pub use scenarios::{ScenarioEdit, parse_scenario_cells};
+pub use scenarios::{ScenarioEdit, parse_scenario_cells, parse_scenario_results};
 use series::SeriesValue;
 pub use series::{DateUnit, SeriesKind, SeriesLayout, SeriesOptions};
 pub use text_columns::{TextColumnsPlan, TextSplit};

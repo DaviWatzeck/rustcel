@@ -39,12 +39,26 @@ impl ScenarioEdit {
 
 pub(crate) struct ScenarioReport {
     pub(crate) name: String,
+    pub(crate) source: u32,
+    pub(crate) results: Vec<GridRange>,
     values: Vec<(i32, i32, FormulaValue)>,
     columns: i32,
     labels: Vec<i32>,
 }
 
 pub fn parse_scenario_cells(text: &str) -> Result<Vec<(i32, i32)>> {
+    parse_references(text, MAX_SCENARIO_INPUTS, "Selecione até 32 células.")
+}
+
+pub fn parse_scenario_results(text: &str) -> Result<Vec<(i32, i32)>> {
+    parse_references(
+        text,
+        LAST_ROW as usize - 6,
+        "O resumo excede a altura da planilha.",
+    )
+}
+
+fn parse_references(text: &str, limit: usize, limit_message: &str) -> Result<Vec<(i32, i32)>> {
     let mut references = Vec::new();
     let mut unique = HashSet::new();
     for part in text
@@ -56,8 +70,8 @@ pub fn parse_scenario_cells(text: &str) -> Result<Vec<(i32, i32)>> {
         for row in range.top..=range.bottom {
             for column in range.left..=range.right {
                 if unique.insert((row, column)) {
-                    if references.len() == MAX_SCENARIO_INPUTS {
-                        return Err("Selecione até 32 células.".into());
+                    if references.len() == limit {
+                        return Err(limit_message.into());
                     }
                     references.push((row, column));
                 }
@@ -507,6 +521,11 @@ impl Book {
         };
         Ok(ScenarioReport {
             name,
+            source: sheet,
+            results: results
+                .iter()
+                .map(|&cell| GridRange::between(cell, cell))
+                .collect(),
             values,
             columns,
             labels,
@@ -646,6 +665,7 @@ mod tests {
             .unwrap();
         let mut edit = book.edit_scenario_summary(0, &[(4, 2)]).unwrap();
         assert_eq!(book.active_tab(), 1);
+        assert_eq!(book.scenario_result_references(0), "B4");
         assert_eq!(book.get_formatted_cell_value(1, 2, 3).unwrap(), "Receita");
         let values = (2..=4)
             .map(|col| book.get_cell_value_by_index(1, 7, col).unwrap())
@@ -664,6 +684,7 @@ mod tests {
         );
         edit.swap(&mut book).unwrap();
         assert_eq!(book.workbook.worksheets.len(), 1);
+        assert!(book.scenario_result_references(0).is_empty());
         assert_eq!(book.active_tab(), 0);
         edit.swap(&mut book).unwrap();
         assert_eq!(book.active_tab(), 1);
@@ -680,6 +701,7 @@ mod tests {
             [(2, 2), (3, 2), (7, 6)]
         );
         assert!(parse_scenario_cells("A1:A33").is_err());
+        assert_eq!(parse_scenario_results("A1:A33").unwrap().len(), 33);
         let mut book = sample();
         book.edit_scenario(0, None, scenario("Base", &[(2, 100.)]))
             .unwrap();

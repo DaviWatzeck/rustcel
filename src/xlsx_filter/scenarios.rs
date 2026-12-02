@@ -186,7 +186,7 @@ impl ScenarioSet {
             match reader.read_event().map_err(|error| error.to_string())? {
                 Event::Start(tag) => {
                     match (depth, tag.local_name().as_ref()) {
-                        (1, b"scenarios") => {
+                        (1, "scenarios") => {
                             let results = attr(&tag, "sqref")?.unwrap_or_default();
                             let mut ranges = Vec::new();
                             for reference in results.split_whitespace() {
@@ -202,7 +202,7 @@ impl ScenarioSet {
                                 ..Self::default()
                             });
                         }
-                        (2, b"scenario") if set.is_some() => {
+                        (2, "scenario") if set.is_some() => {
                             cells.clear();
                             entry = Some(Scenario {
                                 name: read_text(&tag, "name")?.ok_or("Cenário sem nome.")?,
@@ -213,7 +213,7 @@ impl ScenarioSet {
                                 user: read_text(&tag, "user")?,
                             });
                         }
-                        (3, b"inputCells") if let Some(scenario) = &mut entry => {
+                        (3, "inputCells") if let Some(scenario) = &mut entry => {
                             let cell = attr(&tag, "r")?
                                 .and_then(|text| coordinate(&text))
                                 .ok_or("Endereço de entrada de cenário inválido.")?;
@@ -248,7 +248,7 @@ impl ScenarioSet {
                 Event::End(tag) => {
                     depth = depth.saturating_sub(1);
                     match (depth, tag.local_name().as_ref()) {
-                        (2, b"scenario") if let Some(scenario) = entry.take() => {
+                        (2, "scenario") if let Some(scenario) = entry.take() => {
                             if scenario.inputs.is_empty() {
                                 return Err(
                                     "O cenário importado está sem células de entrada.".into()
@@ -259,7 +259,7 @@ impl ScenarioSet {
                                 .entries
                                 .push(scenario);
                         }
-                        (1, b"scenarios") if let Some(mut set) = set => {
+                        (1, "scenarios") if let Some(mut set) = set => {
                             set.current = set.current.filter(|&index| index < set.entries.len());
                             set.shown = set.shown.filter(|&index| index < set.entries.len());
                             return Ok(Some(set));
