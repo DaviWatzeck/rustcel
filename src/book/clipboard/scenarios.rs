@@ -692,6 +692,16 @@ mod tests {
             book.get_cell_value_by_index(1, 7, 4).unwrap(),
             CellValue::Number(50.)
         );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resumo.xlsx");
+        save(&book, &path).unwrap();
+        let (reopened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        assert_eq!(reopened.scenario_result_references(0), "B4");
+        assert_eq!(
+            reopened.get_cell_value_by_index(1, 7, 4).unwrap(),
+            CellValue::Number(50.)
+        );
     }
 
     #[test]

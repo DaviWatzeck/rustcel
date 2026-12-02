@@ -9931,7 +9931,7 @@ mod tests {
                 app,
                 &ctx,
                 vec![
-                    shortcut(Key::A, egui::Modifiers::CTRL),
+                    shortcut(Key::A, egui::Modifiers::COMMAND),
                     egui::Event::Text(text.into()),
                 ],
             );
