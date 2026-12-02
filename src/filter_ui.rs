@@ -1,5 +1,5 @@
 use super::{
-    ACCENT, ACCENT_BG, App, Finished, INK, SortDirection, SortKey, grid_style,
+    ACCENT, ACCENT_BG, App, Finished, INK, grid_style,
     workspace_ui::{CHROME_LINE, Icon as WorkspaceIcon, MUTED, paint_icon},
 };
 use eframe::egui::{self, Align, Key, Layout, Modifiers, RichText, ScrollArea, TextEdit};
@@ -8,7 +8,7 @@ use ironcalc::base::{
     expressions::utils::number_to_column,
 };
 use rustcel::{
-    book::{FilterColors, FilterTarget, GridRange},
+    book::{FilterColors, FilterTarget, GridRange, SortDirection, SortLevel, SortOrder},
     filter::{ColorFilterKind, DateGroup, FilterSelection, IconFilter},
     filter_picker::{FilterPicker, FilterPickerRow, MONTHS},
 };
@@ -688,11 +688,10 @@ impl App {
                         Ok(target) => self.apply_sort(
                             ctx,
                             target,
-                            SortKey {
+                            vec![SortLevel {
                                 column: cell.1,
-                                direction,
-                            },
-                            None,
+                                order: SortOrder::Value(direction),
+                            }],
                         ),
                         Err(error) => self.status = error,
                     }
