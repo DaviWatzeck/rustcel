@@ -591,10 +591,7 @@ mod tests {
             options
         );
         book.paste_text(0, (2, 6), ">=300").unwrap();
-        assert_eq!(
-            book.edit_reapply_filter_at(0, 5, 1).unwrap().0.unwrap().1,
-            [9]
-        );
+        assert_eq!(book.edit_reapply_filter(0, 5, 1).unwrap().0.unwrap().1, [9]);
         let (_, clear) = book.edit_clear_filter(0).unwrap();
         assert!(book.saved_view(0).is_none());
         assert!(!book.is_row_hidden(0, 8).unwrap());
@@ -626,7 +623,7 @@ mod tests {
         );
         assert_eq!(book.get_formatted_cell_value(0, 3, 11).unwrap(), "Bruna");
         assert!(!book.is_row_hidden(0, 8).unwrap());
-        edit.swap(&mut book).unwrap();
+        edit.swap(&mut book);
         assert_eq!(book.get_formatted_cell_value(0, 2, 11).unwrap(), "Anterior");
     }
 
