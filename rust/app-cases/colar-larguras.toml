@@ -1,0 +1,4 @@
+bin.name = "rustcel-case"
+args = ["paste-column-widths"]
+status.code = 0
+fs.sandbox = true

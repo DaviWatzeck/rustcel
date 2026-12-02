@@ -200,7 +200,7 @@ impl Book {
             return Err("Deixe pelo menos uma coluna visível.".into());
         }
         let mut default_width = None;
-        let cols = map_column_span(&worksheet.cols, first, last, |source, min, max| {
+        let cols = map_column_span(&worksheet.cols, first, last, |out, source, min, max| {
             let mut col = match source {
                 Some(column) => column.clone(),
                 None if hidden => Col {
@@ -213,13 +213,48 @@ impl Book {
                     style: None,
                     hidden,
                 },
-                None => return None,
+                None => return,
             };
             col.min = min;
             col.max = max;
             col.hidden = hidden;
-            Some(col)
+            out.push(col);
         });
+        let other = std::mem::replace(&mut worksheet.cols, cols);
+        Ok(Some(DimensionEdit::Column { sheet, other }))
+    }
+
+    pub(super) fn apply_column_widths(
+        &mut self,
+        sheet: u32,
+        first: i32,
+        last: i32,
+        widths: &[f64],
+    ) -> Result<Option<DimensionEdit>> {
+        if widths
+            .iter()
+            .any(|&width| !width.is_finite() || !(0. ..=255.).contains(&width))
+        {
+            return Err("Uma das larguras copiadas está fora do intervalo permitido.".into());
+        }
+        let worksheet = self.workbook.worksheet_mut(sheet)?;
+        let width_at = |column| widths[(column - first) as usize % widths.len()];
+        let cols = map_column_span(&worksheet.cols, first, last, |out, original, min, max| {
+            let mut start = min;
+            let mut width = width_at(min);
+            for column in min + 1..=max {
+                let next = width_at(column);
+                if next != width {
+                    out.push(resized_column(original, start, column - 1, width));
+                    start = column;
+                    width = next;
+                }
+            }
+            out.push(resized_column(original, start, max, width));
+        });
+        if cols == worksheet.cols {
+            return Ok(None);
+        }
         let other = std::mem::replace(&mut worksheet.cols, cols);
         Ok(Some(DimensionEdit::Column { sheet, other }))
     }
@@ -307,23 +342,27 @@ impl Book {
 }
 
 fn resized_columns(columns: &[Col], first: i32, last: i32, width: f64) -> Vec<Col> {
-    map_column_span(columns, first, last, |column, min, max| {
-        Some(Col {
-            min,
-            max,
-            width,
-            custom_width: true,
-            style: column.and_then(|column| column.style),
-            hidden: column.is_some_and(|column| column.hidden),
-        })
+    map_column_span(columns, first, last, |out, column, min, max| {
+        out.push(resized_column(column, min, max, width));
     })
+}
+
+fn resized_column(column: Option<&Col>, min: i32, max: i32, width: f64) -> Col {
+    Col {
+        min,
+        max,
+        width,
+        custom_width: true,
+        style: column.and_then(|column| column.style),
+        hidden: column.is_some_and(|column| column.hidden),
+    }
 }
 
 fn map_column_span(
     columns: &[Col],
     first: i32,
     last: i32,
-    mut map: impl FnMut(Option<&Col>, i32, i32) -> Option<Col>,
+    mut map: impl FnMut(&mut Vec<Col>, Option<&Col>, i32, i32),
 ) -> Vec<Col> {
     let start = columns.partition_point(|column| column.max < first);
     let end = columns.partition_point(|column| column.min <= last);
@@ -340,9 +379,9 @@ fn map_column_span(
             });
         }
         if next < min {
-            result.extend(map(None, next, min - 1));
+            map(&mut result, None, next, min - 1);
         }
-        result.extend(map(Some(column), min, max));
+        map(&mut result, Some(column), min, max);
         next = max + 1;
         if column.max > last {
             result.push(Col {
@@ -352,7 +391,7 @@ fn map_column_span(
         }
     }
     if next <= last {
-        result.extend(map(None, next, last));
+        map(&mut result, None, next, last);
     }
     result.extend_from_slice(&columns[end..]);
     result
@@ -361,7 +400,103 @@ fn map_column_span(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::{blank, open, save};
+    use crate::book::{GridRange, blank, open, save};
+
+    #[test]
+    fn pasting_column_widths_repeats_patterns_and_preserves_other_dimensions() {
+        let mut book = blank();
+        book.add_sheet("Destino").unwrap();
+        book.set_dimension_range(0, Dimension::Column(1), 1, 19.25)
+            .unwrap();
+        book.set_dimension_range(0, Dimension::Column(2), 2, 15.5)
+            .unwrap();
+        book.edit_columns_hidden(0, 2, 2, true).unwrap();
+        let source = book
+            .copy_grid(0, GridRange::between((1, 1), (1, 2)))
+            .unwrap();
+        book.set_dimension_range(0, Dimension::Column(1), 1, 25.)
+            .unwrap();
+
+        book.set_dimension_range(1, Dimension::Column(4), 9, 12.)
+            .unwrap();
+        book.set_dimension_range(1, Dimension::Row(4), 4, 27.)
+            .unwrap();
+        book.edit_columns_hidden(1, 6, 6, true).unwrap();
+        book.workbook
+            .worksheet_mut(1)
+            .unwrap()
+            .set_column_style(5, 0)
+            .unwrap();
+        book.set_user_input(1, 4, 5, "=2+3".into()).unwrap();
+        book.evaluate();
+        let before = book.workbook.worksheet(1).unwrap();
+        let original_cols = before.cols.clone();
+        let rows = before.rows.clone();
+        let target = GridRange::between((4, 5), (4, 8));
+        let mut edit = book
+            .paste_column_widths(1, target, &source)
+            .unwrap()
+            .unwrap();
+
+        let check = |book: &Book| {
+            let tab = book.workbook.worksheet(1).unwrap();
+            let widths = [4, 5, 6, 7, 8, 9]
+                .map(|col| tab.get_actual_column_width(col).unwrap() / COLUMN_WIDTH_FACTOR);
+            assert_eq!(widths, [12., 19.25, 15.5, 19.25, 15.5, 12.]);
+            assert!(tab.is_column_hidden(6).unwrap());
+            assert!(!tab.is_column_hidden(8).unwrap());
+            assert_eq!(tab.get_column_style(5).unwrap(), Some(0));
+            assert_eq!(tab.rows, rows);
+            assert_eq!(
+                book.get_cell_formula(1, 4, 5).unwrap().as_deref(),
+                Some("=2+3")
+            );
+        };
+        check(&book);
+        assert!(
+            book.paste_column_widths(1, target, &source)
+                .unwrap()
+                .is_none()
+        );
+        edit.swap(&mut book).unwrap();
+        assert_eq!(book.workbook.worksheet(1).unwrap().cols, original_cols);
+        edit.swap(&mut book).unwrap();
+        check(&book);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("larguras-coladas.xlsx");
+        save(&book, &path).unwrap();
+        let (reopened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        check(&reopened);
+    }
+
+    #[test]
+    fn pasting_visible_column_widths_skips_hidden_columns_and_checks_sheet_bounds() {
+        let mut book = blank();
+        book.set_dimension_range(0, Dimension::Column(1), 1, 16.)
+            .unwrap();
+        book.set_dimension_range(0, Dimension::Column(2), 2, 31.)
+            .unwrap();
+        book.set_dimension_range(0, Dimension::Column(3), 3, 22.)
+            .unwrap();
+        book.edit_columns_hidden(0, 2, 2, true).unwrap();
+        let source = book
+            .copy_visible_grid(0, GridRange::between((1, 1), (1, 3)))
+            .unwrap();
+        let original = book.workbook.worksheet(0).unwrap().cols.clone();
+        let last = GridRange::between((1, LAST_COLUMN), (1, LAST_COLUMN));
+        assert!(book.paste_column_widths(0, last, &source).is_err());
+        assert_eq!(book.workbook.worksheet(0).unwrap().cols, original);
+
+        let anchor = GridRange::between((1, 5), (1, 5));
+        book.paste_column_widths(0, anchor, &source)
+            .unwrap()
+            .unwrap();
+        let tab = book.workbook.worksheet(0).unwrap();
+        assert_eq!(tab.get_column_width(5).unwrap(), 16. * COLUMN_WIDTH_FACTOR);
+        assert_eq!(tab.get_column_width(6).unwrap(), 22. * COLUMN_WIDTH_FACTOR);
+    }
 
     #[test]
     fn resizes_selected_intervals_preserving_hidden_and_adjacent_dimensions() {

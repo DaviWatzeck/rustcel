@@ -108,6 +108,7 @@ enum Finished {
     Conditional(Book, book::Result<Option<ConditionalEdit>>, &'static str),
     Merged(Book, book::Result<MergeOutcome>, GridRange, MergeAction),
     ColumnFitted(Book, i32, book::Result<Option<f32>>),
+    ColumnWidthsPasted(Book, book::Result<Option<DimensionEdit>>),
     RowVisibility(Book, book::Result<Option<RowVisibilityEdit>>, i32, bool),
     Found(Book, book::Result<Vec<SearchAddress>>, SearchIntent),
     Replaced(Book, book::Result<SearchEdit>),
@@ -392,6 +393,7 @@ enum PasteChoice {
     Values,
     Formats,
     Validation,
+    ColumnWidths,
     Link,
 }
 
@@ -1357,6 +1359,18 @@ impl App {
                         }
                     }
                     Err(err) => self.status = err,
+                }
+            }
+            Finished::ColumnWidthsPasted(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(Some(edit)) => {
+                        self.history.record(Some(SheetEdit::Dimension(edit)));
+                        self.load_active();
+                        self.status = "Larguras coladas · Ctrl+Z para desfazer".into();
+                    }
+                    Ok(None) => self.status = "As larguras já estão aplicadas.".into(),
+                    Err(error) => self.status = error,
                 }
             }
             Finished::ColumnFitted(model, column, result) => {
@@ -2447,6 +2461,8 @@ impl App {
                 *choice = PasteChoice::Formats;
             } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::N)) {
                 *choice = PasteChoice::Validation;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::W)) {
+                *choice = PasteChoice::ColumnWidths;
             }
             ui.radio_value(choice, PasteChoice::All, "Tudo");
             ui.radio_value(choice, PasteChoice::Formulas, "Fórmulas")
@@ -2457,6 +2473,8 @@ impl App {
                 .on_hover_text("Aplicar a formatação de origem às células selecionadas · T");
             ui.radio_value(choice, PasteChoice::Validation, "Validação")
                 .on_hover_text("Colar as regras de lista suspensa · N");
+            ui.radio_value(choice, PasteChoice::ColumnWidths, "Larguras de coluna")
+                .on_hover_text("Colar somente as larguras das colunas · W");
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let apply =
@@ -2508,6 +2526,10 @@ impl App {
                 PasteSource::Cells(block, PasteChoice::Validation) => {
                     let result = model.paste_validation(sheet, range, &block);
                     return Finished::ValidationPasted(model, result);
+                }
+                PasteSource::Cells(block, PasteChoice::ColumnWidths) => {
+                    let result = model.paste_column_widths(sheet, range, &block);
+                    return Finished::ColumnWidthsPasted(model, result);
                 }
                 PasteSource::Cells(block, PasteChoice::Link) => {
                     (model.paste_link(sheet, origin, &block), "Vínculos colados")
@@ -9496,6 +9518,43 @@ mod tests {
     }
 
     #[test]
+    fn paste_column_widths_updates_the_grid_and_preserves_the_selection() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        book.set_column_width(0, 4, 72.).unwrap();
+        book.set_column_width(0, 5, 90.).unwrap();
+        book.set_column_width(0, 2, 162.).unwrap();
+        book.set_user_input(0, 5, 4, "=2+3".into()).unwrap();
+        let copy = book
+            .copy_grid(0, GridRange::between((1, 2), (1, 2)))
+            .unwrap();
+        app.load(book, "Larguras".into());
+        app.go_to("D5:E7").unwrap();
+        let selection = app.selection();
+        let widths = |app: &App| {
+            let worksheet = app.model.as_ref().unwrap().workbook.worksheet(0).unwrap();
+            [4, 5].map(|column| grid_column_width(worksheet, column))
+        };
+        assert_eq!(widths(&app), [72., 90.]);
+        app.start_paste(
+            &ctx,
+            PasteSource::Cells(Arc::new(copy), PasteChoice::ColumnWidths),
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(widths(&app), [162., 162.]);
+        assert_eq!(app.selection(), selection);
+        assert_eq!(app.input, "=2+3");
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(widths(&app), [72., 90.]);
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(widths(&app), [162., 162.]);
+    }
+
+    #[test]
     fn paste_special_shortcuts_select_modes_and_escape_keeps_the_selection() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
@@ -9533,6 +9592,13 @@ mod tests {
         assert!(visible_label(&dialog, "Validação").is_some());
         assert!(visible_label(&dialog, "Colar vínculo").is_some());
         assert!(app.paste_special == Some(PasteChoice::Validation));
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::W, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Larguras de coluna").is_some());
+        assert!(app.paste_special == Some(PasteChoice::ColumnWidths));
         frame(
             &mut app,
             &ctx,

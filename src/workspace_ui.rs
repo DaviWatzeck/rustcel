@@ -2616,6 +2616,10 @@ impl App {
                             self.paste_copied_cells(ctx, super::PasteChoice::Validation);
                             ui.close();
                         }
+                        if ui.button("Colar larguras de coluna").clicked() {
+                            self.paste_copied_cells(ctx, super::PasteChoice::ColumnWidths);
+                            ui.close();
+                        }
                         if ui.button("Colar vínculo").clicked() {
                             self.paste_copied_cells(ctx, super::PasteChoice::Link);
                             ui.close();

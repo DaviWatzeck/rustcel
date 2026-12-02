@@ -4,6 +4,7 @@ use super::{
 };
 use crate::xlsx_filter::DataValidations;
 use ironcalc::base::{
+    COLUMN_WIDTH_FACTOR,
     expressions::{
         parser::{Node, stringify::to_localized_string},
         types::CellReferenceRC,
@@ -252,6 +253,7 @@ pub struct ClipboardBlock {
     source_sheet_id: u32,
     source_rows: Vec<i32>,
     source_columns: Vec<i32>,
+    source_widths: Vec<f64>,
     contains_arrays: bool,
     validations: Option<DataValidations>,
 }
@@ -494,6 +496,14 @@ impl Book {
         if columns.is_empty() {
             return Err("A seleção não contém células visíveis.".into());
         }
+        let source_widths = columns
+            .iter()
+            .map(|&column| {
+                worksheet
+                    .get_actual_column_width(column)
+                    .map(|width| width / COLUMN_WIDTH_FACTOR)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let styles = GridStyles::new(worksheet, range, columns.iter().copied())?;
         let hidden: HashSet<_> = worksheet
             .rows
@@ -537,6 +547,7 @@ impl Book {
             source_sheet_id: worksheet.sheet_id,
             source_rows: copied_rows,
             source_columns: columns,
+            source_widths,
             contains_arrays,
             validations,
         })
@@ -649,6 +660,24 @@ impl Book {
             single,
         );
         Ok((ListValidationEdit::apply(self, sheet, next), destination))
+    }
+
+    pub fn paste_column_widths(
+        &mut self,
+        sheet: u32,
+        selection: GridRange,
+        data: &ClipboardBlock,
+    ) -> Result<Option<super::DimensionEdit>> {
+        selection.validate()?;
+        let widths = &data.source_widths;
+        let selected = (selection.right - selection.left + 1) as usize;
+        let count = if selected.is_multiple_of(widths.len()) {
+            selected
+        } else {
+            widths.len()
+        };
+        let range = GridRange::for_block((selection.top, selection.left), 1, count)?;
+        self.apply_column_widths(sheet, range.left, range.right, widths)
     }
 
     pub fn paste_link(

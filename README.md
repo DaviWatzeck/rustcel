@@ -30,6 +30,10 @@ Copie as células e use **Página Inicial → Colar → Colar validação** ou *
 
 Copie as células e use **Página Inicial → Colar → Colar vínculo** ou selecione **Colar vínculo** no diálogo **Colar especial**. O destino recebe fórmulas com referências absolutas à origem e acompanha alterações nos valores. Os vínculos podem apontar para outras abas da mesma pasta de trabalho. O destino mantém a formatação e as listas de validação. Use **Ctrl+Z** para desfazer.
 
+## Colar larguras de coluna
+
+Copie células que abrangem as colunas de origem, selecione o destino e use **Página Inicial → Colar → Colar larguras de coluna** ou **Ctrl+Alt+V → W → Enter**. Uma seleção de destino com largura múltipla do bloco copiado repete a sequência. O comando preserva valores, fórmulas e estilos das células. As larguras são gravadas no XLSX e podem ser desfeitas com **Ctrl+Z**.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

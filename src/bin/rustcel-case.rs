@@ -467,6 +467,53 @@ fn replay_paste_link() -> book::Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct WidthPasteCase {
+    source_pixels: [f64; 2],
+    destination_pixels: f64,
+}
+
+fn replay_paste_column_widths() -> book::Result<()> {
+    let case: WidthPasteCase =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.add_sheet("Destino")?;
+    for (column, width) in (1..=2).zip(case.source_pixels) {
+        book.set_column_width(0, column, width)?;
+    }
+    for column in 4..=7 {
+        book.set_column_width(1, column, case.destination_pixels)?;
+    }
+    book.set_user_input(1, 3, 4, "=2+3".into())?;
+    book.evaluate();
+    let copy = book.copy_grid(0, GridRange::between((1, 1), (1, 2)))?;
+    let widths = |book: &book::Book| {
+        (4..=7)
+            .map(|col| book.get_column_width(1, col))
+            .collect::<book::Result<Vec<_>>>()
+    };
+    let before = widths(&book)?;
+    let target = GridRange::between((3, 4), (3, 7));
+    let mut edit = book
+        .paste_column_widths(1, target, &copy)?
+        .ok_or("Larguras de teste inalteradas.")?;
+    let pasted = widths(&book)?;
+    edit.swap(&mut book)?;
+    let restored = widths(&book)? == before;
+    edit.swap(&mut book)?;
+    let formula = book.get_cell_formula(1, 3, 4)?;
+    let undo_redo = restored && widths(&book)? == pasted;
+    println!(
+        "{}",
+        json!({
+            "formula": formula,
+            "undo_redo": undo_redo,
+            "widths_px": pasted,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1196,6 +1243,7 @@ fn run() -> book::Result<()> {
         Some("paste-formats") => return replay_paste_formats(),
         Some("paste-validation") => return replay_paste_validation(),
         Some("paste-link") => return replay_paste_link(),
+        Some("paste-column-widths") => return replay_paste_column_widths(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {
