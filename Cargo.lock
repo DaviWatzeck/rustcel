@@ -2013,7 +2013,7 @@ dependencies = [
 
 [[package]]
 name = "rustcel"
-version = "3.24.0"
+version = "3.25.0"
 dependencies = [
  "arboard",
  "chrono",
