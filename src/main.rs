@@ -17,7 +17,8 @@ mod validation_ui;
 mod workspace_ui;
 
 use cell_editor::{
-    AfterEdit, CellEditor, EditorCommand, EditorOrigin, EditorStart, SelectedReference,
+    AfterEdit, CellEditor, EditorCommand, EditorOrigin, EditorSelection, EditorStart,
+    SelectedReference,
 };
 use conditional_ui::{ConditionalAction, ConditionalDialog};
 use eframe::egui::{
@@ -132,6 +133,7 @@ enum Finished {
         book::Result<(BlockEdit, Option<GridRange>)>,
         &'static str,
     ),
+    SelectionEntry(Book, book::Result<ValueEntry>, CellEditor),
     History(
         Book,
         HistoryEntry,
@@ -1469,21 +1471,32 @@ impl App {
             Finished::BlockEdited(model, result, action) => {
                 self.model = Some(model);
                 match result {
-                    Ok((edit, range)) if !edit.is_empty() => {
-                        self.status =
-                            format!("{action} · {} células · Ctrl+Z para desfazer", edit.len());
-                        if edit.changed_table_view() {
-                            self.filter = self.model.as_ref().unwrap().saved_view(self.sheet);
-                        }
-                        self.history.record(Some(SheetEdit::Cells(edit)));
-                        if let Some(range) = range {
-                            self.select_cell((range.top, range.left), false);
-                            self.select_cell((range.bottom, range.right), true);
-                        }
-                        self.load_active();
+                    Ok((edit, range)) => self.finish_block_edit(edit, range, action),
+                    Err(error) => self.status = error,
+                }
+            }
+            Finished::SelectionEntry(model, result, mut editor) => {
+                self.model = Some(model);
+                match result {
+                    Ok(ValueEntry::Applied(Some(edit))) => {
+                        self.finish_block_edit(edit, None, "Seleção preenchida")
                     }
-                    Ok(_) => self.status = "Nenhuma célula foi alterada.".into(),
-                    Err(err) => self.status = err,
+                    Ok(ValueEntry::Applied(None) | ValueEntry::Unchanged) => {
+                        self.status = "Nenhuma célula foi alterada.".into();
+                    }
+                    Ok(ValueEntry::Confirm(confirmation)) => {
+                        self.validation_confirmation = Some(PendingValidation {
+                            confirmation,
+                            inline: None,
+                            transition: None,
+                        });
+                    }
+                    Err(error) => {
+                        self.status = error.clone();
+                        editor.error = Some(error);
+                        self.cell_editor = Some(editor);
+                        ctx.memory_mut(|memory| memory.request_focus(CellEditor::id()));
+                    }
                 }
             }
             Finished::Deleted(model, result, count, started) => {
@@ -3183,7 +3196,18 @@ impl App {
             sheet: self.sheet,
             cell: self.active,
         };
-        self.cell_editor = Some(CellEditor::new(origin, self.input.clone(), start));
+        let selection = (!self.single_selection()).then(|| EditorSelection {
+            range: self.selection(),
+            areas: self.selection_areas.clone(),
+            anchor: self.selection_anchor,
+            end: self.selection_end,
+        });
+        self.cell_editor = Some(CellEditor::new(
+            origin,
+            self.input.clone(),
+            start,
+            selection,
+        ));
         self.reveal_cell(self.active);
         self.status = "Editando célula · Enter para confirmar · Esc para cancelar".into();
         ctx.request_repaint();
@@ -3287,6 +3311,12 @@ impl App {
         let Some(mut editor) = self.cell_editor.take() else {
             return;
         };
+        let command = match command {
+            EditorCommand::FillSelection if editor.selection.is_none() => {
+                EditorCommand::Commit(AfterEdit::Stay)
+            }
+            command => command,
+        };
         ctx.memory_mut(|memory| memory.surrender_focus(CellEditor::id()));
         if self.sheet != editor.origin.sheet {
             self.tab_request(ctx, TabRequest::Select(editor.origin.sheet));
@@ -3312,9 +3342,62 @@ impl App {
                     ctx.memory_mut(|memory| memory.request_focus(CellEditor::id()));
                 }
             }
+            EditorCommand::FillSelection => {
+                self.enter_selection(ctx, editor);
+            }
             EditorCommand::Point { .. } | EditorCommand::CycleReference => unreachable!(),
         }
         ctx.request_repaint();
+    }
+
+    fn enter_selection(&mut self, ctx: &egui::Context, editor: CellEditor) {
+        let Some(selection) = editor.selection.as_ref() else {
+            return;
+        };
+        if !self.limitations.is_empty() {
+            return;
+        }
+        self.active = editor.origin.cell;
+        self.selection_anchor = selection.anchor;
+        self.selection_end = selection.end;
+        self.selection_areas = selection.areas.clone();
+        self.selection_summary = None;
+        self.reveal_cell(self.active);
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        self.start(ctx.clone(), "Preenchendo seleção…", move || {
+            use book::CellScope;
+            let selection = editor.selection.as_ref().expect("selection snapshot");
+            let scope = selection
+                .areas
+                .as_deref()
+                .map_or(CellScope::Range(selection.range), CellScope::Areas);
+            let result = model.prepare_selection_entry(
+                editor.origin.sheet,
+                editor.origin.cell,
+                scope,
+                &editor.draft,
+            );
+            Finished::SelectionEntry(model, result, editor)
+        });
+    }
+
+    fn finish_block_edit(&mut self, edit: BlockEdit, range: Option<GridRange>, action: &str) {
+        if edit.is_empty() {
+            self.status = "Nenhuma célula foi alterada.".into();
+            return;
+        }
+        self.status = format!("{action} · {} células · Ctrl+Z para desfazer", edit.len());
+        if edit.changed_table_view() {
+            self.filter = self.model.as_ref().unwrap().saved_view(self.sheet);
+        }
+        self.history.record(Some(SheetEdit::Cells(edit)));
+        if let Some(range) = range {
+            self.select_cell((range.top, range.left), false);
+            self.select_cell((range.bottom, range.right), true);
+        }
+        self.load_active();
     }
 
     fn after_cell_edit(&mut self, after: AfterEdit) {
@@ -3338,11 +3421,12 @@ impl App {
                 self.filter = book.saved_view(self.sheet);
             }
             self.status = if edit.resized_table() {
-                "Tabela ampliada · Ctrl+Z para desfazer"
+                "Tabela ampliada · Ctrl+Z para desfazer".into()
+            } else if edit.len() > 1 {
+                format!("{} células atualizadas · Ctrl+Z para desfazer", edit.len())
             } else {
-                "Célula atualizada · Ctrl+Z para desfazer"
-            }
-            .into();
+                "Célula atualizada · Ctrl+Z para desfazer".into()
+            };
         } else {
             self.status = "Célula atualizada.".into();
         }
@@ -10799,6 +10883,79 @@ mod tests {
         let model = app.model.as_ref().unwrap();
         assert_eq!(ids(model, 6), ["1", "2", "3", "4", "5"]);
         assert_eq!(model.saved_view_at(0, 1, 2).unwrap().1, [2, 4, 6]);
+    }
+
+    #[test]
+    fn ctrl_enter_fills_separate_blanks_and_keeps_the_selection_for_undo() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(0, (1, 1), "Rótulo\t\nRótulo\tManter\nRótulo\t\nRótulo\t")
+            .unwrap();
+        let blanks = model
+            .select_blank_cells(
+                0,
+                book::CellScope::Range(GridRange::between((1, 2), (4, 2))),
+            )
+            .unwrap();
+        app.load(model, "Preenchimento".into());
+        app.select_areas(blanks, false);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("Novo".into())]);
+        assert_eq!(app.cell_editor.as_ref().unwrap().draft, "Novo");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Enter, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        let values = |model: &Book| {
+            (1..=4)
+                .map(|row| model.get_formatted_cell_value(0, row, 2).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            values(app.model.as_ref().unwrap()),
+            ["Novo", "Manter", "Novo", "Novo"]
+        );
+        assert_eq!(app.active, (1, 2));
+        assert_eq!(app.selection_areas.as_ref().unwrap().count(), 3);
+        assert_eq!(app.history.undo.len(), 1);
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Z, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(values(app.model.as_ref().unwrap()), ["", "Manter", "", ""]);
+    }
+
+    #[test]
+    fn ctrl_enter_uses_the_original_selection_after_pointing_to_another_sheet() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.add_sheet("Outra").unwrap();
+        model.paste_text(1, (1, 1), "7\n9").unwrap();
+        app.load(model, "Outras abas".into());
+        app.select_cell((1, 2), false);
+        app.select_cell((2, 2), true);
+        app.begin_cell_editor(&ctx, EditorStart::Typed("=".into()));
+        app.tab_request(&ctx, TabRequest::Select(1));
+        assert!(app.point_to_range(&ctx, (1, 1), (1, 1)));
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Enter, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet, 0);
+        assert_eq!(app.selection(), GridRange::between((1, 2), (2, 2)));
+        let model = app.model.as_ref().unwrap();
+        assert_eq!(model.get_formatted_cell_value(0, 1, 2).unwrap(), "7");
+        assert_eq!(model.get_formatted_cell_value(0, 2, 2).unwrap(), "9");
+        assert_eq!(model.get_formatted_cell_value(1, 2, 1).unwrap(), "9");
     }
 
     #[test]

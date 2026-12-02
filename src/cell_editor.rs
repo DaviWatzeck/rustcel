@@ -1,7 +1,7 @@
 use eframe::egui::{self, Event, Key, Pos2, Rect, TextEdit, Ui, UiBuilder, Vec2};
 use ironcalc::base::expressions::utils::{number_to_column, quote_name};
-use rustcel::book::GridRange;
-use std::ops::Range;
+use rustcel::book::{CellAreas, GridRange};
+use std::{ops::Range, sync::Arc};
 
 #[derive(Clone, Copy)]
 pub(crate) enum AfterEdit {
@@ -14,6 +14,7 @@ pub(crate) enum AfterEdit {
 pub(crate) enum EditorCommand {
     Cancel,
     Commit(AfterEdit),
+    FillSelection,
     Point {
         rows: i32,
         columns: i32,
@@ -38,6 +39,14 @@ pub(crate) struct EditorOrigin {
     pub(crate) cell: (i32, i32),
 }
 
+#[derive(Clone)]
+pub(crate) struct EditorSelection {
+    pub range: GridRange,
+    pub areas: Option<Arc<CellAreas>>,
+    pub anchor: Option<(i32, i32)>,
+    pub end: (i32, i32),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct SelectedReference {
     pub(crate) sheet: u32,
@@ -59,6 +68,7 @@ struct FormulaReference {
 
 pub(crate) struct CellEditor {
     pub(crate) origin: EditorOrigin,
+    pub(crate) selection: Option<EditorSelection>,
     pub(crate) original: String,
     pub(crate) draft: String,
     pub(crate) error: Option<String>,
@@ -127,7 +137,12 @@ pub(crate) fn formula_field(
 }
 
 impl CellEditor {
-    pub(crate) fn new(origin: EditorOrigin, original: String, start: EditorStart) -> Self {
+    pub(crate) fn new(
+        origin: EditorOrigin,
+        original: String,
+        start: EditorStart,
+        selection: Option<EditorSelection>,
+    ) -> Self {
         let (draft, caret, entering) = match start {
             EditorStart::Typed(text) => (text, InitialCaret::End, true),
             EditorStart::Existing(point) => (
@@ -138,6 +153,7 @@ impl CellEditor {
         };
         Self {
             origin,
+            selection,
             original,
             draft,
             error: None,
@@ -411,6 +427,9 @@ impl CellEditor {
                             }
                             Key::F4 if plain && !modifiers.shift && self.reference.is_some() => {
                                 EditorCommand::CycleReference
+                            }
+                            Key::Enter if modifiers.ctrl && !modifiers.shift && !modifiers.alt => {
+                                EditorCommand::FillSelection
                             }
                             Key::Enter if !modifiers.alt => EditorCommand::Commit(if plain {
                                 AfterEdit::Step(direction, 0)

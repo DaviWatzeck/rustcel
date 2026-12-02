@@ -2834,22 +2834,12 @@ impl<'a> Model<'a> {
         formula: &str,
         style: i32,
     ) -> Result<i32, String> {
-        let worksheet = self.workbook.worksheet_mut(sheet)?;
         let cell_reference = CellReferenceRC {
-            sheet: worksheet.get_name(),
+            sheet: self.workbook.worksheet(sheet)?.get_name(),
             row,
             column,
         };
-        let mut parsed_formula = self.parser.parse(formula, &cell_reference);
-        // If the formula fails to parse try adding a parenthesis
-        // SUM(A1:A3  => SUM(A1:A3)
-        if let Node::ParseErrorKind { .. } = parsed_formula {
-            let new_parsed_formula = self.parser.parse(&format!("{formula})"), &cell_reference);
-            match new_parsed_formula {
-                Node::ParseErrorKind { .. } => {}
-                _ => parsed_formula = new_parsed_formula,
-            }
-        }
+        let parsed_formula = self.parse_cell_formula(formula, &cell_reference);
         let static_result = run_static_analysis_on_node(&parsed_formula);
         let is_dynamic = !matches!(static_result, StaticResult::Scalar);
 
@@ -2861,6 +2851,43 @@ impl<'a> Model<'a> {
             worksheet.set_cell_with_formula(row, column, formula_index, style)?;
         }
         Ok(formula_index)
+    }
+
+    /// Parses a typed formula relative to its cell. Non-formula input returns `None`.
+    pub fn parse_user_input_formula(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        input: &str,
+    ) -> Result<Option<Node>, String> {
+        let Some(formula) = self.formula_without_prefix(input) else {
+            return Ok(None);
+        };
+        let context = CellReferenceRC {
+            sheet: self.workbook.worksheet(sheet)?.get_name(),
+            row,
+            column,
+        };
+        let node = self.parse_cell_formula(formula, &context);
+        if matches!(node, Node::ParseErrorKind { .. }) {
+            return Err("Invalid formula.".into());
+        }
+        Ok(Some(node))
+    }
+
+    fn parse_cell_formula(&mut self, formula: &str, context: &CellReferenceRC) -> Node {
+        let mut parsed_formula = self.parser.parse(formula, context);
+        // If the formula fails to parse try adding a parenthesis
+        // SUM(A1:A3  => SUM(A1:A3)
+        if let Node::ParseErrorKind { .. } = parsed_formula {
+            let new_parsed_formula = self.parser.parse(&format!("{formula})"), context);
+            match new_parsed_formula {
+                Node::ParseErrorKind { .. } => {}
+                _ => parsed_formula = new_parsed_formula,
+            }
+        }
+        parsed_formula
     }
 
     /// Registers a parsed formula and returns its index for assigning it to

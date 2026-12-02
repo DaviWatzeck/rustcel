@@ -966,6 +966,30 @@ fn replay_special_differences() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_ctrl_enter() -> book::Result<()> {
+    let grid: String =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (1, 1), &grid)?;
+    let range = GridRange::between((1, 2), (4, 2));
+    let blanks = book.select_blank_cells(0, CellScope::Range(range))?;
+    let book::ValueEntry::Applied(Some(mut edit)) =
+        book.prepare_selection_entry(0, (1, 2), CellScope::Areas(&blanks), "=A1+$D$1")?
+    else {
+        return Err("Entrada em bloco ausente.".into());
+    };
+    let column = |book: &book::Book| (1..=4).map(|row| cell(book, 0, row, 2)).collect::<Vec<_>>();
+    let filled = column(&book);
+    let formula_last = book.get_localized_cell_content(0, 4, 2)?;
+    let count = edit.len();
+    edit.swap(&mut book);
+    println!(
+        "{}",
+        json!({"cells":count,"filled":filled,"formula_last":formula_last,"undo":column(&book)})
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1706,6 +1730,7 @@ fn run() -> book::Result<()> {
         Some("visible-special-cells") => return replay_visible_special_cells(),
         Some("blank-special-cells") => return replay_blank_special_cells(),
         Some("special-differences") => return replay_special_differences(),
+        Some("ctrl-enter") => return replay_ctrl_enter(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

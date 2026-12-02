@@ -164,6 +164,28 @@ pub struct ValidationConfirmation {
 }
 
 impl ValidationConfirmation {
+    pub(super) fn from_rejected_rule(rule: &ListRule, edit: BlockEdit) -> Result<ValueEntry> {
+        let title = rule
+            .property("errorTitle")
+            .filter(|text| !text.is_empty())
+            .unwrap_or("Valor fora da lista")
+            .to_owned();
+        let message = rule
+            .property("error")
+            .filter(|text| !text.is_empty())
+            .unwrap_or("Escolha um valor da lista de validação.")
+            .to_owned();
+        match rule.property("errorStyle") {
+            Some("warning" | "information") => Ok(ValueEntry::Confirm(Self {
+                title,
+                message,
+                warning: rule.property("errorStyle") == Some("warning"),
+                edit,
+            })),
+            _ => Err(format!("{title} · {message}")),
+        }
+    }
+
     pub fn accept(mut self, book: &mut Book) -> BlockEdit {
         self.edit.swap_states(book);
         self.edit

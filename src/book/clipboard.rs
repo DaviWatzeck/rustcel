@@ -22,6 +22,7 @@ use std::{
 
 mod append;
 mod arithmetic;
+mod entry;
 mod fill;
 mod merging;
 mod text_columns;
@@ -615,25 +616,7 @@ impl Book {
         if formula {
             self.evaluate();
         }
-        let title = rule
-            .property("errorTitle")
-            .filter(|text| !text.is_empty())
-            .unwrap_or("Valor fora da lista")
-            .to_owned();
-        let message = rule
-            .property("error")
-            .filter(|text| !text.is_empty())
-            .unwrap_or("Escolha um valor da lista de validação.")
-            .to_owned();
-        match rule.property("errorStyle") {
-            Some("warning" | "information") => Ok(ValueEntry::Confirm(ValidationConfirmation {
-                title,
-                message,
-                warning: rule.property("errorStyle") == Some("warning"),
-                edit,
-            })),
-            _ => Err(format!("{title} · {message}")),
-        }
+        ValidationConfirmation::from_rejected_rule(&rule, edit)
     }
 
     pub fn copy_grid(&self, sheet: u32, range: GridRange) -> Result<ClipboardBlock> {
@@ -1307,7 +1290,7 @@ impl Book {
         }) {
             return Err("Inclua toda a célula mesclada para limpar seu conteúdo.".into());
         }
-        self.clear_stored_cells(sheet, range, |row, column| {
+        self.clear_stored_cells(sheet, range, true, |row, column| {
             !merges.iter().any(|merge| {
                 merge.contains(row, column) && (merge.row, merge.column) != (row, column)
             })
@@ -1315,7 +1298,7 @@ impl Book {
     }
 
     pub fn clear_cell_areas(&mut self, sheet: u32, areas: &super::CellAreas) -> Result<BlockEdit> {
-        self.clear_stored_cells(sheet, areas.bounds(), |row, column| {
+        self.clear_stored_cells(sheet, areas.bounds(), true, |row, column| {
             areas.contains(row, column)
         })
     }
@@ -1324,13 +1307,14 @@ impl Book {
         &mut self,
         sheet: u32,
         range: GridRange,
+        skip_hidden: bool,
         includes: impl Fn(i32, i32) -> bool,
     ) -> Result<BlockEdit> {
         let worksheet = self.workbook.worksheet(sheet)?;
         let hidden: HashSet<_> = worksheet
             .rows
             .iter()
-            .filter(|row| row.hidden)
+            .filter(|row| skip_hidden && row.hidden)
             .map(|row| row.r)
             .collect();
         let data = &worksheet.sheet_data;

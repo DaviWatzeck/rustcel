@@ -25,7 +25,7 @@ pub enum CellScope<'a> {
 }
 
 impl CellScope<'_> {
-    fn bounds(&self, worksheet: &Worksheet) -> GridRange {
+    pub(super) fn bounds(&self, worksheet: &Worksheet) -> GridRange {
         match self {
             Self::Sheet => {
                 let extent = worksheet.dimension();
@@ -209,6 +209,30 @@ impl CellAreas {
                     .flat_map(move |run| run.clone().map(move |column| (row, column)))
             })
         })
+    }
+
+    pub(super) fn cells_in(&self, range: GridRange) -> u64 {
+        let first = self
+            .bands
+            .partition_point(|band| *band.rows.end() < range.top);
+        self.bands[first..]
+            .iter()
+            .take_while(|band| *band.rows.start() <= range.bottom)
+            .map(|band| {
+                let rows =
+                    *band.rows.end().min(&range.bottom) - *band.rows.start().max(&range.top) + 1;
+                let columns: u64 = band
+                    .columns
+                    .iter()
+                    .filter_map(|run| {
+                        let start = *run.start().max(&range.left);
+                        let end = *run.end().min(&range.right);
+                        (start <= end).then_some((end - start + 1) as u64)
+                    })
+                    .sum();
+                rows as u64 * columns
+            })
+            .sum()
     }
 }
 
