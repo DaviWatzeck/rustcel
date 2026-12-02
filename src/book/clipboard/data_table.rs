@@ -490,7 +490,7 @@ impl Book {
         }
         let worksheet = self.workbook.worksheet(sheet)?;
         for (row, col, cell) in worksheet.sheet_data.calculation_cells() {
-            if !matches!(cell.as_ref(), Cell::ArrayFormula { .. }) {
+            if !matches!(cell, Cell::ArrayFormula { .. }) {
                 continue;
             }
             let Some(table) = self.data_table_at(sheet, (row, col)) else {
