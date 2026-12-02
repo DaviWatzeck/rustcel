@@ -2600,6 +2600,10 @@ impl App {
                             }
                         }
                         ui.separator();
+                        if ui.button("Colar fórmulas").clicked() {
+                            self.paste_copied_cells(ctx, super::PasteChoice::Formulas);
+                            ui.close();
+                        }
                         if ui.button("Colar valores").clicked() {
                             self.paste_copied_cells(ctx, super::PasteChoice::Values);
                             ui.close();

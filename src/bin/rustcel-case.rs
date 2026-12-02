@@ -228,57 +228,79 @@ struct ClipboardCase {
 }
 
 #[derive(Deserialize)]
-struct PasteValuesCase {
+struct PasteReplayCase {
     inputs: Vec<String>,
     destination_number_format: String,
+    destination_row: Option<i32>,
+    #[serde(default)]
+    additional_cells: Vec<(i32, i32, String)>,
 }
 
-fn replay_paste_values() -> book::Result<()> {
-    let case: PasteValuesCase =
+fn replay_paste(formulas: bool) -> book::Result<()> {
+    let case: PasteReplayCase =
         serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
     let last = i32::try_from(case.inputs.len()).map_err(|error| error.to_string())?;
     if last == 0 {
         return Err("Informe dados para copiar.".into());
     }
+    let destination = case.destination_row.unwrap_or(1);
+    let last_destination = destination
+        .checked_add(last - 1)
+        .filter(|&row| destination > 0 && row <= 1_048_576)
+        .ok_or("O destino ultrapassa os limites da planilha.")?;
+    let rows = destination..=last_destination;
     let mut book = book::blank();
-    for (row, input) in (1..=last).zip(case.inputs) {
+    for (row, column, input) in case.additional_cells {
+        book.set_user_input(0, row, column, input)?;
+    }
+    for ((row, input), target) in (1..=last).zip(case.inputs).zip(rows.clone()) {
         book.set_user_input(0, row, 1, input)?;
-        book.update_cell_with_number(0, row, 3, 42.)?;
-        let mut style = book.get_style_for_cell(0, row, 3)?;
+        book.update_cell_with_number(0, target, 3, 42.)?;
+        let mut style = book.get_style_for_cell(0, target, 3)?;
         style.num_fmt.clone_from(&case.destination_number_format);
-        book.set_cell_style(0, row, 3, &style)?;
+        book.set_cell_style(0, target, 3, &style)?;
     }
     book.evaluate();
     let copy = book.copy_grid(0, GridRange::between((1, 1), (last, 1)))?;
     let styles = |book: &book::Book| {
-        (1..=last)
+        rows.clone()
             .map(|row| book.get_cell_style_index(0, row, 3))
             .collect::<Result<Vec<_>, _>>()
     };
     let formats_before = styles(&book)?;
     let snapshot = |book: &book::Book| {
-        (1..=last)
+        rows.clone()
             .map(|row| cell(book, 0, row, 3))
             .collect::<Vec<_>>()
     };
+    let snapshot_formulas = |book: &book::Book| {
+        rows.clone()
+            .map(|row| book.get_cell_formula(0, row, 3))
+            .collect::<Result<Vec<_>, _>>()
+    };
     let before = snapshot(&book);
-    let (mut edit, _) = book.paste_values(0, (1, 3), &copy)?;
+    let before_formulas = snapshot_formulas(&book)?;
+    let (mut edit, _) = if formulas {
+        book.paste_formulas(0, (destination, 3), &copy)?
+    } else {
+        book.paste_values(0, (destination, 3), &copy)?
+    };
     let values = snapshot(&book);
-    let worksheet = book.workbook.worksheet(0)?;
-    let formulas_absent = (1..=last).all(|row| {
-        worksheet
-            .cell(row, 3)
-            .is_none_or(|cell| cell.get_formula().is_none())
-    });
+    let pasted_formulas = snapshot_formulas(&book)?;
     let formats_preserved = styles(&book)? == formats_before;
     edit.swap(&mut book);
-    let restored = snapshot(&book) == before;
+    let restored = snapshot(&book) == before && snapshot_formulas(&book)? == before_formulas;
     edit.swap(&mut book);
-    let undo_redo = restored && snapshot(&book) == values;
-    println!(
-        "{}",
-        json!({"formats_preserved": formats_preserved, "formulas_absent": formulas_absent, "undo_redo": undo_redo, "values": values})
-    );
+    let undo_redo =
+        restored && snapshot(&book) == values && snapshot_formulas(&book)? == pasted_formulas;
+    let mut result =
+        json!({"formats_preserved": formats_preserved, "undo_redo": undo_redo, "values": values});
+    if formulas {
+        result["formulas"] = json!(pasted_formulas);
+    } else {
+        result["formulas_absent"] = json!(pasted_formulas.iter().all(Option::is_none));
+    }
+    println!("{result}");
     Ok(())
 }
 
@@ -1005,8 +1027,10 @@ fn run() -> book::Result<()> {
         println!("{}", json!({ "text": block.text }));
         return Ok(());
     }
-    if args.first().is_some_and(|arg| arg == "paste-values") {
-        return replay_paste_values();
+    match args.first().map(String::as_str) {
+        Some("paste-values") => return replay_paste(false),
+        Some("paste-formulas") => return replay_paste(true),
+        _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {
         let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);

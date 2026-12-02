@@ -551,23 +551,35 @@ mod tests {
     }
 
     #[test]
-    fn values_paste_preserves_destination_lists() {
-        let mut book = book_with_lists();
-        book.paste_text(0, (2, 2), "Aberto\nFechado").unwrap();
-        let source = book
-            .copy_grid(0, GridRange::between((2, 2), (3, 2)))
-            .unwrap();
-        let previous = book.data_validations.get(&0).cloned();
-        let (mut edit, _) = book.paste_values(0, (2, 3), &source).unwrap();
-        assert_eq!(
-            book.get_cell_value_by_index(0, 2, 3).unwrap(),
-            CellValue::String("Aberto".into())
-        );
-        assert!(book.data_validations.get(&0) == previous.as_ref());
-        edit.swap(&mut book);
-        assert!(book.data_validations.get(&0) == previous.as_ref());
-        edit.swap(&mut book);
-        assert!(book.data_validations.get(&0) == previous.as_ref());
+    fn paste_special_preserves_destination_lists() {
+        for paste_as_formulas in [false, true] {
+            let mut book = book_with_lists();
+            book.set_user_input(0, 2, 2, "=\"Aberto\"".into()).unwrap();
+            book.update_cell_with_text(0, 3, 2, "Fechado").unwrap();
+            book.evaluate();
+            let source = book
+                .copy_grid(0, GridRange::between((2, 2), (3, 2)))
+                .unwrap();
+            let previous = book.data_validations.get(&0).cloned();
+            let (mut edit, _) = if paste_as_formulas {
+                book.paste_formulas(0, (2, 3), &source).unwrap()
+            } else {
+                book.paste_values(0, (2, 3), &source).unwrap()
+            };
+            assert_eq!(
+                book.get_cell_value_by_index(0, 2, 3).unwrap(),
+                CellValue::String("Aberto".into())
+            );
+            assert_eq!(
+                book.get_cell_formula(0, 2, 3).unwrap().is_some(),
+                paste_as_formulas
+            );
+            assert!(book.data_validations.get(&0) == previous.as_ref());
+            edit.swap(&mut book);
+            assert!(book.data_validations.get(&0) == previous.as_ref());
+            edit.swap(&mut book);
+            assert!(book.data_validations.get(&0) == previous.as_ref());
+        }
     }
 
     #[test]

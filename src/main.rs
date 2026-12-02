@@ -387,6 +387,7 @@ fn clipboard_sequence() -> Option<u32> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PasteChoice {
     All,
+    Formulas,
     Values,
 }
 
@@ -2418,8 +2419,12 @@ impl App {
             ui.separator();
             if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::V)) {
                 *choice = PasteChoice::Values;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::F)) {
+                *choice = PasteChoice::Formulas;
             }
             ui.radio_value(choice, PasteChoice::All, "Tudo");
+            ui.radio_value(choice, PasteChoice::Formulas, "Fórmulas")
+                .on_hover_text("Colar fórmulas escalares e dados com a formatação do destino · F");
             ui.radio_value(choice, PasteChoice::Values, "Valores")
                 .on_hover_text("Colar os valores calculados com a formatação do destino · V");
             ui.separator();
@@ -2456,6 +2461,10 @@ impl App {
                 PasteSource::Cells(block, PasteChoice::Values) => {
                     (model.paste_values(sheet, origin, &block), "Valores colados")
                 }
+                PasteSource::Cells(block, PasteChoice::Formulas) => (
+                    model.paste_formulas(sheet, origin, &block),
+                    "Fórmulas coladas",
+                ),
                 PasteSource::Text(text) => {
                     (model.paste_text(sheet, origin, &text), "Seleção colada")
                 }
@@ -9276,7 +9285,55 @@ mod tests {
     }
 
     #[test]
-    fn paste_special_shows_values_and_escape_keeps_the_selection() {
+    fn paste_formulas_updates_the_grid_selection_and_supports_history() {
+        use ironcalc::base::cell::CellValue;
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        book.update_cell_with_number(0, 1, 1, 2.).unwrap();
+        book.set_user_input(0, 1, 2, "=A1*5".into()).unwrap();
+        book.update_cell_with_text(0, 2, 2, "Manter").unwrap();
+        book.update_cell_with_number(0, 5, 3, 7.).unwrap();
+        book.update_cell_with_number(0, 5, 4, 42.).unwrap();
+        book.update_cell_with_text(0, 6, 4, "Anterior").unwrap();
+        book.evaluate();
+        let copy = book
+            .copy_grid(0, GridRange::between((1, 2), (2, 2)))
+            .unwrap();
+        app.load(book, "Colagem".into());
+        app.select_cell((5, 4), false);
+        app.load_active();
+
+        app.start_paste(
+            &ctx,
+            PasteSource::Cells(Arc::new(copy), PasteChoice::Formulas),
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.selection(), GridRange::between((5, 4), (6, 4)));
+        assert_eq!(app.active, (5, 4));
+        assert_eq!(app.input, "=C5*5");
+        assert!(app.status.starts_with("Fórmulas coladas"));
+        let values = |app: &App| {
+            let book = app.model.as_ref().unwrap();
+            [5, 6].map(|row| book.get_cell_value_by_index(0, row, 4).unwrap())
+        };
+        let pasted = [CellValue::Number(35.), CellValue::String("Manter".into())];
+        assert_eq!(values(&app), pasted);
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            values(&app),
+            [CellValue::Number(42.), CellValue::String("Anterior".into())]
+        );
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(values(&app), pasted);
+    }
+
+    #[test]
+    fn paste_special_shortcuts_select_modes_and_escape_keeps_the_selection() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
         app.load(blank_workspace(), "Colagem".into());
@@ -9291,6 +9348,13 @@ mod tests {
         );
         assert!(visible_label(&dialog, "Valores").is_some());
         assert!(app.paste_special == Some(PasteChoice::Values));
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::F, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Fórmulas").is_some());
+        assert!(app.paste_special == Some(PasteChoice::Formulas));
         frame(
             &mut app,
             &ctx,

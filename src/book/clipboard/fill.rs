@@ -1,4 +1,6 @@
-use super::{BlockEdit, Book, GridRange, MAX_COLUMN, MAX_ROW, Result, RichCell, WriteValue};
+use super::{
+    BlockEdit, Book, CopyStyle, GridRange, MAX_COLUMN, MAX_ROW, Result, RichCell, WriteValue,
+};
 use ironcalc::base::types::Cell;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -147,7 +149,9 @@ impl Book {
             let writes = rows.flat_map(|row| {
                 (destination.left..=destination.right)
                     .zip(&cells)
-                    .map(move |(column, cell)| (row, column, WriteValue::Copied(cell)))
+                    .map(move |(column, cell)| {
+                        (row, column, WriteValue::Copied(cell, CopyStyle::Source))
+                    })
             });
             self.write_block(sheet, writes, &[], &[])?
         } else {
@@ -157,7 +161,7 @@ impl Book {
                 .collect::<Result<Vec<_>>>()?;
             let writes = rows.zip(&cells).flat_map(|(row, cell)| {
                 (destination.left..=destination.right)
-                    .map(move |column| (row, column, WriteValue::Copied(cell)))
+                    .map(move |column| (row, column, WriteValue::Copied(cell, CopyStyle::Source)))
             });
             self.write_block(sheet, writes, &[], &[])?
         };
