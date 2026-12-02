@@ -266,7 +266,9 @@ mod tests {
     #[test]
     fn stops_at_cycles_and_reports_runtime_addresses_without_losing_static_ones() {
         let mut book = blank();
-        book.paste_text(0, (1, 1), "=B1\t=A1\t=A1+INDIRECT(\"D1\")\t1")
+        book.set_language("en").unwrap();
+        book.paste_text(0, (1, 1), "=B1\t=A1\t\t1").unwrap();
+        book.edit_value(0, 1, 3, "=A1+INDIRECT(\"D1\")".into())
             .unwrap();
         let mut circular = FormulaAudit::new(address(0, 1, 1), AuditDirection::Precedents);
         assert_eq!(circular.advance(&book).added, 1);
@@ -282,6 +284,7 @@ mod tests {
     #[test]
     fn tracks_named_ranges_whole_columns_and_spilled_results_without_expanding_ranges() {
         let mut book = blank();
+        book.set_language("en").unwrap();
         book.paste_text(0, (1, 1), "2\n3").unwrap();
         let named = GridRange::between((1, 1), (2, 1));
         book.edit_defined_name(
@@ -292,12 +295,10 @@ mod tests {
             Some((0, named)),
         )
         .unwrap();
-        book.paste_text(
-            0,
-            (1, 2),
-            "=SUM(Entradas)\t=SUM(A:A)\t=SEQUENCE(3)\t=SUM(D1#)",
-        )
-        .unwrap();
+        book.paste_text(0, (1, 2), "=SUM(Entradas)\t=SUM(A:A)")
+            .unwrap();
+        book.edit_value(0, 1, 4, "=SEQUENCE(3)".into()).unwrap();
+        book.edit_value(0, 1, 5, "=SUM(D1#)".into()).unwrap();
         for (column, expected) in [
             (2, named),
             (3, GridRange::between((1, 1), (1_048_576, 1))),
@@ -310,5 +311,31 @@ mod tests {
         let mut cell_in_spill = FormulaAudit::new(address(0, 3, 4), AuditDirection::Dependents);
         assert_eq!(cell_in_spill.advance(&book).added, 1);
         assert_eq!(cell_in_spill.levels()[0][0].dependent, address(0, 1, 5));
+    }
+
+    #[test]
+    fn tracks_structured_table_references_after_reopening_xlsx() {
+        let mut book = blank();
+        book.set_language("en").unwrap();
+        book.paste_text(0, (1, 1), "ID\tValor\n1\t10\n2\t20")
+            .unwrap();
+        let table = GridRange::between((1, 1), (3, 2));
+        book.create_table(0, table, "Registros", true).unwrap();
+        book.edit_value(0, 1, 4, "=SUM(Registros[Valor])".into())
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Auditoria.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let (reopened, limits) = crate::book::open(&path).unwrap();
+        assert!(limits.is_empty());
+        let mut upstream = FormulaAudit::new(address(0, 1, 4), AuditDirection::Precedents);
+        assert_eq!(upstream.advance(&reopened).added, 1);
+        assert_eq!(
+            upstream.levels()[0][0].precedent.range,
+            GridRange::between((2, 2), (3, 2))
+        );
+        let mut downstream = FormulaAudit::new(address(0, 3, 2), AuditDirection::Dependents);
+        assert_eq!(downstream.advance(&reopened).added, 1);
+        assert_eq!(downstream.levels()[0][0].dependent, address(0, 1, 4));
     }
 }

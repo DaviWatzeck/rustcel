@@ -1341,6 +1341,7 @@ fn replay_formula_audit() -> book::Result<()> {
     let base: i32 =
         serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
     let mut book = book::blank();
+    book.set_language("en")?;
     book.add_sheet("Resumo")?;
     book.paste_text(0, (2, 1), &format!("{base}\t=A2*2\t=SUM(A2:B2)"))?;
     book.paste_text(1, (1, 1), "=Planilha1!C2*3")?;
