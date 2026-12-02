@@ -177,8 +177,9 @@ impl CellEditor {
         draft: String,
         ctx: &egui::Context,
         source: egui::Id,
+        selection: Option<EditorSelection>,
     ) -> Self {
-        let mut editor = Self::new(origin, original, EditorStart::Typed(draft));
+        let mut editor = Self::new(origin, original, EditorStart::Typed(draft), selection);
         editor.from_bar = true;
         editor.entering = editor.draft.starts_with('=');
         if let Some(state) = TextEdit::load_state(ctx, source) {

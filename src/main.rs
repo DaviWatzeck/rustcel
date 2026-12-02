@@ -3190,23 +3190,26 @@ impl App {
         }
     }
 
+    fn editor_selection(&self) -> Option<EditorSelection> {
+        (!self.single_selection()).then(|| EditorSelection {
+            range: self.selection(),
+            areas: self.selection_areas.clone(),
+            anchor: self.selection_anchor,
+            end: self.selection_end,
+        })
+    }
+
     fn begin_cell_editor(&mut self, ctx: &egui::Context, start: EditorStart) {
         self.load_active();
         let origin = EditorOrigin {
             sheet: self.sheet,
             cell: self.active,
         };
-        let selection = (!self.single_selection()).then(|| EditorSelection {
-            range: self.selection(),
-            areas: self.selection_areas.clone(),
-            anchor: self.selection_anchor,
-            end: self.selection_end,
-        });
         self.cell_editor = Some(CellEditor::new(
             origin,
             self.input.clone(),
             start,
-            selection,
+            self.editor_selection(),
         ));
         self.reveal_cell(self.active);
         self.status = "Editando célula · Enter para confirmar · Esc para cancelar".into();
@@ -6117,6 +6120,7 @@ impl App {
                                 draft,
                                 ctx,
                                 formula_id,
+                                self.editor_selection(),
                             ));
                             self.status =
                                 "Editando célula · Enter para confirmar · Esc para cancelar".into();
@@ -10932,7 +10936,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_enter_uses_the_original_selection_after_pointing_to_another_sheet() {
+    fn formula_bar_ctrl_enter_fills_the_original_selection_after_pointing_to_another_sheet() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
         let mut model = book::blank();
@@ -10941,7 +10945,10 @@ mod tests {
         app.load(model, "Outras abas".into());
         app.select_cell((1, 2), false);
         app.select_cell((2, 2), true);
-        app.begin_cell_editor(&ctx, EditorStart::Typed("=".into()));
+        frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("formula_bar_input")));
+        frame(&mut app, &ctx, vec![egui::Event::Text("=".into())]);
+        assert!(app.cell_editor.as_ref().unwrap().from_bar);
         app.tab_request(&ctx, TabRequest::Select(1));
         assert!(app.point_to_range(&ctx, (1, 1), (1, 1)));
         frame(
