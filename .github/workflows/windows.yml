@@ -25,4 +25,21 @@ jobs:
       - name: Run tests
         run: cargo +1.100.0 test --locked
       - name: Build application
-        run: cargo +1.100.0 build --locked --bin RUSTCEL
+        run: cargo +1.100.0 build --locked --bin RUSTCEL --bin rustcel-case
+      - name: Replay Rust Anything cases
+        shell: pwsh
+        run: |
+          $asset = 'rust-anything-v5.1.0-x86_64-pc-windows-msvc.zip'
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $directory = Join-Path $env:RUNNER_TEMP 'rust-anything'
+          Invoke-WebRequest "https://github.com/erkamyaman/rust-anything/releases/download/v5.1.0/$asset" -OutFile $archive
+          $expected = '1a549dba9f0d5550520b3d8285e1e263199aa26618e347714334221fd7c00180'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $expected) {
+            throw 'Rust Anything archive hash mismatch.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $directory
+          $runner = Get-ChildItem -LiteralPath $directory -Recurse -Filter rust-anything.exe |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (!$runner) { throw 'Rust Anything executable not found.' }
+          & $runner app replay . --build 'target/debug/rustcel-case.exe'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -551,6 +551,26 @@ mod tests {
     }
 
     #[test]
+    fn values_paste_preserves_destination_lists() {
+        let mut book = book_with_lists();
+        book.paste_text(0, (2, 2), "Aberto\nFechado").unwrap();
+        let source = book
+            .copy_grid(0, GridRange::between((2, 2), (3, 2)))
+            .unwrap();
+        let previous = book.data_validations.get(&0).cloned();
+        let (mut edit, _) = book.paste_values(0, (2, 3), &source).unwrap();
+        assert_eq!(
+            book.get_cell_value_by_index(0, 2, 3).unwrap(),
+            CellValue::String("Aberto".into())
+        );
+        assert_eq!(book.data_validations.get(&0), previous.as_ref());
+        edit.swap(&mut book);
+        assert_eq!(book.data_validations.get(&0), previous.as_ref());
+        edit.swap(&mut book);
+        assert_eq!(book.data_validations.get(&0), previous.as_ref());
+    }
+
+    #[test]
     fn undo_and_redo_restore_copied_and_extended_validation_rules() {
         let mut book = book_with_lists();
         book.paste_text(0, (1, 1), "ID\tEstado\n1\tAberto\n2\tFechado")

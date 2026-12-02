@@ -227,6 +227,61 @@ struct ClipboardCase {
     typed: bool,
 }
 
+#[derive(Deserialize)]
+struct PasteValuesCase {
+    inputs: Vec<String>,
+    destination_number_format: String,
+}
+
+fn replay_paste_values() -> book::Result<()> {
+    let case: PasteValuesCase =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let last = i32::try_from(case.inputs.len()).map_err(|error| error.to_string())?;
+    if last == 0 {
+        return Err("Informe dados para copiar.".into());
+    }
+    let mut book = book::blank();
+    for (row, input) in (1..=last).zip(case.inputs) {
+        book.set_user_input(0, row, 1, input)?;
+        book.update_cell_with_number(0, row, 3, 42.)?;
+        let mut style = book.get_style_for_cell(0, row, 3)?;
+        style.num_fmt.clone_from(&case.destination_number_format);
+        book.set_cell_style(0, row, 3, &style)?;
+    }
+    book.evaluate();
+    let copy = book.copy_grid(0, GridRange::between((1, 1), (last, 1)))?;
+    let styles = |book: &book::Book| {
+        (1..=last)
+            .map(|row| book.get_cell_style_index(0, row, 3))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let formats_before = styles(&book)?;
+    let snapshot = |book: &book::Book| {
+        (1..=last)
+            .map(|row| cell(book, 0, row, 3))
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot(&book);
+    let (mut edit, _) = book.paste_values(0, (1, 3), &copy)?;
+    let values = snapshot(&book);
+    let worksheet = book.workbook.worksheet(0)?;
+    let formulas_absent = (1..=last).all(|row| {
+        worksheet
+            .cell(row, 3)
+            .is_none_or(|cell| cell.get_formula().is_none())
+    });
+    let formats_preserved = styles(&book)? == formats_before;
+    edit.swap(&mut book);
+    let restored = snapshot(&book) == before;
+    edit.swap(&mut book);
+    let undo_redo = restored && snapshot(&book) == values;
+    println!(
+        "{}",
+        json!({"formats_preserved": formats_preserved, "formulas_absent": formulas_absent, "undo_redo": undo_redo, "values": values})
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -949,6 +1004,9 @@ fn run() -> book::Result<()> {
         let block = book.copy_visible_grid(0, GridRange::between((top, left), (bottom, right)))?;
         println!("{}", json!({ "text": block.text }));
         return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "paste-values") {
+        return replay_paste_values();
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {
         let source = Path::new(args.get(1).ok_or("Arquivo de entrada necessário.")?);

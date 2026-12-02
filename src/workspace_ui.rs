@@ -2599,6 +2599,19 @@ impl App {
                                 ui.close();
                             }
                         }
+                        ui.separator();
+                        if ui.button("Colar valores").clicked() {
+                            self.paste_copied_cells(ctx, super::PasteChoice::Values);
+                            ui.close();
+                        }
+                        if ui
+                            .button("Colar especial…")
+                            .on_hover_text("Ctrl+Alt+V")
+                            .clicked()
+                        {
+                            self.open_paste_special();
+                            ui.close();
+                        }
                     });
                 });
                 ui.vertical(|ui| {

@@ -10,6 +10,10 @@ Para excluir registros, aplique o filtro no cabeçalho e use **Excluir linhas vi
 
 O aplicativo sinaliza recursos de XLSX que limitam a gravação e pode abrir esses arquivos em modo de visualização.
 
+## Colar valores
+
+Copie células no RUSTCEL, selecione o destino e use **Página Inicial → Colar → Colar valores**. O destino mantém sua formatação e recebe os resultados calculados. Com **Ctrl+Alt+V**, escolha **Valores** ou pressione **V**, depois confirme com **Enter**. Use **Ctrl+Z** para desfazer.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

@@ -384,6 +384,17 @@ fn clipboard_sequence() -> Option<u32> {
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasteChoice {
+    All,
+    Values,
+}
+
+enum PasteSource {
+    Text(String),
+    Cells(Arc<ClipboardBlock>, PasteChoice),
+}
+
 struct FilterPane {
     picker: FilterPicker,
     keyboard: filter_ui::PickerKeyboard,
@@ -622,6 +633,7 @@ struct App {
     selection_summary: Option<((u32, GridRange), selection_summary::SummaryScan)>,
     header_resize: Option<workspace_ui::HeaderResize>,
     clipboard: Option<(u32, Arc<ClipboardBlock>)>,
+    paste_special: Option<PasteChoice>,
     input: String,
     formula_drag: Option<(f32, f32)>,
     cell_editor: Option<CellEditor>,
@@ -762,6 +774,7 @@ impl App {
             selection_summary: None,
             header_resize: None,
             clipboard: None,
+            paste_special: None,
             input: String::new(),
             formula_drag: None,
             cell_editor: None,
@@ -1546,6 +1559,7 @@ impl App {
         self.text_columns_review = None;
         self.cell_editor = None;
         self.clipboard = None;
+        self.paste_special = None;
         self.filter_text.clear();
         self.show_tab(sheet);
     }
@@ -2362,6 +2376,70 @@ impl App {
     }
 
     fn paste(&mut self, ctx: &egui::Context, text: String, formatted: bool) {
+        let internal = self.current_clipboard_block().filter(|block| {
+            formatted && (text == block.text || text == block.text.replace("\r\n", "\n"))
+        });
+        let source = match internal {
+            Some(block) => PasteSource::Cells(Arc::clone(block), PasteChoice::All),
+            None => PasteSource::Text(text),
+        };
+        self.start_paste(ctx, source);
+    }
+
+    fn current_clipboard_block(&self) -> Option<&Arc<ClipboardBlock>> {
+        self.clipboard.as_ref().and_then(|(sequence, block)| {
+            (clipboard_sequence() == Some(*sequence)).then_some(block)
+        })
+    }
+
+    fn open_paste_special(&mut self) {
+        if self.current_clipboard_block().is_some() {
+            self.paste_special = Some(PasteChoice::All);
+        } else {
+            self.status = "Copie células no RUSTCEL para usar Colar especial.".into();
+        }
+    }
+
+    fn paste_copied_cells(&mut self, ctx: &egui::Context, choice: PasteChoice) {
+        if let Some(block) = self.current_clipboard_block().cloned() {
+            self.start_paste(ctx, PasteSource::Cells(block, choice));
+        } else {
+            self.status = "Copie células no RUSTCEL para usar Colar especial.".into();
+        }
+    }
+
+    fn show_paste_special(&mut self, ctx: &egui::Context) {
+        let Some(choice) = &mut self.paste_special else {
+            return;
+        };
+        let modal = egui::Modal::new("paste_special".into()).show(ctx, |ui| {
+            ui.set_width(260.);
+            ui.heading("Colar especial");
+            ui.separator();
+            if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::V)) {
+                *choice = PasteChoice::Values;
+            }
+            ui.radio_value(choice, PasteChoice::All, "Tudo");
+            ui.radio_value(choice, PasteChoice::Values, "Valores")
+                .on_hover_text("Colar os valores calculados com a formatação do destino · V");
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let apply =
+                    ui.button("OK").clicked() || ui.input(|input| input.key_pressed(Key::Enter));
+                let cancel = ui.button("Cancelar").clicked();
+                (apply, cancel)
+            })
+            .inner
+        });
+        if modal.inner.1 || modal.should_close() {
+            self.paste_special = None;
+        } else if modal.inner.0 {
+            let choice = self.paste_special.take().unwrap();
+            self.paste_copied_cells(ctx, choice);
+        }
+    }
+
+    fn start_paste(&mut self, ctx: &egui::Context, source: PasteSource) {
         if !self.limitations.is_empty() {
             return;
         }
@@ -2370,19 +2448,23 @@ impl App {
         };
         let range = self.selection();
         let (sheet, origin) = (self.sheet, (range.top, range.left));
-        let internal = self.clipboard.as_ref().and_then(|(sequence, block)| {
-            (formatted
-                && clipboard_sequence() == Some(*sequence)
-                && (text == block.text || text == block.text.replace("\r\n", "\n")))
-            .then(|| Arc::clone(block))
-        });
         self.start(ctx.clone(), "Colando células…", move || {
-            let result = match internal {
-                Some(block) => model.paste_grid(sheet, origin, &block),
-                None => model.paste_text(sheet, origin, &text),
-            }
-            .map(|(edit, range)| (edit, Some(range)));
-            Finished::BlockEdited(model, result, "Seleção colada")
+            let (result, message) = match source {
+                PasteSource::Cells(block, PasteChoice::All) => {
+                    (model.paste_grid(sheet, origin, &block), "Seleção colada")
+                }
+                PasteSource::Cells(block, PasteChoice::Values) => {
+                    (model.paste_values(sheet, origin, &block), "Valores colados")
+                }
+                PasteSource::Text(text) => {
+                    (model.paste_text(sheet, origin, &text), "Seleção colada")
+                }
+            };
+            Finished::BlockEdited(
+                model,
+                result.map(|(edit, range)| (edit, Some(range))),
+                message,
+            )
         });
     }
 
@@ -5059,6 +5141,7 @@ impl App {
             && self.conditional_dialog.is_none()
             && self.dimension_dialog.is_none()
             && self.zoom_dialog.is_none()
+            && self.paste_special.is_none()
             && self.table_dialog.is_none()
             && self.totals_dialog.is_none()
             && self.tab_dialog.is_none()
@@ -5152,6 +5235,13 @@ impl App {
                         }
                     }
                 }
+                let paste_special = editable
+                    && ctx.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, Key::V)
+                    });
+                if paste_special {
+                    self.open_paste_special();
+                }
                 let clipboard_event = ctx.input_mut(|input| {
                     input
                         .events
@@ -5163,7 +5253,7 @@ impl App {
                 });
                 match clipboard_event {
                     Some(egui::Event::Copy) => self.copy_cells(ctx, self.selection(), false),
-                    Some(egui::Event::Paste(text)) => self.paste(ctx, text, true),
+                    Some(egui::Event::Paste(text)) if !paste_special => self.paste(ctx, text, true),
                     _ => {}
                 }
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Z)) {
@@ -5172,7 +5262,11 @@ impl App {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Y)) {
                     self.history(ctx, true);
                 }
-                if editable && self.task.is_none() && self.validation_choices.is_none() {
+                if editable
+                    && self.task.is_none()
+                    && self.validation_choices.is_none()
+                    && !paste_special
+                {
                     let sum = ctx.input_mut(|input| {
                         let pressed = input.consume_key(egui::Modifiers::ALT, Key::Equals);
                         if pressed {
@@ -6407,6 +6501,7 @@ impl App {
         self.show_conditional_dialog(ctx);
         self.show_dimension_dialog(ctx);
         self.show_zoom_dialog(ctx);
+        self.show_paste_special(ctx);
         self.show_find_dialog(ctx);
         self.show_names(ctx);
         self.show_formula_names(ctx);
@@ -9178,6 +9273,32 @@ mod tests {
         app.go_to("A1:AM9000").unwrap();
         app.zoom_to_selection();
         assert_eq!(app.sheet_view().0, book::MIN_ZOOM);
+    }
+
+    #[test]
+    fn paste_special_shows_values_and_escape_keeps_the_selection() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.load(blank_workspace(), "Colagem".into());
+        app.go_to("B3:D8").unwrap();
+        let selection = app.selection();
+        app.paste_special = Some(PasteChoice::All);
+        frame(&mut app, &ctx, vec![]);
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::V, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Valores").is_some());
+        assert!(app.paste_special == Some(PasteChoice::Values));
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert!(app.paste_special.is_none());
+        assert!(app.task.is_none());
+        assert_eq!(app.selection(), selection);
     }
 
     #[test]
