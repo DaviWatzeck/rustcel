@@ -299,6 +299,8 @@ mod tests {
             .unwrap();
         book.edit_value(0, 1, 4, "=SEQUENCE(3)".into()).unwrap();
         book.edit_value(0, 1, 5, "=SUM(D1#)".into()).unwrap();
+        book.evaluate();
+        assert_eq!(book.get_formatted_cell_value(0, 1, 5).unwrap(), "6");
         for (column, expected) in [
             (2, named),
             (3, GridRange::between((1, 1), (1_048_576, 1))),
@@ -323,6 +325,7 @@ mod tests {
         book.create_table(0, table, "Registros", true).unwrap();
         book.edit_value(0, 1, 4, "=SUM(Registros[Valor])".into())
             .unwrap();
+        book.evaluate();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("Auditoria.xlsx");
         crate::book::save(&book, &path).unwrap();
