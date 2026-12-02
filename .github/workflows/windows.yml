@@ -1,10 +1,8 @@
 name: Windows Rust
 
 on:
-  pull_request:
-    branches: [main]
   push:
-    branches: [main]
+    branches: [ci/verify-3.28-6607efa]
 
 permissions:
   contents: read
@@ -17,7 +15,10 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: 6607efac234a3437e568fd0ec33aae6084865ae7
           persist-credentials: false
+      - name: Verify source revision
+        run: if ((git rev-parse HEAD).Trim() -cne '6607efac234a3437e568fd0ec33aae6084865ae7') { throw 'Unexpected source commit.' }
       - name: Set up Rust
         run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt
       - name: Check formatting
@@ -43,3 +44,20 @@ jobs:
           if (!$runner) { throw 'Rust Anything executable not found.' }
           & $runner app replay . --build 'target/debug/rustcel-case.exe'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
