@@ -7,6 +7,7 @@ use ironcalc::base::{
     expressions::{
         parser::{Node, stringify::to_localized_string},
         types::CellReferenceRC,
+        utils::{number_to_column, quote_name},
     },
     language::get_language,
     locale::get_locale,
@@ -248,6 +249,9 @@ impl RichCell {
 pub struct ClipboardBlock {
     pub text: String,
     cells: Vec<Vec<RichCell>>,
+    source_sheet_id: u32,
+    source_rows: Vec<i32>,
+    source_columns: Vec<i32>,
     contains_arrays: bool,
     validations: Option<DataValidations>,
 }
@@ -255,6 +259,7 @@ pub struct ClipboardBlock {
 enum WriteValue<'a> {
     Input(String),
     Replacement(String),
+    LinkedFormula(String),
     TableHeading(String),
     Copied(&'a RichCell, CopyStyle),
     CopiedValue {
@@ -502,9 +507,7 @@ impl Book {
         let rules = self.data_validations.get(&sheet);
         let mut copied_rows = Vec::new();
         for row in (range.top..=range.bottom).filter(|row| !hidden.contains(row)) {
-            if rules.is_some() {
-                copied_rows.push(row);
-            }
+            copied_rows.push(row);
             let mut captured = Vec::new();
             for (index, &column) in columns.iter().enumerate() {
                 if index != 0 {
@@ -527,11 +530,15 @@ impl Book {
         if cells.is_empty() {
             return Err("A seleção não contém células visíveis.".into());
         }
+        let validations = rules.and_then(|rules| rules.copied(&copied_rows, &columns));
         Ok(ClipboardBlock {
             text,
             cells,
+            source_sheet_id: worksheet.sheet_id,
+            source_rows: copied_rows,
+            source_columns: columns,
             contains_arrays,
-            validations: rules.and_then(|rules| rules.copied(&copied_rows, &columns)),
+            validations,
         })
     }
 
@@ -642,6 +649,65 @@ impl Book {
             single,
         );
         Ok((ListValidationEdit::apply(self, sheet, next), destination))
+    }
+
+    pub fn paste_link(
+        &mut self,
+        sheet: u32,
+        origin: (i32, i32),
+        data: &ClipboardBlock,
+    ) -> Result<(BlockEdit, GridRange)> {
+        let range =
+            GridRange::for_block(origin, data.source_rows.len(), data.source_columns.len())?;
+        let (source_index, source_sheet) = self
+            .workbook
+            .worksheets
+            .iter()
+            .enumerate()
+            .find(|(_, worksheet)| worksheet.sheet_id == data.source_sheet_id)
+            .ok_or("A aba de origem do vínculo já não está disponível.")?;
+        let same_sheet = sheet as usize == source_index;
+        if same_sheet
+            && data
+                .source_rows
+                .iter()
+                .any(|row| (range.top..=range.bottom).contains(row))
+            && data
+                .source_columns
+                .iter()
+                .any(|column| (range.left..=range.right).contains(column))
+        {
+            return Err("O destino do vínculo se sobrepõe às células copiadas.".into());
+        }
+        let sheet_prefix = if same_sheet {
+            "=".to_owned()
+        } else {
+            format!("={}!", quote_name(&source_sheet.name))
+        };
+        let references: Vec<_> = data
+            .source_columns
+            .iter()
+            .map(|&col| {
+                let column = number_to_column(col).expect("valid copied column");
+                format!("{sheet_prefix}${column}$")
+            })
+            .collect();
+        let appends = self.table_appends(sheet, range, |_| true)?;
+        let writes = data
+            .source_rows
+            .iter()
+            .enumerate()
+            .flat_map(|(row, source_row)| {
+                references.iter().enumerate().map(move |(column, prefix)| {
+                    (
+                        origin.0 + row as i32,
+                        origin.1 + column as i32,
+                        WriteValue::LinkedFormula(format!("{prefix}{source_row}")),
+                    )
+                })
+            });
+        let edit = self.write_block(sheet, writes, &appends, &[])?;
+        Ok((edit, range))
     }
 
     fn paste_copied_grid(
@@ -1015,6 +1081,18 @@ impl Book {
                     }
                     WriteValue::TableHeading(heading) => {
                         self.write_table_heading(sheet, row, column, &heading)?;
+                    }
+                    WriteValue::LinkedFormula(formula) => {
+                        let table = self.table_destination(sheet, row, column, true)?;
+                        if let Some(appended) = appended {
+                            appended.prepare_input(self, sheet, row, column)?;
+                        }
+                        self.model
+                            .update_cell_with_formula(sheet, row, column, formula)?;
+                        self.model.workbook.worksheets[sheet as usize]
+                            .links
+                            .remove(&location);
+                        self.mark_table_data(table);
                     }
                     WriteValue::Replacement(input) => {
                         let table =
@@ -1422,6 +1500,121 @@ mod tests {
         let beyond_sheet = GridRange::between((MAX_ROW - 1, MAX_COLUMN), (MAX_ROW - 1, MAX_COLUMN));
         assert!(book.paste_validation(0, beyond_sheet, &copy).is_err());
         assert_eq!(book.list_choices(0, 5, 4).unwrap().items[0].0, "Anterior");
+    }
+
+    #[test]
+    fn paste_link_tracks_visible_sources_across_renames_and_xlsx_round_trips() {
+        use crate::book::TabAction;
+        use ironcalc::base::cell::CellValue;
+
+        let mut book = crate::book::blank();
+        book.add_sheet("Resumo").unwrap();
+        book.update_cell_with_number(0, 1, 1, 0.25).unwrap();
+        book.update_cell_with_number(0, 2, 1, 123.).unwrap();
+        book.update_cell_with_text(0, 3, 1, "Visível").unwrap();
+        book.set_user_input(0, 1, 3, "=A1*2".into()).unwrap();
+        book.set_row_hidden(0, 2, true).unwrap();
+        book.set_column_hidden(0, 2, true).unwrap();
+        book.evaluate();
+        let block = book
+            .copy_visible_grid(0, GridRange::between((1, 1), (3, 3)))
+            .unwrap();
+        book.edit_tab(TabAction::Rename {
+            sheet: 0,
+            name: "Dados d'origem".into(),
+        })
+        .unwrap();
+
+        book.update_cell_with_number(1, 5, 4, 10.).unwrap();
+        let mut style = book.get_style_for_cell(1, 5, 4).unwrap();
+        style.num_fmt = "0.0%".into();
+        book.set_cell_style(1, 5, 4, &style).unwrap();
+        let (mut edit, target) = book.paste_link(1, (5, 4), &block).unwrap();
+        assert_eq!(target, GridRange::between((5, 4), (6, 5)));
+        assert_eq!(edit.len(), 4);
+        let value =
+            |book: &Book, row, column| book.get_cell_value_by_index(1, row, column).unwrap();
+        assert_eq!(value(&book, 5, 4), CellValue::Number(0.25));
+        assert_eq!(value(&book, 5, 5), CellValue::Number(0.5));
+        assert_eq!(value(&book, 6, 4), CellValue::String("Visível".into()));
+        assert_eq!(value(&book, 6, 5), CellValue::Number(0.));
+        assert_eq!(
+            book.get_cell_formula(1, 6, 5).unwrap().as_deref(),
+            Some("='Dados d''origem'!$C$3"),
+        );
+
+        edit.swap(&mut book);
+        assert_eq!(value(&book, 5, 4), CellValue::Number(10.));
+        assert!(book.get_cell_formula(1, 5, 4).unwrap().is_none());
+        edit.swap(&mut book);
+        book.update_cell_with_number(0, 1, 1, 0.75).unwrap();
+        book.evaluate();
+        assert_eq!(value(&book, 5, 4), CellValue::Number(0.75));
+        assert_eq!(value(&book, 5, 5), CellValue::Number(1.5));
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("vinculos-colados.xlsx");
+        crate::book::save(&book, &file).unwrap();
+        let (mut reopened, limits) = crate::book::open(&file).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        assert_eq!(
+            reopened.get_style_for_cell(1, 5, 4).unwrap().num_fmt,
+            "0.0%"
+        );
+        assert_eq!(
+            reopened.get_cell_formula(1, 5, 4).unwrap().as_deref(),
+            Some("='Dados d''origem'!$A$1"),
+        );
+        reopened.update_cell_with_number(0, 1, 1, 1.).unwrap();
+        reopened.evaluate();
+        assert_eq!(value(&reopened, 5, 5), CellValue::Number(2.));
+    }
+
+    #[test]
+    fn paste_link_rejects_overlap_and_rolls_back_on_an_array_destination() {
+        use ironcalc::base::cell::CellValue;
+
+        let mut book = crate::book::blank();
+        book.update_cell_with_number(0, 1, 1, 2.).unwrap();
+        book.update_cell_with_number(0, 2, 1, 3.).unwrap();
+        book.update_cell_with_number(0, 5, 4, 40.).unwrap();
+        book.set_user_array_formula(0, 6, 4, 1, 2, "=A1:A2")
+            .unwrap();
+        book.evaluate();
+        let block = book
+            .copy_grid(0, GridRange::between((1, 1), (2, 1)))
+            .unwrap();
+        assert!(
+            book.paste_link(0, (2, 1), &block)
+                .err()
+                .unwrap()
+                .contains("sobrepõe")
+        );
+        assert!(
+            book.paste_link(0, (5, 4), &block)
+                .err()
+                .unwrap()
+                .contains("matricial")
+        );
+        assert_eq!(
+            book.get_cell_value_by_index(0, 2, 1).unwrap(),
+            CellValue::Number(3.)
+        );
+        assert_eq!(
+            book.get_cell_value_by_index(0, 5, 4).unwrap(),
+            CellValue::Number(40.)
+        );
+        assert!(book.get_cell_formula(0, 5, 4).unwrap().is_none());
+
+        book.paste_link(0, (5, 5), &block).unwrap();
+        assert_eq!(
+            book.get_cell_formula(0, 5, 5).unwrap().as_deref(),
+            Some("=$A$1")
+        );
+        assert_eq!(
+            book.get_cell_value_by_index(0, 6, 5).unwrap(),
+            CellValue::Number(3.)
+        );
     }
 
     #[test]

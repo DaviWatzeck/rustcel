@@ -26,6 +26,10 @@ Use **Página Inicial → Colar → Colar formatos** ou pressione **Ctrl+Alt+V**
 
 Copie as células e use **Página Inicial → Colar → Colar validação** ou **Ctrl+Alt+V → N → Enter**. Ao copiar uma única célula, a regra de lista suspensa se aplica a toda a seleção de destino. Ao copiar um bloco, as regras seguem as posições das células copiadas. As células de origem sem regra removem a validação na posição correspondente. Os dados, as fórmulas e a formatação do destino são preservados. Use **Ctrl+Z** para desfazer.
 
+## Colar vínculo
+
+Copie as células e use **Página Inicial → Colar → Colar vínculo** ou selecione **Colar vínculo** no diálogo **Colar especial**. O destino recebe fórmulas com referências absolutas à origem e acompanha alterações nos valores. Os vínculos podem apontar para outras abas da mesma pasta de trabalho. O destino mantém a formatação e as listas de validação. Use **Ctrl+Z** para desfazer.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

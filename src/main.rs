@@ -392,6 +392,7 @@ enum PasteChoice {
     Values,
     Formats,
     Validation,
+    Link,
 }
 
 enum PasteSource {
@@ -2461,12 +2462,16 @@ impl App {
                 let apply =
                     ui.button("OK").clicked() || ui.input(|input| input.key_pressed(Key::Enter));
                 let cancel = ui.button("Cancelar").clicked();
-                (apply, cancel)
+                let link = ui.button("Colar vínculo").clicked();
+                (apply, cancel, link)
             })
             .inner
         });
         if modal.inner.1 || modal.should_close() {
             self.paste_special = None;
+        } else if modal.inner.2 {
+            self.paste_special = None;
+            self.paste_copied_cells(ctx, PasteChoice::Link);
         } else if modal.inner.0 {
             let choice = self.paste_special.take().unwrap();
             self.paste_copied_cells(ctx, choice);
@@ -2503,6 +2508,9 @@ impl App {
                 PasteSource::Cells(block, PasteChoice::Validation) => {
                     let result = model.paste_validation(sheet, range, &block);
                     return Finished::ValidationPasted(model, result);
+                }
+                PasteSource::Cells(block, PasteChoice::Link) => {
+                    (model.paste_link(sheet, origin, &block), "Vínculos colados")
                 }
                 PasteSource::Text(text) => {
                     (model.paste_text(sheet, origin, &text), "Seleção colada")
@@ -9463,6 +9471,31 @@ mod tests {
     }
 
     #[test]
+    fn paste_link_displays_the_formula_and_integrates_with_history() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        book.update_cell_with_number(0, 2, 1, 17.).unwrap();
+        book.update_cell_with_text(0, 5, 4, "Anterior").unwrap();
+        let copy = book
+            .copy_grid(0, GridRange::between((2, 1), (2, 1)))
+            .unwrap();
+        app.load(book, "Vínculo".into());
+        app.go_to("D5").unwrap();
+        app.start_paste(&ctx, PasteSource::Cells(Arc::new(copy), PasteChoice::Link));
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.input, "=$A$2");
+        assert!(app.status.starts_with("Vínculos colados"));
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.input, "Anterior");
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.input, "=$A$2");
+    }
+
+    #[test]
     fn paste_special_shortcuts_select_modes_and_escape_keeps_the_selection() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
@@ -9498,6 +9531,7 @@ mod tests {
             vec![shortcut(Key::N, egui::Modifiers::NONE)],
         );
         assert!(visible_label(&dialog, "Validação").is_some());
+        assert!(visible_label(&dialog, "Colar vínculo").is_some());
         assert!(app.paste_special == Some(PasteChoice::Validation));
         frame(
             &mut app,

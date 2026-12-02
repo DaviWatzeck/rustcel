@@ -424,6 +424,49 @@ fn replay_paste_validation() -> book::Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct LinkPasteCase {
+    source_values: [f64; 3],
+    new_first_value: f64,
+}
+
+fn replay_paste_link() -> book::Result<()> {
+    let case: LinkPasteCase =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.add_sheet("Origem")?;
+    for (row, value) in (1..=3).zip(case.source_values) {
+        book.update_cell_with_number(1, row, 2, value)?;
+    }
+    book.set_row_hidden(1, 2, true)?;
+    let copy = book.copy_visible_grid(1, GridRange::between((1, 2), (3, 2)))?;
+    book.update_cell_with_text(0, 5, 4, "Anterior")?;
+    let values = |book: &book::Book| [5, 6].map(|row| cell(book, 0, row, 4));
+    let before = values(&book);
+    let (mut edit, _) = book.paste_link(0, (5, 4), &copy)?;
+    let pasted = values(&book);
+    let formulas = [
+        book.get_cell_formula(0, 5, 4)?,
+        book.get_cell_formula(0, 6, 4)?,
+    ];
+    edit.swap(&mut book);
+    let restored = values(&book) == before && book.get_cell_formula(0, 5, 4)?.is_none();
+    edit.swap(&mut book);
+    let undo_redo = restored && values(&book) == pasted;
+    book.update_cell_with_number(1, 1, 2, case.new_first_value)?;
+    book.evaluate();
+    println!(
+        "{}",
+        json!({
+            "formulas": formulas,
+            "initial_values": pasted,
+            "undo_redo": undo_redo,
+            "updated_values": values(&book),
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1152,6 +1195,7 @@ fn run() -> book::Result<()> {
         Some("paste-formulas") => return replay_paste(true),
         Some("paste-formats") => return replay_paste_formats(),
         Some("paste-validation") => return replay_paste_validation(),
+        Some("paste-link") => return replay_paste_link(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {
