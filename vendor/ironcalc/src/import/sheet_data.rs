@@ -16,6 +16,7 @@ use std::io::BufRead;
 use ironcalc_base::expressions::parser::Parser;
 use ironcalc_base::expressions::types::CellReferenceRC;
 use ironcalc_base::types::{Cell, Row, SheetData};
+use ironcalc_base::{DataTableDefinition, DataTableInput};
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 
 use crate::error::XlsxError;
@@ -103,6 +104,10 @@ struct FormulaXml {
     shared_index: Option<Result<i32, std::num::ParseIntError>>,
     /// The `ca` attribute is "1": calculate always.
     calculate_always: bool,
+    table_rows: bool,
+    table_two_dimensional: bool,
+    table_inputs: [Option<String>; 2],
+    table_deleted: [bool; 2],
     /// None if the element has no text at all.
     text: Option<String>,
     has_elements: bool,
@@ -274,6 +279,12 @@ impl SheetDataReader<'_, '_> {
                             "ref" => formula.reference = Some(value.into_owned()),
                             "si" => formula.shared_index = Some(value.parse()),
                             "ca" => formula.calculate_always = &*value == "1",
+                            "dtr" => formula.table_rows = matches!(&*value, "1" | "true"),
+                            "dt2D" => formula.table_two_dimensional = matches!(&*value, "1" | "true"),
+                            "r1" => formula.table_inputs[0] = Some(value.into_owned()),
+                            "r2" => formula.table_inputs[1] = Some(value.into_owned()),
+                            "del1" => formula.table_deleted[0] = matches!(&*value, "1" | "true"),
+                            "del2" => formula.table_deleted[1] = matches!(&*value, "1" | "true"),
                             _ => {}
                         }
                     }
@@ -569,7 +580,49 @@ impl SheetDataReader<'_, '_> {
                     }
                 }
                 "dataTable" => {
-                    return Err(XlsxError::NotImplemented("data table formulas".to_string()));
+                    self.seen_array = true;
+                    self.formula_cache_complete = false;
+                    let range = formula.reference.as_deref().ok_or_else(|| XlsxError::Xml("Data table has no ref attribute".into()))?;
+                    let (r1, c1, r2, c2) = if range.contains(':') {
+                        parse_range(range).map_err(|_| XlsxError::Xml(format!("Invalid data table range: {range}")))?
+                    } else {
+                        let (row, column) = parse_cell_reference(range).map_err(XlsxError::Xml)?;
+                        (row, column, row, column)
+                    };
+                    if (r1, c1) != cell.position || r1 <= 1 || c1 <= 1 || r2 < r1 || c2 < c1 {
+                        return Err(XlsxError::Xml(format!("Invalid data table range: {range}")));
+                    }
+                    let input = |index: usize| -> Result<DataTableInput, XlsxError> {
+                        if formula.table_deleted[index] {
+                            return Ok(DataTableInput::Deleted);
+                        }
+                        let reference = formula.table_inputs[index].as_deref()
+                            .ok_or_else(|| XlsxError::Xml("Data table input is missing".into()))?;
+                        let (row, column) = parse_cell_reference(&reference.replace('$', "")).map_err(XlsxError::Xml)?;
+                        Ok(DataTableInput::Cell(row, column))
+                    };
+                    let first = input(0)?;
+                    let definition = if formula.table_two_dimensional {
+                        DataTableDefinition { row: first, column: input(1)? }
+                    } else if formula.table_rows {
+                        DataTableDefinition { row: first, column: DataTableInput::Unused }
+                    } else {
+                        DataTableDefinition { row: DataTableInput::Unused, column: first }
+                    };
+                    let internal = definition.formula(',');
+                    formula_index = find_or_add_formula(
+                        from_a1_to_rc(&internal[1..], self.parser, context, false),
+                        &mut self.shared_formulas,
+                        &mut self.formula_lookup,
+                    );
+                    for row in r1..=r2 {
+                        for column in c1..=c2 {
+                            if (row, column) != cell.position {
+                                self.array_cell.insert((row, column), cell.position);
+                            }
+                        }
+                    }
+                    array_kind = CellArrayKind::ArrayFormula(c2 - c1 + 1, r2 - r1 + 1);
                 }
                 "array" => {
                     self.seen_array = true;

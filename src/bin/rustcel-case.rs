@@ -1305,6 +1305,37 @@ fn replay_scenarios() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_data_table() -> book::Result<()> {
+    let [x, y, a, b]: [i32; 4] =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (1, 1), "100\t200\t1")?;
+    book.paste_text(0, (2, 4), &format!("=A1*B1+C1\t{x}\t{y}\n{a}\n{b}"))?;
+    let plan = book.plan_data_table(
+        0,
+        book::DataTableOptions {
+            range: GridRange::between((2, 4), (4, 6)),
+            row_input: Some((1, 1)),
+            column_input: Some((1, 2)),
+        },
+    )?;
+    let (mut edit, _) = book.apply_data_table(plan, false)?;
+    let read = |book: &book::Book| {
+        (3..=4)
+            .map(|row| [cell(book, 0, row, 5), cell(book, 0, row, 6)])
+            .collect::<Vec<_>>()
+    };
+    let before = read(&book);
+    book.paste_text(0, (1, 3), "10")?;
+    let updated = read(&book);
+    edit.swap(&mut book);
+    println!(
+        "{}",
+        json!({ "original": before, "recalculated": updated, "undo": cell(&book, 0, 3, 5) })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2054,6 +2085,7 @@ fn run() -> book::Result<()> {
         Some("consolidation") => return replay_consolidation(),
         Some("goal-seek") => return replay_goal_seek(),
         Some("scenarios") => return replay_scenarios(),
+        Some("data-table") => return replay_data_table(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

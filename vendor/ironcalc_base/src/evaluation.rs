@@ -418,6 +418,8 @@ pub(crate) struct Evaluation {
     /// formatting at load time, formula helpers) there is no driver to restart
     /// anything, so cells are simply evaluated on demand.
     pub(crate) in_pass: bool,
+    /// Data tables already being evaluated by the models that own this trial.
+    pub(crate) data_table_ancestors: Vec<CellReferenceIndex>,
     /// Number of restarts the last `evaluate()` needed. For tests and tuning.
     pub(crate) restarts_in_last_evaluation: u32,
     /// Number of formulas running right now, that is the depth of the
@@ -485,6 +487,7 @@ impl Default for Evaluation {
             seen_ranges: Vec::new(),
             restart: None,
             in_pass: false,
+            data_table_ancestors: Vec::new(),
             restarts_in_last_evaluation: 0,
             depth: 0,
             max_depth: default_max_depth(),
@@ -524,8 +527,21 @@ impl<'a> Model<'a> {
     /// `#CIRC!` and keeps no spill cells: its stale cells are dropped when it
     /// is marked, so there is nothing of it to read or to contradict.
     pub fn evaluate(&mut self) {
+        self.evaluate_with_roots(None);
+        self.evaluate_conditional_formatting();
+    }
+
+    pub(crate) fn prepare_data_table_trials(&mut self) {
+        self.sync_anchor_order();
+    }
+
+    pub(crate) fn evaluate_data_table_roots(&mut self, roots: &[CellReferenceIndex]) {
+        self.evaluate_with_roots(Some(roots));
+    }
+
+    fn evaluate_with_roots(&mut self, roots: Option<&[CellReferenceIndex]>) {
         let full_pass = self.evaluation.subset.is_none();
-        if full_pass {
+        if full_pass && roots.is_none() {
             self.sync_anchor_order();
         }
         // Every pass starts from the same sheet: what an abandoned pass wrote
@@ -533,13 +549,13 @@ impl<'a> Model<'a> {
         // The only changes to that sheet within an evaluation are the dropping
         // of stale spill cells: an anchor's own when it gave them up, a marked
         // anchor's when it is marked.
-        let mut spills_before = if full_pass {
+        let mut spills_before = if full_pass && (roots.is_none() || !self.evaluation.anchor_order.is_empty()) {
             self.dynamic_spills()
         } else {
             Vec::new()
         };
         let mut log = RestartLog::new();
-        while let Some(restart) = self.run_pass(&log.circular) {
+        while let Some(restart) = self.run_pass(&log.circular, roots) {
             let marked = log.record(&restart, &mut self.evaluation.anchor_order);
             spills_before.retain(|(position, cell)| {
                 let dropped = match &restart {
@@ -557,7 +573,6 @@ impl<'a> Model<'a> {
             self.restore_dynamic_spills(&spills_before);
         }
         self.evaluation.restarts_in_last_evaluation = log.restarts;
-        self.evaluate_conditional_formatting();
     }
 
     /// Updates scalar formulas affected by changed row visibility when their
@@ -806,7 +821,7 @@ impl<'a> Model<'a> {
 
     /// One pass over the workbook: anchors first, then every formula. Returns
     /// the reason the pass had to be abandoned, if any.
-    fn run_pass(&mut self, circular_anchors: &[CellKey]) -> Option<Restart> {
+    fn run_pass(&mut self, circular_anchors: &[CellKey], roots: Option<&[CellReferenceIndex]>) -> Option<Restart> {
         let state = &mut self.evaluation;
         state.cells.clear();
         state.stack.clear();
@@ -837,7 +852,7 @@ impl<'a> Model<'a> {
         } else {
             (
                 self.evaluation.anchor_order.clone(),
-                self.formula_positions(),
+                roots.map_or_else(|| self.formula_positions(), <[CellReferenceIndex]>::to_vec),
             )
         };
         let mut restart = None;
@@ -1121,7 +1136,7 @@ impl<'a> Model<'a> {
         let result = if self.evaluation.circular.contains(&key) {
             circular_reference(cell_reference)
         } else {
-            self.compute_formula(cell_reference, cell.f)
+            self.compute_formula(cell_reference, cell)
         };
         self.evaluation.depth -= 1;
         if self.evaluation.unwinding {
@@ -1156,10 +1171,15 @@ impl<'a> Model<'a> {
     }
 
     /// Runs the parsed formula and turns a reference into a value or an array.
-    fn compute_formula(&mut self, cell_reference: CellReferenceIndex, formula: i32) -> CalcResult {
+    fn compute_formula(&mut self, cell_reference: CellReferenceIndex, cell: FormulaCell) -> CalcResult {
         // Shares the formula, it does not copy it.
         let node =
-            Arc::clone(&self.parsed_formulas[cell_reference.sheet as usize][formula as usize].0);
+            Arc::clone(&self.parsed_formulas[cell_reference.sheet as usize][cell.f as usize].0);
+        if let Some((false, bounds)) = cell.array
+            && let Some(definition) = crate::DataTableDefinition::from_formula(&node)
+        {
+            return self.compute_data_table(cell_reference, bounds, definition);
+        }
         match self.evaluate_node_in_context(&node, cell_reference) {
             CalcResult::Range { left, right } => {
                 if left == right {
@@ -1190,7 +1210,7 @@ impl<'a> Model<'a> {
     }
 
     /// The value currently stored at a position, empty if there is no cell.
-    fn stored_value(&self, cell_reference: CellReferenceIndex) -> CalcResult {
+    pub(crate) fn stored_value(&self, cell_reference: CellReferenceIndex) -> CalcResult {
         match self.fetch_cell(cell_reference) {
             Some(cell) => self.get_cell_value(&cell, cell_reference),
             None => CalcResult::EmptyCell,

@@ -3736,6 +3736,10 @@ impl App {
                             self.open_goal_seek();
                             ui.close();
                         }
+                        if ui.button("Tabela de Dados…").clicked() {
+                            self.open_data_table();
+                            ui.close();
+                        }
                     });
                 });
             });

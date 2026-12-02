@@ -62,6 +62,7 @@ pub use clipboard::{
 pub use clipboard::{
     ConsolidationFunction, ConsolidationOptions, ConsolidationPlan, ConsolidationSource,
 };
+pub use clipboard::{DataTableOptions, DataTablePlan, DataTableView};
 pub use clipboard::{DateUnit, SeriesKind, SeriesLayout, SeriesOptions};
 pub use clipboard::{GoalEstimate, GoalSeekPlan, GoalSeekRequest};
 pub use clipboard::{MergeAction, MergeEdit, MergeOutcome};
@@ -439,6 +440,7 @@ impl Book {
         transform: &GridTransform<'_>,
     ) -> Result<CellRangeEdit> {
         let worksheet = &self.workbook.worksheets[sheet as usize];
+        self.validate_moved_data_tables(sheet, transform)?;
         let mut merges = Vec::with_capacity(worksheet.merged_cells.len());
         for &merged in &worksheet.merged_cells {
             merges.extend(transform.map_merged_cell(merged)?);

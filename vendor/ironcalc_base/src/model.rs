@@ -1865,6 +1865,14 @@ impl<'a> Model<'a> {
     /// # }
     /// ```
     pub fn from_workbook(workbook: Workbook, language_id: &str) -> Result<Model<'_>, String> {
+        Self::from_workbook_impl(workbook, language_id, true)
+    }
+
+    pub(crate) fn from_workbook_impl(
+        workbook: Workbook,
+        language_id: &str,
+        format: bool,
+    ) -> Result<Model<'_>, String> {
         let parsed_formulas = Vec::new();
         let worksheets = &workbook.worksheets;
 
@@ -1923,7 +1931,9 @@ impl<'a> Model<'a> {
 
         model.parse_formulas();
         model.parse_defined_names();
-        model.evaluate_conditional_formatting();
+        if format {
+            model.evaluate_conditional_formatting();
+        }
 
         Ok(model)
     }

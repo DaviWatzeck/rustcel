@@ -23,6 +23,7 @@ use std::{
 mod append;
 mod arithmetic;
 mod consolidate;
+mod data_table;
 mod entry;
 mod fill;
 mod goal_seek;
@@ -36,6 +37,7 @@ pub use arithmetic::PasteOperation;
 pub use consolidate::{
     ConsolidationFunction, ConsolidationOptions, ConsolidationPlan, ConsolidationSource,
 };
+pub use data_table::{DataTableOptions, DataTablePlan, DataTableView};
 pub use fill::FillDirection;
 pub use goal_seek::{GoalEstimate, GoalSeekPlan, GoalSeekRequest};
 pub use merging::{MergeAction, MergeEdit, MergeOutcome};
@@ -559,6 +561,9 @@ impl Book {
         column: i32,
         value: String,
     ) -> Result<ValueEntry> {
+        if self.data_table_at(sheet, (row, column)).is_some() {
+            return Err("Altere as entradas da Tabela de Dados ou remova o intervalo de resultados inteiro.".into());
+        }
         let range = GridRange::for_block((row, column), 1, 1)?;
         let has_value = !value.is_empty();
         let appends = if has_value {
@@ -1300,6 +1305,14 @@ impl Book {
 
     pub fn clear_grid(&mut self, sheet: u32, range: GridRange) -> Result<BlockEdit> {
         range.validate()?;
+        if self
+            .data_table_at(sheet, (range.top, range.left))
+            .is_some_and(|view| view.body == range)
+        {
+            return self
+                .remove_data_table(sheet, (range.top, range.left))
+                .map(|(edit, _)| edit);
+        }
         let worksheet = self.workbook.worksheet(sheet)?;
         let merges: Vec<_> = worksheet
             .merged_cells

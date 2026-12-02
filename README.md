@@ -116,6 +116,12 @@ Abra **Dados → Hipóteses → Gerenciador de Cenários…**. Use **Adicionar�
 
 Use **Resumo…** para comparar os cenários lado a lado em uma nova aba. Informe as células de resultado se quiser incluir fórmulas na comparação. A aba de resumo guarda os resultados calculados no momento em que foi criada.
 
+## Tabela de Dados
+
+Selecione o bloco com os valores de teste, as fórmulas e a área de resultados. Abra **Dados → Hipóteses → Tabela de Dados…**. Para simular uma entrada, coloque os valores na linha superior ou na coluna esquerda e as fórmulas na borda oposta. Para simular duas entradas, use as duas bordas para os valores e coloque a fórmula no canto superior esquerdo.
+
+Informe as células de entrada e clique em **Calcular tabela**. A Tabela de Dados compara os resultados sem substituir as entradas originais. O cálculo é atualizado quando a pasta é recalculada, e o XLSX conserva a fórmula nativa da tabela. Selecione um resultado para reabrir o diálogo e editar ou remover a tabela inteira. Use **Ctrl+Z** para desfazer.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

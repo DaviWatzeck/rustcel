@@ -10,6 +10,7 @@ use std::fmt::Write;
 use itertools::Itertools;
 
 use ironcalc_base::{
+    DataTableDefinition, DataTableInput,
     expressions::{
         parser::{
             static_analysis::StaticResult,
@@ -40,6 +41,57 @@ fn get_cell_style_attribute(s: i32) -> String {
     } else {
         format!(" s=\"{s}\"")
     }
+}
+
+fn write_data_table(
+    xml: &mut String,
+    row: i32,
+    column: i32,
+    size: (i32, i32),
+    style: i32,
+    value: &FormulaValue,
+    definition: DataTableDefinition,
+) {
+    let Some(range) = get_range_str(row, column, size.0, size.1) else { return };
+    let col = number_to_column(column).unwrap();
+    let style = get_cell_style_attribute(style);
+    let kind = match value {
+        FormulaValue::Number(_) => "",
+        FormulaValue::Boolean(_) => r#" t="b""#,
+        FormulaValue::Text(_) => r#" t="str""#,
+        FormulaValue::Error { .. } | FormulaValue::Unevaluated => r#" t="e""#,
+    };
+    write!(xml, r#"<c r="{col}{row}"{style}{kind}><f t="dataTable" ref="{range}""#).unwrap();
+    let (first, second) = match (definition.row, definition.column) {
+        (DataTableInput::Unused, column) => (column, DataTableInput::Unused),
+        (row, DataTableInput::Unused) => {
+            xml.push_str(r#" dtr="1""#);
+            (row, DataTableInput::Unused)
+        }
+        (row, column) => {
+            xml.push_str(r#" dt2D="1""#);
+            (row, column)
+        }
+    };
+    for (index, input) in [(1, first), (2, second)] {
+        match input {
+            DataTableInput::Unused => {}
+            DataTableInput::Cell(row, column) => {
+                let col = number_to_column(column).unwrap();
+                write!(xml, r#" r{index}="{col}{row}""#).unwrap();
+            }
+            DataTableInput::Deleted => write!(xml, r#" del{index}="1""#).unwrap(),
+        }
+    }
+    xml.push_str("/><v>");
+    match value {
+        FormulaValue::Boolean(value) => xml.push(if *value {'1'} else {'0'}),
+        FormulaValue::Number(value) => write!(xml, "{value}").unwrap(),
+        FormulaValue::Text(value) => xml.push_str(&escape_xml(value)),
+        FormulaValue::Error { ei, .. } => write!(xml, "{ei}").unwrap(),
+        FormulaValue::Unevaluated => xml.push_str("#N/A"),
+    }
+    xml.push_str("</v></c>");
 }
 
 /// The links of the worksheet sorted by (row, column) so that both the
@@ -201,6 +253,13 @@ fn write_sheet_data(
         xml.push('>');
         for (column_index, cell) in worksheet.sheet_data.cells_in_row(row_index) {
             let column_name = number_to_column(column_index).unwrap();
+            if let Cell::ArrayFormula { f, s, r, v, kind: ArrayKind::Cse, .. } = &*cell
+                && let Some(definition) = parsed_formulas.get(*f as usize)
+                    .and_then(|(node, _)| DataTableDefinition::from_formula(node))
+            {
+                write_data_table(&mut xml, row_index, column_index, *r, *s, v, definition);
+                continue;
+            }
             match &*cell {
                 Cell::EmptyCell { s } => {
                     // they only hold the style

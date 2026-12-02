@@ -3,6 +3,7 @@ mod advanced_filter_ui;
 mod cell_editor;
 mod conditional_ui;
 mod consolidate_ui;
+mod data_table_ui;
 mod duplicates_ui;
 mod filter_ui;
 mod find_ui;
@@ -106,6 +107,8 @@ enum Finished {
     ConsolidationApplied(Book, book::Result<(BlockEdit, GridRange)>),
     GoalSearched(Book, book::Result<book::GoalSeekPlan>),
     GoalApplied(Book, book::Result<(BlockEdit, GridRange)>),
+    DataTablePrepared(Book, book::Result<book::DataTablePlan>),
+    DataTableChanged(Book, book::Result<(BlockEdit, GridRange)>, &'static str),
     ScenarioChanged(Book, book::Result<book::ScenarioEdit>, &'static str),
     ScenarioSummary(Book, book::Result<TabEdit>, u32),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
@@ -701,6 +704,7 @@ struct App {
     advanced_filter_dialog: Option<advanced_filter_ui::Dialog>,
     consolidate_dialog: Option<consolidate_ui::Dialog>,
     goal_seek_dialog: Option<goal_seek_ui::Dialog>,
+    data_table_dialog: Option<data_table_ui::Dialog>,
     scenarios_dialog: Option<scenarios_ui::Dialog>,
     duplicates_dialog: Option<DuplicatesDialog>,
     series_dialog: Option<SeriesDialog>,
@@ -849,6 +853,7 @@ impl App {
             advanced_filter_dialog: None,
             consolidate_dialog: None,
             goal_seek_dialog: None,
+            data_table_dialog: None,
             scenarios_dialog: None,
             duplicates_dialog: None,
             series_dialog: None,
@@ -1152,6 +1157,30 @@ impl App {
                     }
                     Err(error) => {
                         if let Some(dialog) = &mut self.goal_seek_dialog {
+                            dialog.error = Some(error);
+                        }
+                    }
+                }
+            }
+            Finished::DataTablePrepared(model, result) => {
+                self.model = Some(model);
+                if let Some(dialog) = &mut self.data_table_dialog {
+                    match result {
+                        Ok(plan) if plan.overwrites == 0 => self.apply_data_table(ctx, plan, false),
+                        Ok(plan) => dialog.review = Some(plan),
+                        Err(error) => dialog.error = Some(error),
+                    }
+                }
+            }
+            Finished::DataTableChanged(model, result, status) => {
+                self.model = Some(model);
+                match result {
+                    Ok((edit, range)) => {
+                        self.data_table_dialog = None;
+                        self.finish_block_edit(edit, Some(range), status);
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.data_table_dialog {
                             dialog.error = Some(error);
                         }
                     }
@@ -1855,6 +1884,7 @@ impl App {
         self.advanced_filter_dialog = None;
         self.consolidate_dialog = None;
         self.goal_seek_dialog = None;
+        self.data_table_dialog = None;
         self.scenarios_dialog = None;
         self.duplicates_dialog = None;
         self.series_dialog = None;
@@ -2147,6 +2177,72 @@ impl App {
         }
     }
 
+    fn open_data_table(&mut self) {
+        if !self.require_single_area() {
+            return;
+        }
+        let Some(model) = &self.model else {
+            return;
+        };
+        let table = model.data_table_at(self.sheet, self.active);
+        let options = table.map_or(
+            book::DataTableOptions {
+                range: self.selection(),
+                row_input: None,
+                column_input: None,
+            },
+            |table| table.options,
+        );
+        let existing = table.map(|table| (table.body.top, table.body.left));
+        self.data_table_dialog = Some(data_table_ui::Dialog::new(options, existing));
+    }
+
+    fn apply_data_table(&mut self, ctx: &egui::Context, plan: book::DataTablePlan, replace: bool) {
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        self.start(ctx.clone(), "Calculando a Tabela de Dados…", move || {
+            let result = model.apply_data_table(plan, replace);
+            Finished::DataTableChanged(model, result, "Tabela de Dados calculada")
+        });
+    }
+
+    fn show_data_table(&mut self, ctx: &egui::Context) {
+        use data_table_ui::Action;
+        let Some(dialog) = &mut self.data_table_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.is_none()) {
+            Some(Action::Close) => self.data_table_dialog = None,
+            Some(Action::Apply(plan)) => self.apply_data_table(ctx, plan, true),
+            Some(Action::Prepare(options)) => {
+                let Some(model) = self.model.take() else {
+                    return;
+                };
+                let sheet = self.sheet;
+                self.start(
+                    ctx.clone(),
+                    "Conferindo o intervalo da tabela…",
+                    move || {
+                        let result = model.plan_data_table(sheet, options);
+                        Finished::DataTablePrepared(model, result)
+                    },
+                );
+            }
+            Some(Action::Remove(anchor)) => {
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                let sheet = self.sheet;
+                self.start(ctx.clone(), "Removendo a Tabela de Dados…", move || {
+                    let result = model.remove_data_table(sheet, anchor);
+                    Finished::DataTableChanged(model, result, "Tabela de Dados removida")
+                });
+            }
+            None => {}
+        }
+    }
+
     fn open_scenarios(&mut self) {
         if let Some(book) = &self.model {
             self.scenarios_dialog = Some(scenarios_ui::Dialog::new(
@@ -2272,8 +2368,12 @@ impl App {
         }
         if let Some(model) = &self.model {
             self.input = model
-                .get_localized_cell_content(self.sheet, self.active.0, self.active.1)
-                .unwrap_or_default();
+                .data_table_formula_label(self.sheet, self.active)
+                .unwrap_or_else(|| {
+                    model
+                        .get_localized_cell_content(self.sheet, self.active.0, self.active.1)
+                        .unwrap_or_default()
+                });
         }
     }
 
@@ -3405,6 +3505,9 @@ impl App {
         }
         if range.top == range.bottom
             && range.left == range.right
+            && model
+                .data_table_at(sheet, (range.top, range.left))
+                .is_none()
             && model.workbook.worksheets[sheet as usize]
                 .cell(range.top, range.left)
                 .is_some_and(|cell| {
@@ -6130,6 +6233,7 @@ impl App {
             && self.advanced_filter_dialog.is_none()
             && self.consolidate_dialog.is_none()
             && self.goal_seek_dialog.is_none()
+            && self.data_table_dialog.is_none()
             && self.scenarios_dialog.is_none()
             && self.format_dialog.is_none()
             && self.conditional_dialog.is_none()
@@ -7550,6 +7654,7 @@ impl App {
         self.show_advanced_filter(ctx);
         self.show_consolidation(ctx);
         self.show_goal_seek(ctx);
+        self.show_data_table(ctx);
         self.show_scenarios(ctx);
         self.show_duplicates_dialog(ctx);
         self.show_series_dialog(ctx);
@@ -9907,6 +10012,48 @@ mod tests {
             egui::PointerButton::Primary,
         );
         assert!(app.format_dialog.is_some());
+    }
+
+    #[test]
+    fn what_if_menu_creates_a_data_table_and_undoes_its_results() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 1), "7\t8").unwrap();
+        book.paste_text(0, (2, 4), "=A1*B1\t2\t3\n4\n5").unwrap();
+        app.load(book, "Simulação".into());
+        app.commands = Commands::Dados;
+        app.select_cell((2, 4), false);
+        app.select_cell((4, 6), true);
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        click(&mut app, "Hipóteses");
+        click(&mut app, "Tabela de Dados…");
+        for (id, text) in [("data_table_row", "A1"), ("data_table_column", "B1")] {
+            frame(&mut app, &ctx, vec![]);
+            ctx.memory_mut(|state| state.request_focus(egui::Id::new(id)));
+            frame(&mut app, &ctx, vec![egui::Event::Text(text.into())]);
+        }
+        click(&mut app, "Calcular tabela");
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        assert_eq!(model.get_formatted_cell_value(0, 3, 5).unwrap(), "8");
+        assert_eq!(model.get_formatted_cell_value(0, 4, 6).unwrap(), "15");
+        assert_eq!(app.input, "=TABELA(A1;B1)");
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .data_table_at(0, (3, 5))
+                .is_none()
+        );
     }
 
     #[test]
