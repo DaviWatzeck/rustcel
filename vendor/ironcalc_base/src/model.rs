@@ -681,6 +681,7 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Evaluate a numeric formula expression at a cell and preserve any calculation error.
     pub fn evaluate_numeric_expression(&mut self, node: &Node, at: CellReferenceIndex) -> FormulaValue {
         match self.evaluate_node_in_context(node, at) {
             CalcResult::Number(value) if value.is_finite() => FormulaValue::Number(value),
