@@ -272,7 +272,7 @@ fn write_sheet_data(
                     .get(*f as usize)
                     .and_then(|(node, _)| DataTableDefinition::from_formula(node))
                 {
-                    write_data_table(&mut xml, row_index, column_index, *r, *s, v, definition);
+                    write_data_table(xml, row_index, column_index, *r, *s, v, definition);
                     continue;
                 }
             }
