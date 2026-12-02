@@ -246,7 +246,7 @@ impl Book {
         let (generator, start) = if options.trend {
             let mut regression = Regression::default();
             for index in 0..length {
-                if let Some(value) = value(index) {
+                if let Some(value) = value(index)? {
                     let transformed = if options.kind == SeriesKind::Growth {
                         if value <= 0. {
                             return Err(
