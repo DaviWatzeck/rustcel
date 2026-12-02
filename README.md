@@ -18,6 +18,10 @@ Copie células no RUSTCEL, selecione o destino e use **Página Inicial → Colar
 
 Use **Página Inicial → Colar → Colar fórmulas** ou pressione **Ctrl+Alt+V**, **F** e **Enter**. O RUSTCEL ajusta as referências relativas das fórmulas escalares, mantém as absolutas e preserva o formato e as listas de validação do destino. As células copiadas que contêm dados fixos mantêm seus valores. Para copiar resultados matriciais, use **Colar valores**.
 
+## Colar formatos
+
+Use **Página Inicial → Colar → Colar formatos** ou pressione **Ctrl+Alt+V**, **T** e **Enter** após copiar células no RUSTCEL. O comando aplica fontes, preenchimentos, bordas, alinhamentos e formatos numéricos dentro da mesma pasta de trabalho. Valores, fórmulas, regras de validação e regras de formatação condicional do destino são preservados.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

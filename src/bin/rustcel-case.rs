@@ -304,6 +304,64 @@ fn replay_paste(formulas: bool) -> book::Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct FormatPasteCase {
+    source_formats: [String; 2],
+    destination_inputs: [String; 2],
+}
+
+fn replay_paste_formats() -> book::Result<()> {
+    let case: FormatPasteCase =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    let rows = [1, 2];
+    for ((row, format), input) in rows
+        .into_iter()
+        .zip(case.source_formats)
+        .zip(case.destination_inputs)
+    {
+        book.update_cell_with_number(0, row, 1, 0.75)?;
+        let mut style = book.get_style_for_cell(0, row, 1)?;
+        style.num_fmt = format;
+        style.font.b = true;
+        book.set_cell_style(0, row, 1, &style)?;
+        book.set_user_input(0, row, 3, input)?;
+    }
+    book.evaluate();
+    let copy = book.copy_grid(0, GridRange::between((1, 1), (2, 1)))?;
+    let styles = |book: &book::Book| rows.map(|row| book.get_style_for_cell(0, row, 3));
+    let contents = |book: &book::Book| -> book::Result<_> {
+        Ok((
+            rows.map(|row| cell(book, 0, row, 3)),
+            [
+                book.get_cell_formula(0, 1, 3)?,
+                book.get_cell_formula(0, 2, 3)?,
+            ],
+        ))
+    };
+    let before_styles = styles(&book);
+    let before = contents(&book)?;
+    let (mut edit, _) = book.paste_formats(0, (1, 3), &copy)?;
+    let [first, second] = styles(&book);
+    let pasted_styles = [first?, second?];
+    let cells_unchanged = contents(&book)? == before;
+    edit.swap(&mut book);
+    let restored = styles(&book) == before_styles && contents(&book)? == before;
+    edit.swap(&mut book);
+    let undo_redo =
+        restored && styles(&book) == pasted_styles.clone().map(Ok) && contents(&book)? == before;
+    println!(
+        "{}",
+        json!({
+            "bold": pasted_styles.iter().all(|style| style.font.b),
+            "cells_unchanged": cells_unchanged,
+            "formats": pasted_styles.each_ref().map(|style| &style.num_fmt),
+            "undo_redo": undo_redo,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1030,6 +1088,7 @@ fn run() -> book::Result<()> {
     match args.first().map(String::as_str) {
         Some("paste-values") => return replay_paste(false),
         Some("paste-formulas") => return replay_paste(true),
+        Some("paste-formats") => return replay_paste_formats(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

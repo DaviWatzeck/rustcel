@@ -94,7 +94,7 @@ enum Finished {
     FilterColors(Book, book::Result<filter_ui::ColorFilterDialog>),
     SortOptions(Book, book::Result<SortDialog>),
     Sorted(Book, book::Result<SortEdit>, Instant),
-    Styled(Book, book::Result<StyleEdit>),
+    Styled(Book, book::Result<(StyleEdit, Option<GridRange>)>),
     TextColumns(Book, book::Result<TextColumnsPlan>),
     Names(
         Book,
@@ -389,6 +389,7 @@ enum PasteChoice {
     All,
     Formulas,
     Values,
+    Formats,
 }
 
 enum PasteSource {
@@ -1075,10 +1076,14 @@ impl App {
             Finished::Styled(model, result) => {
                 self.model = Some(model);
                 match result {
-                    Ok(edit) if !edit.is_empty() => {
+                    Ok((edit, range)) if !edit.is_empty() => {
                         self.status =
                             format!("{} células formatadas · Ctrl+Z para desfazer", edit.len());
                         self.history.record(Some(SheetEdit::Style(edit)));
+                        if let Some(range) = range {
+                            self.select_cell((range.top, range.left), false);
+                            self.select_cell((range.bottom, range.right), true);
+                        }
                         self.load_active();
                     }
                     Ok(_) => self.status = "O formato selecionado já está aplicado.".into(),
@@ -2421,12 +2426,16 @@ impl App {
                 *choice = PasteChoice::Values;
             } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::F)) {
                 *choice = PasteChoice::Formulas;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::T)) {
+                *choice = PasteChoice::Formats;
             }
             ui.radio_value(choice, PasteChoice::All, "Tudo");
             ui.radio_value(choice, PasteChoice::Formulas, "Fórmulas")
                 .on_hover_text("Colar fórmulas escalares e dados com a formatação do destino · F");
             ui.radio_value(choice, PasteChoice::Values, "Valores")
                 .on_hover_text("Colar os valores calculados com a formatação do destino · V");
+            ui.radio_value(choice, PasteChoice::Formats, "Formatos")
+                .on_hover_text("Aplicar a formatação de origem às células selecionadas · T");
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let apply =
@@ -2465,6 +2474,12 @@ impl App {
                     model.paste_formulas(sheet, origin, &block),
                     "Fórmulas coladas",
                 ),
+                PasteSource::Cells(block, PasteChoice::Formats) => {
+                    let result = model
+                        .paste_formats(sheet, origin, &block)
+                        .map(|(edit, range)| (edit, Some(range)));
+                    return Finished::Styled(model, result);
+                }
                 PasteSource::Text(text) => {
                     (model.paste_text(sheet, origin, &text), "Seleção colada")
                 }
@@ -4067,7 +4082,9 @@ impl App {
         if let Some(mut model) = self.model.take() {
             let sheet = self.sheet;
             self.start(ctx.clone(), "Formatando células…", move || {
-                let result = model.format_grid(sheet, range, &patch);
+                let result = model
+                    .format_grid(sheet, range, &patch)
+                    .map(|edit| (edit, None));
                 Finished::Styled(model, result)
             });
         }
@@ -9333,6 +9350,53 @@ mod tests {
     }
 
     #[test]
+    fn paste_formats_selects_the_destination_and_integrates_with_history() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        let source = GridRange::between((1, 1), (2, 1));
+        book.format_grid(
+            0,
+            source,
+            &book::FormatPatch {
+                bold: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        book.set_user_input(0, 5, 4, "=2+3".into()).unwrap();
+        book.evaluate();
+        let copy = book.copy_grid(0, source).unwrap();
+        app.load(book, "Colagem".into());
+        app.go_to("D5").unwrap();
+        app.start_paste(
+            &ctx,
+            PasteSource::Cells(Arc::new(copy), PasteChoice::Formats),
+        );
+        finish_job(&mut app, &ctx);
+        let bold = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_style_for_cell(0, 5, 4)
+                .unwrap()
+                .font
+                .b
+        };
+        assert_eq!(app.selection(), GridRange::between((5, 4), (6, 4)));
+        assert_eq!(app.input, "=2+3");
+        assert!(bold(&app));
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(!bold(&app));
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert!(bold(&app));
+        assert_eq!(app.input, "=2+3");
+    }
+
+    #[test]
     fn paste_special_shortcuts_select_modes_and_escape_keeps_the_selection() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
@@ -9355,6 +9419,13 @@ mod tests {
         );
         assert!(visible_label(&dialog, "Fórmulas").is_some());
         assert!(app.paste_special == Some(PasteChoice::Formulas));
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::T, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Formatos").is_some());
+        assert!(app.paste_special == Some(PasteChoice::Formats));
         frame(
             &mut app,
             &ctx,

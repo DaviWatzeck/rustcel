@@ -1,6 +1,6 @@
 use super::{Book, GridRange, Result};
 use ironcalc::base::types::{
-    BorderItem, BorderStyle, Cell, Color, FontScheme, HorizontalAlignment, Style,
+    BorderItem, BorderStyle, Cell, Color, FontScheme, HorizontalAlignment, Style, Worksheet,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -236,7 +236,52 @@ pub struct StyleEdit {
     applied: bool,
 }
 
+pub(super) struct GridStyles {
+    rows: HashMap<i32, i32>,
+    columns: Vec<i32>,
+}
+
+impl GridStyles {
+    pub(super) fn new(
+        worksheet: &Worksheet,
+        range: GridRange,
+        columns: impl IntoIterator<Item = i32>,
+    ) -> Result<Self> {
+        let rows = worksheet
+            .rows
+            .iter()
+            .filter(|row| row.custom_format && (range.top..=range.bottom).contains(&row.r))
+            .map(|row| (row.r, row.s))
+            .collect();
+        let columns = columns
+            .into_iter()
+            .map(|column| {
+                worksheet
+                    .get_column_style(column)
+                    .map(Option::unwrap_or_default)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { rows, columns })
+    }
+
+    pub(super) fn inherited(&self, row: i32, column_offset: usize) -> i32 {
+        self.rows
+            .get(&row)
+            .copied()
+            .unwrap_or(self.columns[column_offset])
+    }
+}
+
 impl StyleEdit {
+    fn new(sheet: u32) -> Self {
+        Self {
+            sheet,
+            cells: Vec::new(),
+            originally_empty_rows: Vec::new(),
+            applied: false,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.cells.len()
     }
@@ -309,16 +354,39 @@ impl Book {
         };
         let fill = patch.fill.as_deref().map(color).transpose()?;
         let text = patch.text_color.as_deref().map(color).transpose()?;
-        let worksheet = self.model.workbook.worksheet(sheet)?;
-        let mut edit = StyleEdit {
-            sheet,
-            cells: Vec::new(),
-            originally_empty_rows: Vec::new(),
-            applied: false,
-        };
         if patch.is_empty() {
-            return Ok(edit);
+            self.workbook.worksheet(sheet)?;
+            return Ok(StyleEdit::new(sheet));
         }
+        let mut styles = HashMap::new();
+        self.restyle_grid(sheet, range, |book, row, column, old_style| {
+            if let Some(&index) = styles.get(&old_style) {
+                return Ok(index);
+            }
+            let old = book.model.get_style_for_cell(sheet, row, column)?;
+            let mut style = old.clone();
+            patch.apply(&mut style, number.as_deref(), fill.as_ref(), text.as_ref());
+            let index = if style == old {
+                old_style
+            } else {
+                let styles = &mut book.model.workbook.styles;
+                styles
+                    .get_style_index(&style)
+                    .unwrap_or_else(|| styles.create_new_style(&style))
+            };
+            styles.insert(old_style, index);
+            Ok(index)
+        })
+    }
+
+    pub(super) fn restyle_grid(
+        &mut self,
+        sheet: u32,
+        range: GridRange,
+        mut desired_style: impl FnMut(&mut Self, i32, i32, i32) -> Result<i32>,
+    ) -> Result<StyleEdit> {
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let mut edit = StyleEdit::new(sheet);
         let width = range.right - range.left + 1;
         let height = range.bottom - range.top + 1;
         for merged in &worksheet.merged_cells {
@@ -331,22 +399,7 @@ impl Book {
                 return Err("Inclua toda a área da célula mesclada para formatá-la.".into());
             }
         }
-        let row_styles: HashMap<_, _> = worksheet
-            .rows
-            .iter()
-            .filter(|row| row.custom_format)
-            .map(|row| (row.r, row.s))
-            .collect();
-        let column_styles: Vec<_> = (range.left..=range.right)
-            .map(|column| {
-                worksheet
-                    .cols
-                    .iter()
-                    .find(|item| (item.min..=item.max).contains(&column))
-                    .and_then(|item| item.style)
-                    .unwrap_or_default()
-            })
-            .collect();
+        let styles = GridStyles::new(worksheet, range, range.left..=range.right)?;
         edit.originally_empty_rows = worksheet
             .sheet_data
             .rows()
@@ -360,33 +413,12 @@ impl Book {
                         .is_none()
             })
             .collect();
-        let mut styles = HashMap::new();
         for row in range.top..=range.bottom {
-            let row_style = row_styles.get(&row).copied();
-            for (offset, &column_style) in column_styles.iter().enumerate() {
-                let column = range.left + offset as i32;
+            for (offset, column) in (range.left..=range.right).enumerate() {
                 let old_style = self.model.workbook.worksheets[sheet as usize]
                     .cell(row, column)
-                    .map(|cell| cell.get_style())
-                    .or(row_style)
-                    .unwrap_or(column_style);
-                let index = if let Some(&index) = styles.get(&old_style) {
-                    index
-                } else {
-                    let old = self.model.get_style_for_cell(sheet, row, column)?;
-                    let mut style = old.clone();
-                    patch.apply(&mut style, number.as_deref(), fill.as_ref(), text.as_ref());
-                    let index = if style == old {
-                        old_style
-                    } else {
-                        let styles = &mut self.model.workbook.styles;
-                        styles
-                            .get_style_index(&style)
-                            .unwrap_or_else(|| styles.create_new_style(&style))
-                    };
-                    styles.insert(old_style, index);
-                    index
-                };
+                    .map_or_else(|| styles.inherited(row, offset), |cell| cell.get_style());
+                let index = desired_style(self, row, column, old_style)?;
                 if index != old_style {
                     edit.cells.push(StyleChange {
                         row,
