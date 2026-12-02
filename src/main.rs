@@ -391,6 +391,8 @@ enum PasteChoice {
     All,
     Formulas,
     Values,
+    FormulasAndNumberFormats,
+    ValuesAndNumberFormats,
     Formats,
     Validation,
     ColumnWidths,
@@ -2463,6 +2465,10 @@ impl App {
                 *choice = PasteChoice::Validation;
             } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::W)) {
                 *choice = PasteChoice::ColumnWidths;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::L)) {
+                *choice = PasteChoice::FormulasAndNumberFormats;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::U)) {
+                *choice = PasteChoice::ValuesAndNumberFormats;
             }
             ui.radio_value(choice, PasteChoice::All, "Tudo");
             ui.radio_value(choice, PasteChoice::Formulas, "Fórmulas")
@@ -2475,6 +2481,18 @@ impl App {
                 .on_hover_text("Colar as regras de lista suspensa · N");
             ui.radio_value(choice, PasteChoice::ColumnWidths, "Larguras de coluna")
                 .on_hover_text("Colar somente as larguras das colunas · W");
+            ui.radio_value(
+                choice,
+                PasteChoice::FormulasAndNumberFormats,
+                "Fórmulas e formatos de número",
+            )
+            .on_hover_text("Colar fórmulas escalares e formatos numéricos · L");
+            ui.radio_value(
+                choice,
+                PasteChoice::ValuesAndNumberFormats,
+                "Valores e formatos de número",
+            )
+            .on_hover_text("Colar os resultados calculados e os formatos numéricos · U");
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let apply =
@@ -2516,6 +2534,14 @@ impl App {
                 PasteSource::Cells(block, PasteChoice::Formulas) => (
                     model.paste_formulas(sheet, origin, &block),
                     "Fórmulas coladas",
+                ),
+                PasteSource::Cells(block, PasteChoice::ValuesAndNumberFormats) => (
+                    model.paste_values_and_number_formats(sheet, origin, &block),
+                    "Valores e formatos numéricos colados",
+                ),
+                PasteSource::Cells(block, PasteChoice::FormulasAndNumberFormats) => (
+                    model.paste_formulas_and_number_formats(sheet, origin, &block),
+                    "Fórmulas e formatos numéricos colados",
                 ),
                 PasteSource::Cells(block, PasteChoice::Formats) => {
                     let result = model
@@ -9599,6 +9625,20 @@ mod tests {
         );
         assert!(visible_label(&dialog, "Larguras de coluna").is_some());
         assert!(app.paste_special == Some(PasteChoice::ColumnWidths));
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::L, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Fórmulas e formatos de número").is_some());
+        assert!(app.paste_special == Some(PasteChoice::FormulasAndNumberFormats));
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::U, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Valores e formatos de número").is_some());
+        assert!(app.paste_special == Some(PasteChoice::ValuesAndNumberFormats));
         frame(
             &mut app,
             &ctx,

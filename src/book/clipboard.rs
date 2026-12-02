@@ -12,7 +12,7 @@ use ironcalc::base::{
     },
     language::get_language,
     locale::get_locale,
-    types::{Cell, FormulaValue, Link, SpillValue, Worksheet},
+    types::{Cell, CellXfs, FormulaValue, Link, SpillValue, Worksheet},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -267,13 +267,17 @@ enum WriteValue<'a> {
     CopiedValue {
         source: &'a RichCell,
         inherited_style: i32,
+        number_format_source: Option<i32>,
     },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CopyStyle {
     Source,
-    Destination { inherited: i32 },
+    Destination {
+        inherited: i32,
+        number_format_source: Option<i32>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -281,6 +285,17 @@ enum PasteContent {
     All,
     Values,
     Formulas,
+    ValuesAndNumberFormats,
+    FormulasAndNumberFormats,
+}
+
+fn intern_cell_format(styles: &mut Vec<CellXfs>, format: CellXfs) -> i32 {
+    if let Some(index) = styles.iter().position(|candidate| *candidate == format) {
+        return index as i32;
+    }
+    let index = styles.len() as i32;
+    styles.push(format);
+    index
 }
 
 fn append_tsv_field(out: &mut String, field: &str) {
@@ -580,10 +595,25 @@ impl Book {
         origin: (i32, i32),
         data: &ClipboardBlock,
     ) -> Result<(BlockEdit, GridRange)> {
-        if data.contains_arrays {
-            return Err("Colar fórmulas exige fórmulas escalares. Use Colar valores para os resultados matriciais.".into());
-        }
         self.paste_copied_grid(sheet, origin, data, PasteContent::Formulas)
+    }
+
+    pub fn paste_values_and_number_formats(
+        &mut self,
+        sheet: u32,
+        origin: (i32, i32),
+        data: &ClipboardBlock,
+    ) -> Result<(BlockEdit, GridRange)> {
+        self.paste_copied_grid(sheet, origin, data, PasteContent::ValuesAndNumberFormats)
+    }
+
+    pub fn paste_formulas_and_number_formats(
+        &mut self,
+        sheet: u32,
+        origin: (i32, i32),
+        data: &ClipboardBlock,
+    ) -> Result<(BlockEdit, GridRange)> {
+        self.paste_copied_grid(sheet, origin, data, PasteContent::FormulasAndNumberFormats)
     }
 
     pub fn paste_formats(
@@ -620,14 +650,7 @@ impl Book {
             let mut style = source_style.clone();
             style.quote_prefix = quote_prefix;
             style.apply_protection = protection;
-            let index = if let Some(index) = styles.iter().position(|candidate| *candidate == style)
-            {
-                index as i32
-            } else {
-                let index = styles.len() as i32;
-                styles.push(style);
-                index
-            };
+            let index = intern_cell_format(styles, style);
             variants.insert(key, index);
             Ok(index)
         })?;
@@ -746,6 +769,22 @@ impl Book {
         data: &ClipboardBlock,
         content: PasteContent,
     ) -> Result<(BlockEdit, GridRange)> {
+        if data.contains_arrays
+            && matches!(
+                content,
+                PasteContent::Formulas | PasteContent::FormulasAndNumberFormats
+            )
+        {
+            return Err("Colar fórmulas exige fórmulas escalares. Use Colar valores para os resultados matriciais.".into());
+        }
+        let values_only = matches!(
+            content,
+            PasteContent::Values | PasteContent::ValuesAndNumberFormats
+        );
+        let include_number_formats = matches!(
+            content,
+            PasteContent::FormulasAndNumberFormats | PasteContent::ValuesAndNumberFormats
+        );
         let grid = &data.cells;
         let range = GridRange::for_block(origin, grid.len(), grid[0].len())?;
         let has_value = |overlap: GridRange| {
@@ -777,13 +816,21 @@ impl Book {
             cells.iter().enumerate().map(move |(column, cell)| {
                 let value = if let Some(styles) = inherited_styles {
                     let inherited = styles.inherited(row, column);
-                    if content == PasteContent::Values {
+                    let number_format_source = include_number_formats.then_some(cell.style);
+                    if values_only {
                         WriteValue::CopiedValue {
                             source: cell,
                             inherited_style: inherited,
+                            number_format_source,
                         }
                     } else {
-                        WriteValue::Copied(cell, CopyStyle::Destination { inherited })
+                        WriteValue::Copied(
+                            cell,
+                            CopyStyle::Destination {
+                                inherited,
+                                number_format_source,
+                            },
+                        )
                     }
                 } else {
                     WriteValue::Copied(cell, CopyStyle::Source)
@@ -806,6 +853,44 @@ impl Book {
             }
         }
         Ok((edit, range))
+    }
+
+    fn apply_copied_number_format(
+        &mut self,
+        sheet: u32,
+        (row, column): (i32, i32),
+        source: Option<i32>,
+        cache: &mut HashMap<(i32, i32), i32>,
+    ) -> Result<()> {
+        let Some(source) = source else { return Ok(()) };
+        let worksheet = &self.model.workbook.worksheets[sheet as usize];
+        let destination = worksheet
+            .cell(row, column)
+            .ok_or("Célula ausente após a colagem.")?
+            .get_style();
+        let styles = &mut self.model.workbook.styles.cell_xfs;
+        let number_format = styles
+            .get(source as usize)
+            .ok_or("Formato de origem inválido.")?
+            .num_fmt_id;
+        let target = styles
+            .get(destination as usize)
+            .ok_or("Formato de destino inválido.")?;
+        if target.num_fmt_id == number_format {
+            return Ok(());
+        }
+        let key = (destination, number_format);
+        let index = if let Some(&index) = cache.get(&key) {
+            index
+        } else {
+            let mut merged = target.clone();
+            merged.num_fmt_id = number_format;
+            merged.apply_number_format = true;
+            let index = intern_cell_format(styles, merged);
+            cache.insert(key, index);
+            index
+        };
+        self.model.workbook.worksheets[sheet as usize].set_cell_style(row, column, index)
     }
 
     fn write_copied_value(
@@ -1053,6 +1138,7 @@ impl Book {
             }
             self.rebuild_table_parser();
         }
+        let mut number_formats = HashMap::new();
         for (row, column, value) in writes {
             let result = (|| -> Result<()> {
                 let worksheet = self.workbook.worksheet(sheet)?;
@@ -1082,6 +1168,20 @@ impl Book {
                 let appended = appends
                     .iter()
                     .find_map(|append| append.column_at(row, column));
+                let number_format_source = match &value {
+                    WriteValue::Copied(
+                        _,
+                        CopyStyle::Destination {
+                            number_format_source,
+                            ..
+                        },
+                    )
+                    | WriteValue::CopiedValue {
+                        number_format_source,
+                        ..
+                    } => *number_format_source,
+                    _ => None,
+                };
                 if let Some(heading) = widths
                     .iter()
                     .find_map(|width| width.heading_at(row, column))
@@ -1099,7 +1199,13 @@ impl Book {
                                 },
                             );
                     }
-                    return self.write_table_heading(sheet, row, column, heading);
+                    self.write_table_heading(sheet, row, column, heading)?;
+                    return self.apply_copied_number_format(
+                        sheet,
+                        location,
+                        number_format_source,
+                        &mut number_formats,
+                    );
                 }
                 match value {
                     WriteValue::Input(input) => {
@@ -1169,7 +1275,7 @@ impl Book {
                             self.table_destination(sheet, row, column, source.has_value())?;
                         let s = match formatting {
                             CopyStyle::Source => source.value.as_ref().map_or(0, Cell::get_style),
-                            CopyStyle::Destination { inherited } => {
+                            CopyStyle::Destination { inherited, .. } => {
                                 if let Some(appended) = appended {
                                     appended.prepare_input(self, sheet, row, column)?;
                                 }
@@ -1234,6 +1340,7 @@ impl Book {
                     WriteValue::CopiedValue {
                         source,
                         inherited_style,
+                        ..
                     } => {
                         let table =
                             self.table_destination(sheet, row, column, source.has_value())?;
@@ -1252,7 +1359,12 @@ impl Book {
                 ) {
                     return Err("A edição em bloco exige fórmulas escalares.".into());
                 }
-                Ok(())
+                self.apply_copied_number_format(
+                    sheet,
+                    location,
+                    number_format_source,
+                    &mut number_formats,
+                )
             })();
             if let Err(error) = result {
                 edit.swap_states(self);
@@ -1702,6 +1814,153 @@ mod tests {
     }
 
     #[test]
+    fn values_and_number_formats_preserve_date_serials_and_target_styles() {
+        use crate::book::{ListAlert, ListOrigin, ListSettings};
+        use ironcalc::base::cell::CellValue;
+
+        let mut book = crate::book::blank();
+        book.add_sheet("Destino").unwrap();
+        book.update_cell_with_number(0, 1, 1, 45_662.).unwrap();
+        book.set_user_input(0, 2, 1, "=1/8".into()).unwrap();
+        let formats = ["dd/mm/yyyy", "0.0%", "#,##0.00"];
+        for (row, code) in [(1, formats[0]), (2, formats[1]), (4, formats[2])] {
+            let mut style = book.get_style_for_cell(0, row, 1).unwrap();
+            style.num_fmt = code.into();
+            style.font.i = true;
+            book.set_cell_style(0, row, 1, &style).unwrap();
+        }
+        let column_style = book.get_cell_style_index(0, 4, 1).unwrap();
+        book.workbook
+            .worksheet_mut(0)
+            .unwrap()
+            .set_column_style(1, column_style)
+            .unwrap();
+
+        let target = GridRange::between((5, 3), (7, 3));
+        book.edit_validation_list(
+            1,
+            target,
+            Some(ListSettings {
+                origin: ListOrigin::Values(vec!["Em revisão".into()]),
+                allow_blank: true,
+                show_dropdown: true,
+                alert: ListAlert::Warning,
+            }),
+        )
+        .unwrap();
+        for row in 5..=7 {
+            book.update_cell_with_number(1, row, 3, 99.).unwrap();
+            let mut style = book.get_style_for_cell(1, row, 3).unwrap();
+            style.font.b = true;
+            style.num_fmt = "0.000".into();
+            book.set_cell_style(1, row, 3, &style).unwrap();
+        }
+        book.evaluate();
+        let data = book
+            .copy_grid(0, GridRange::between((1, 1), (3, 1)))
+            .unwrap();
+        let (mut edit, area) = book
+            .paste_values_and_number_formats(1, (5, 3), &data)
+            .unwrap();
+        assert_eq!(area, target);
+        let check = |book: &Book| {
+            for (row, code) in (5..=7).zip(formats) {
+                let style = book.get_style_for_cell(1, row, 3).unwrap();
+                assert_eq!(style.num_fmt, code);
+                assert!(style.font.b && !style.font.i);
+                assert!(book.get_cell_formula(1, row, 3).unwrap().is_none());
+            }
+            let cells = [5, 6, 7].map(|row| book.get_cell_value_by_index(1, row, 3).unwrap());
+            assert_eq!(
+                cells,
+                [
+                    CellValue::Number(45_662.),
+                    CellValue::Number(0.125),
+                    CellValue::None
+                ]
+            );
+            assert_eq!(book.list_choices(1, 6, 3).unwrap().items[0].0, "Em revisão");
+        };
+        check(&book);
+        edit.swap(&mut book);
+        assert_eq!(book.get_style_for_cell(1, 6, 3).unwrap().num_fmt, "0.000");
+        assert_eq!(
+            book.get_cell_value_by_index(1, 6, 3).unwrap(),
+            CellValue::Number(99.)
+        );
+        edit.swap(&mut book);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("valores-formatados.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let (saved, limits) = crate::book::open(&path).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        check(&saved);
+    }
+
+    #[test]
+    fn formulas_and_number_formats_rebase_references_and_preserve_destination_xf() {
+        use ironcalc::base::cell::CellValue;
+
+        let mut book = crate::book::blank();
+        book.update_cell_with_number(0, 1, 1, 2.).unwrap();
+        book.update_cell_with_number(0, 4, 3, 3.).unwrap();
+        book.set_user_input(0, 2, 2, "=A1+$A$1".into()).unwrap();
+        let mut source_style = book.get_style_for_cell(0, 2, 2).unwrap();
+        source_style.num_fmt = "\"R$\" #,##0.00".into();
+        source_style.font.i = true;
+        book.set_cell_style(0, 2, 2, &source_style).unwrap();
+        book.set_user_input(0, 5, 4, "=3*3".into()).unwrap();
+        let mut before = book.get_style_for_cell(0, 5, 4).unwrap();
+        before.font.b = true;
+        book.set_cell_style(0, 5, 4, &before).unwrap();
+        let original = book.get_cell_style_index(0, 5, 4).unwrap() as usize;
+        book.model.workbook.styles.cell_xfs[original].apply_protection = true;
+        book.evaluate();
+
+        let copy = book
+            .copy_grid(0, GridRange::between((2, 2), (2, 2)))
+            .unwrap();
+        let (mut edit, _) = book
+            .paste_formulas_and_number_formats(0, (5, 4), &copy)
+            .unwrap();
+        assert_eq!(
+            book.get_cell_formula(0, 5, 4).unwrap().as_deref(),
+            Some("=C4+$A$1")
+        );
+        assert_eq!(
+            book.get_cell_value_by_index(0, 5, 4).unwrap(),
+            CellValue::Number(5.)
+        );
+        let actual = book.get_cell_style_index(0, 5, 4).unwrap() as usize;
+        let styles = &book.workbook.styles.cell_xfs;
+        let mut expected = styles[original].clone();
+        expected.num_fmt_id = styles[actual].num_fmt_id;
+        expected.apply_number_format = true;
+        assert_eq!(styles[actual], expected);
+        assert_eq!(
+            book.get_style_for_cell(0, 5, 4).unwrap().num_fmt,
+            source_style.num_fmt
+        );
+
+        edit.swap(&mut book);
+        assert_eq!(
+            book.get_cell_formula(0, 5, 4).unwrap().as_deref(),
+            Some("=3*3")
+        );
+        assert_eq!(book.get_style_for_cell(0, 5, 4).unwrap(), before);
+        edit.swap(&mut book);
+        assert_eq!(
+            book.get_cell_formula(0, 5, 4).unwrap().as_deref(),
+            Some("=C4+$A$1")
+        );
+        assert_eq!(
+            book.get_cell_value_by_index(0, 5, 4).unwrap(),
+            CellValue::Number(5.)
+        );
+    }
+
+    #[test]
     fn values_paste_prefers_cell_then_row_then_column_format() {
         let mut book = crate::book::blank();
         let formats = ["0.0%", "0.0", "0.00"];
@@ -1746,14 +2005,28 @@ mod tests {
             .unwrap();
         book.update_cell_with_number(0, 1, 6, 31.).unwrap();
         book.evaluate();
+        let mut spill_style = book.get_style_for_cell(0, 2, 2).unwrap();
+        spill_style.num_fmt = "0.000".into();
+        book.set_cell_style(0, 2, 2, &spill_style).unwrap();
 
         let source = book
             .copy_grid(0, GridRange::between((1, 2), (2, 2)))
             .unwrap();
         assert!(source.contains_arrays);
         assert!(book.paste_formulas(0, (3, 3), &source).is_err());
+        assert!(
+            book.paste_formulas_and_number_formats(0, (3, 3), &source)
+                .is_err()
+        );
         assert!(book.workbook.worksheet(0).unwrap().cell(3, 3).is_none());
         book.paste_values(0, (3, 3), &source).unwrap();
+        book.paste_values_and_number_formats(0, (3, 4), &source)
+            .unwrap();
+        assert_eq!(book.get_style_for_cell(0, 4, 4).unwrap().num_fmt, "0.000");
+        assert_eq!(
+            book.get_cell_value_by_index(0, 4, 4).unwrap(),
+            ironcalc::base::cell::CellValue::Number(6.5)
+        );
         let sheet = book.workbook.worksheet(0).unwrap();
         for (row, expected) in [(3, 8.25), (4, 6.5)] {
             assert!(

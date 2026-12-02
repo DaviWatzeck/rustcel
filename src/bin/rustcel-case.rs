@@ -514,6 +514,66 @@ fn replay_paste_column_widths() -> book::Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct NumberFormatPasteCase {
+    number_format: String,
+    source_value: f64,
+    rebased_value: f64,
+}
+
+fn replay_paste_number_formats() -> book::Result<()> {
+    let case: NumberFormatPasteCase =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.update_cell_with_number(0, 1, 1, case.source_value)?;
+    book.update_cell_with_number(0, 4, 4, case.rebased_value)?;
+    book.set_user_input(0, 2, 2, "=A1/2".into())?;
+    let mut style = book.get_style_for_cell(0, 2, 2)?;
+    style.num_fmt = case.number_format;
+    style.font.i = true;
+    book.set_cell_style(0, 2, 2, &style)?;
+    for column in [4, 5] {
+        book.update_cell_with_number(0, 5, column, 99.)?;
+        let mut style = book.get_style_for_cell(0, 5, column)?;
+        style.font.b = true;
+        book.set_cell_style(0, 5, column, &style)?;
+    }
+    book.evaluate();
+    let data = book.copy_grid(0, GridRange::between((2, 2), (2, 2)))?;
+    let (mut values_edit, _) = book.paste_values_and_number_formats(0, (5, 4), &data)?;
+    let (mut formulas_edit, _) = book.paste_formulas_and_number_formats(0, (5, 5), &data)?;
+    let contents = |book: &book::Book| [4, 5].map(|column| cell(book, 0, 5, column));
+    let pasted = contents(&book);
+    let formats = [
+        book.get_style_for_cell(0, 5, 4)?,
+        book.get_style_for_cell(0, 5, 5)?,
+    ];
+    formulas_edit.swap(&mut book);
+    values_edit.swap(&mut book);
+    let restored = contents(&book) == [json!(99), json!(99)];
+    values_edit.swap(&mut book);
+    formulas_edit.swap(&mut book);
+    let undo_redo = restored
+        && contents(&book) == pasted
+        && book.get_style_for_cell(0, 5, 4)? == formats[0]
+        && book.get_style_for_cell(0, 5, 5)? == formats[1];
+    let formulas = [
+        book.get_cell_formula(0, 5, 4)?,
+        book.get_cell_formula(0, 5, 5)?,
+    ];
+    println!(
+        "{}",
+        json!({
+            "destination_style_preserved": formats.iter().all(|style| style.font.b && !style.font.i),
+            "formats": formats.each_ref().map(|style| &style.num_fmt),
+            "formulas": formulas,
+            "undo_redo": undo_redo,
+            "values": pasted,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1244,6 +1304,7 @@ fn run() -> book::Result<()> {
         Some("paste-validation") => return replay_paste_validation(),
         Some("paste-link") => return replay_paste_link(),
         Some("paste-column-widths") => return replay_paste_column_widths(),
+        Some("paste-number-formats") => return replay_paste_number_formats(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

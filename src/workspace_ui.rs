@@ -2608,6 +2608,20 @@ impl App {
                             self.paste_copied_cells(ctx, super::PasteChoice::Values);
                             ui.close();
                         }
+                        if ui.button("Colar fórmulas e formatos de número").clicked() {
+                            self.paste_copied_cells(
+                                ctx,
+                                super::PasteChoice::FormulasAndNumberFormats,
+                            );
+                            ui.close();
+                        }
+                        if ui.button("Colar valores e formatos de número").clicked() {
+                            self.paste_copied_cells(
+                                ctx,
+                                super::PasteChoice::ValuesAndNumberFormats,
+                            );
+                            ui.close();
+                        }
                         if ui.button("Colar formatos").clicked() {
                             self.paste_copied_cells(ctx, super::PasteChoice::Formats);
                             ui.close();
