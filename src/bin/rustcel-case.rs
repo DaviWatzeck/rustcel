@@ -1212,6 +1212,38 @@ fn replay_advanced_filter() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_consolidation() -> book::Result<()> {
+    let input: [String; 2] =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.add_sheet("Equipe d'abril")?;
+    book.add_sheet("Maio")?;
+    book.paste_text(1, (1, 1), &input[0])?;
+    book.paste_text(2, (1, 1), &input[1])?;
+    let sources = [1, 2].map(|sheet| book::ConsolidationSource {
+        sheet,
+        range: GridRange::between((1, 1), (3, 2)),
+    });
+    let options = book::ConsolidationOptions {
+        top_labels: true,
+        left_labels: true,
+        link_sources: true,
+        ..Default::default()
+    };
+    let plan = book.plan_consolidation(0, (1, 1), &sources, options)?;
+    let (mut edit, _) = book.apply_consolidation(plan, false)?;
+    let values = [cell(&book, 0, 2, 2), cell(&book, 0, 3, 2)];
+    book.paste_text(2, (3, 2), "9")?;
+    let updated = cell(&book, 0, 2, 2);
+    let labels = [cell(&book, 0, 2, 1), cell(&book, 0, 3, 1)];
+    edit.swap(&mut book);
+    println!(
+        "{}",
+        json!({ "labels": labels, "updated": updated, "values": values, "undo": cell(&book, 0, 2, 2) })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1958,6 +1990,7 @@ fn run() -> book::Result<()> {
         Some("conditional-highlight") => return replay_conditional_highlight(),
         Some("sort-appearance") => return replay_sort_appearance(),
         Some("advanced-filter") => return replay_advanced_filter(),
+        Some("consolidation") => return replay_consolidation(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

@@ -98,6 +98,12 @@ Use **Somente registros exclusivos** para remover repetições do resultado. Uma
 
 **Limpar filtro** volta a mostrar os registros, **Reaplicar filtro** lê novamente os critérios e **Ctrl+Z** desfaz a filtragem ou a cópia.
 
+## Consolidar
+
+Selecione a primeira célula do resultado e abra **Dados → Consolidar**. Escolha a função de resumo e adicione os intervalos de origem. Por padrão, o RUSTCEL combina as células pela posição. Marque **Linha superior**, **Coluna esquerda** ou as duas para combinar pelos rótulos e incluir categorias que só aparecem em algumas origens.
+
+**Criar vínculos com os dados de origem** produz fórmulas que acompanham os valores dos intervalos em outras abas da mesma pasta de trabalho. Se houver dados no destino, a consolidação pede confirmação. **Ctrl+Z** desfaz a alteração.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

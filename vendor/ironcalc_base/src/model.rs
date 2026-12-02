@@ -681,6 +681,18 @@ impl<'a> Model<'a> {
         }
     }
 
+    pub fn evaluate_numeric_expression(&mut self, node: &Node, at: CellReferenceIndex) -> FormulaValue {
+        match self.evaluate_node_in_context(node, at) {
+            CalcResult::Number(value) if value.is_finite() => FormulaValue::Number(value),
+            CalcResult::Error { error, origin, message } => {
+                FormulaValue::new_error(error, self.cell_reference_to_string(&origin).unwrap_or_default(), message)
+            }
+            _ => FormulaValue::new_error(
+                Error::NUM, self.cell_reference_to_string(&at).unwrap_or_default(), "Invalid numeric result".into(),
+            ),
+        }
+    }
+
     pub(crate) fn evaluate_node_in_context(
         &mut self,
         node: &Node,

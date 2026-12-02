@@ -2,6 +2,7 @@
 mod advanced_filter_ui;
 mod cell_editor;
 mod conditional_ui;
+mod consolidate_ui;
 mod duplicates_ui;
 mod filter_ui;
 mod find_ui;
@@ -99,6 +100,8 @@ enum Finished {
     Filtered(Book, book::Result<FilterUpdate>),
     AdvancedOptions(Book, book::Result<book::AdvancedFilterOptions>),
     AdvancedFiltered(Book, book::Result<AdvancedOutcome>),
+    ConsolidationPrepared(Book, book::Result<book::ConsolidationPlan>),
+    ConsolidationApplied(Book, book::Result<(BlockEdit, GridRange)>),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
     AutoFilter(Book, book::Result<(bool, FilterEdit)>),
     FilterValues(Book, book::Result<FilterPane>),
@@ -685,6 +688,7 @@ struct App {
     conditions: Option<ConditionDialog>,
     sort_dialog: Option<SortDialog>,
     advanced_filter_dialog: Option<advanced_filter_ui::Dialog>,
+    consolidate_dialog: Option<consolidate_ui::Dialog>,
     duplicates_dialog: Option<DuplicatesDialog>,
     series_dialog: Option<SeriesDialog>,
     format_dialog: Option<FormatDialog>,
@@ -830,6 +834,7 @@ impl App {
             conditions: None,
             sort_dialog: None,
             advanced_filter_dialog: None,
+            consolidate_dialog: None,
             duplicates_dialog: None,
             series_dialog: None,
             format_dialog: None,
@@ -1085,6 +1090,32 @@ impl App {
                             dialog.error = Some(error.clone());
                         }
                         self.status = error;
+                    }
+                }
+            }
+            Finished::ConsolidationPrepared(model, result) => {
+                self.model = Some(model);
+                if let Some(dialog) = &mut self.consolidate_dialog {
+                    match result {
+                        Ok(plan) if plan.overwrites == 0 => {
+                            self.apply_consolidation(ctx, plan, false)
+                        }
+                        Ok(plan) => dialog.review = Some(plan),
+                        Err(error) => dialog.error = Some(error),
+                    }
+                }
+            }
+            Finished::ConsolidationApplied(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok((edit, range)) => {
+                        self.consolidate_dialog = None;
+                        self.finish_block_edit(edit, Some(range), "Dados consolidados");
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.consolidate_dialog {
+                            dialog.error = Some(error);
+                        }
                     }
                 }
             }
@@ -1746,6 +1777,7 @@ impl App {
         self.conditions = None;
         self.sort_dialog = None;
         self.advanced_filter_dialog = None;
+        self.consolidate_dialog = None;
         self.duplicates_dialog = None;
         self.series_dialog = None;
         self.format_dialog = None;
@@ -1944,6 +1976,58 @@ impl App {
             }
             None => {}
         }
+    }
+
+    fn open_consolidation(&mut self) {
+        if self.model.is_some() {
+            let (row, col) = self.active;
+            let column = number_to_column(col).expect("valid active column");
+            self.consolidate_dialog = Some(consolidate_ui::Dialog::new(
+                self.sheet,
+                format!("{column}{row}"),
+            ));
+        }
+    }
+
+    fn show_consolidation(&mut self, ctx: &egui::Context) {
+        use consolidate_ui::Action;
+        let Some(dialog) = &mut self.consolidate_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.as_ref()) {
+            Some(Action::Plan(sources, options, at)) => {
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                let sheet = self.sheet;
+                self.start(ctx.clone(), "Calculando a consolidação…", move || {
+                    let result = model.plan_consolidation(sheet, at, &sources, options);
+                    Finished::ConsolidationPrepared(model, result)
+                });
+            }
+            Some(Action::Apply(plan)) => self.apply_consolidation(ctx, plan, true),
+            Some(Action::Close) => self.consolidate_dialog = None,
+            None => {}
+        }
+    }
+
+    fn apply_consolidation(
+        &mut self,
+        ctx: &egui::Context,
+        plan: book::ConsolidationPlan,
+        replace: bool,
+    ) {
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        self.start(
+            ctx.clone(),
+            "Gravando os resultados da consolidação…",
+            move || {
+                let result = model.apply_consolidation(plan, replace);
+                Finished::ConsolidationApplied(model, result)
+            },
+        );
     }
 
     fn clear_sheet_filters(&mut self, ctx: &egui::Context) {
@@ -5875,6 +5959,7 @@ impl App {
             && self.conditions.is_none()
             && self.sort_dialog.is_none()
             && self.advanced_filter_dialog.is_none()
+            && self.consolidate_dialog.is_none()
             && self.format_dialog.is_none()
             && self.conditional_dialog.is_none()
             && self.dimension_dialog.is_none()
@@ -7292,6 +7377,7 @@ impl App {
         self.show_tab_dialog(ctx);
         self.show_sort_dialog(ctx);
         self.show_advanced_filter(ctx);
+        self.show_consolidation(ctx);
         self.show_duplicates_dialog(ctx);
         self.show_series_dialog(ctx);
         self.show_format_dialog(ctx);
@@ -9648,6 +9734,66 @@ mod tests {
             egui::PointerButton::Primary,
         );
         assert!(app.format_dialog.is_some());
+    }
+
+    #[test]
+    fn consolidation_ribbon_adds_a_reference_and_confirms_existing_data() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.add_sheet("Movimentos").unwrap();
+        model.paste_text(1, (1, 1), "7\n13").unwrap();
+        model.paste_text(0, (1, 1), "Atual").unwrap();
+        app.load(model, "Resumo".into());
+        app.commands = Commands::Dados;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        click(&mut app, "Consolidar");
+        assert!(app.consolidate_dialog.is_some());
+        frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("consolidation_reference")));
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("Movimentos!A1:A2".into())],
+        );
+        click(&mut app, "Adicionar");
+        click(&mut app, "Consolidar");
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.consolidate_dialog
+                .as_ref()
+                .unwrap()
+                .review
+                .as_ref()
+                .unwrap()
+                .overwrites,
+            1
+        );
+        click(&mut app, "Voltar");
+        assert!(app.consolidate_dialog.as_ref().unwrap().review.is_none());
+        click(&mut app, "Consolidar");
+        finish_job(&mut app, &ctx);
+        click(&mut app, "Substituir dados");
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        assert_eq!(model.get_formatted_cell_value(0, 1, 1).unwrap(), "7");
+        assert_eq!(model.get_formatted_cell_value(0, 2, 1).unwrap(), "13");
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 1, 1)
+                .unwrap(),
+            "Atual"
+        );
     }
 
     #[test]

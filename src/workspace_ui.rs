@@ -309,6 +309,7 @@ pub(super) enum Icon {
     Conditional,
     Validation,
     TextColumns,
+    Consolidate,
     RemoveDuplicates,
     DecimalsMore,
     DecimalsLess,
@@ -1066,6 +1067,12 @@ fn paint_icon_sized(
             line(&[(2., -6.), (2., 6.), (6., 6.), (6., -6.), (2., -6.)]);
             line(&[(-6., -1.), (-2., -1.)]);
             line(&[(2., 1.), (6., 1.)]);
+        }
+        Icon::Consolidate => {
+            line(&[(-6., -6.), (0., -6.), (0., -2.), (-6., -2.), (-6., -6.)]);
+            line(&[(-6., 2.), (0., 2.), (0., 6.), (-6., 6.), (-6., 2.)]);
+            line(&[(2., 0.), (6., 0.)]);
+            line(&[(4., -2.), (6., 0.), (4., 2.)]);
         }
         Icon::RemoveDuplicates => {
             line(&[(-6., 5.), (-6., -6.), (-2., -6.), (-2., 5.), (-6., 5.)]);
@@ -3650,29 +3657,52 @@ impl App {
                         .galley(rect.min + Vec2::new(7., 2.), text, MUTED);
                 }
             });
-            ribbon_group(ui, "Ferramentas de Dados", 176., None, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.;
-                if ribbon_action_row(ui, true, Icon::Validation, "Validação de Dados", false)
-                    .clicked()
-                {
-                    self.open_validation_setup();
-                }
-                if ribbon_action_row(ui, true, Icon::TextColumns, "Texto para Colunas", false)
-                    .clicked()
-                {
-                    self.open_text_columns();
-                }
-                if ribbon_action_row(
-                    ui,
-                    true,
-                    Icon::RemoveDuplicates,
-                    "Remover Duplicatas",
-                    false,
-                )
-                .clicked()
-                {
-                    self.open_duplicates_dialog(ctx);
-                }
+            ribbon_group(ui, "Ferramentas de Dados", 251., None, |ui| {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(155., 0.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.;
+                            if ribbon_action_row(
+                                ui,
+                                true,
+                                Icon::Validation,
+                                "Validação de Dados",
+                                false,
+                            )
+                            .clicked()
+                            {
+                                self.open_validation_setup();
+                            }
+                            if ribbon_action_row(
+                                ui,
+                                true,
+                                Icon::TextColumns,
+                                "Texto para Colunas",
+                                false,
+                            )
+                            .clicked()
+                            {
+                                self.open_text_columns();
+                            }
+                            if ribbon_action_row(
+                                ui,
+                                true,
+                                Icon::RemoveDuplicates,
+                                "Remover Duplicatas",
+                                false,
+                            )
+                            .clicked()
+                            {
+                                self.open_duplicates_dialog(ctx);
+                            }
+                        },
+                    );
+                    if ribbon_tile(ui, true, Icon::Consolidate, "Consolidar", ACCENT).clicked() {
+                        self.open_consolidation();
+                    }
+                });
             });
         });
     }

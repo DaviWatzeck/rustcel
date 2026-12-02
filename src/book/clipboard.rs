@@ -22,6 +22,7 @@ use std::{
 
 mod append;
 mod arithmetic;
+mod consolidate;
 mod entry;
 mod fill;
 mod merging;
@@ -30,6 +31,9 @@ mod text_columns;
 mod width;
 use append::{TableAppend, TableExtent, TableRowShift};
 pub use arithmetic::PasteOperation;
+pub use consolidate::{
+    ConsolidationFunction, ConsolidationOptions, ConsolidationPlan, ConsolidationSource,
+};
 pub use fill::FillDirection;
 pub use merging::{MergeAction, MergeEdit, MergeOutcome};
 use series::SeriesValue;
@@ -353,6 +357,7 @@ enum WriteValue<'a> {
     Input(String),
     Replacement(String),
     LinkedFormula(String),
+    Calculated(FormulaValue),
     TableHeading(String),
     Copied(&'a RichCell, CopyStyle),
     CopiedValue(&'a RichCell, CopyStyle),
@@ -1558,6 +1563,33 @@ impl Book {
                         }
                         self.model
                             .update_cell_with_formula(sheet, row, column, formula)?;
+                        self.model.workbook.worksheets[sheet as usize]
+                            .links
+                            .remove(&location);
+                        self.mark_table_data(table);
+                    }
+                    WriteValue::Calculated(value) => {
+                        let table = self.table_destination(sheet, row, column, true)?;
+                        match value {
+                            FormulaValue::Number(value) => self
+                                .model
+                                .update_cell_with_number(sheet, row, column, value)?,
+                            FormulaValue::Text(value) => self
+                                .model
+                                .update_cell_with_text(sheet, row, column, &value)?,
+                            FormulaValue::Boolean(value) => self
+                                .model
+                                .update_cell_with_bool(sheet, row, column, value)?,
+                            FormulaValue::Error { ei, .. } => {
+                                let s = self.model.get_cell_style_index(sheet, row, column)?;
+                                self.model.workbook.worksheets[sheet as usize]
+                                    .sheet_data
+                                    .set_cell(row, column, Cell::ErrorCell { ei, s });
+                            }
+                            FormulaValue::Unevaluated => {
+                                return Err("A consolidação não produziu um valor.".into());
+                            }
+                        }
                         self.model.workbook.worksheets[sheet as usize]
                             .links
                             .remove(&location);

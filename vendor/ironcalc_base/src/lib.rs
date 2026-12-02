@@ -45,6 +45,7 @@ pub mod worksheet;
 
 pub use crate::constants::COLUMN_WIDTH_FACTOR;
 pub use crate::constants::ROW_HEIGHT_FACTOR;
+pub use crate::functions::Function;
 
 mod actions;
 mod arithmetic;

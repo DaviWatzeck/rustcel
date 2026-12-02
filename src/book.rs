@@ -58,6 +58,9 @@ pub use advanced_filter::{AdvancedFilterOptions, AdvancedFilterPlan};
 pub use clipboard::{
     BlockEdit, ClipboardBlock, FillDirection, GridRange, PasteContent, PasteOperation, PasteOptions,
 };
+pub use clipboard::{
+    ConsolidationFunction, ConsolidationOptions, ConsolidationPlan, ConsolidationSource,
+};
 pub use clipboard::{DateUnit, SeriesKind, SeriesLayout, SeriesOptions};
 pub use clipboard::{MergeAction, MergeEdit, MergeOutcome};
 pub use clipboard::{TextColumnsPlan, TextSplit};
