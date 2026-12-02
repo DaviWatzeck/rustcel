@@ -422,14 +422,21 @@ mod tests {
         book.set_dimension_range(1, Dimension::Row(4), 4, 27.)
             .unwrap();
         book.edit_columns_hidden(1, 6, 6, true).unwrap();
+        book.set_dimension_range(1, Dimension::Column(5), 5, 12.)
+            .unwrap();
+        let mut style = book.get_style_for_cell(1, 1, 1).unwrap();
+        style.font.b = true;
+        book.set_cell_style(1, 1, 1, &style).unwrap();
+        let style_index = book.get_cell_style_index(1, 1, 1).unwrap();
         book.workbook
             .worksheet_mut(1)
             .unwrap()
-            .set_column_style(5, 0)
+            .set_column_style(5, style_index)
             .unwrap();
         book.set_user_input(1, 4, 5, "=2+3".into()).unwrap();
         book.evaluate();
         let before = book.workbook.worksheet(1).unwrap();
+        assert_eq!(before.get_column_style(5).unwrap(), Some(style_index));
         let original_cols = before.cols.clone();
         let rows = before.rows.clone();
         let target = GridRange::between((4, 5), (4, 8));
@@ -445,7 +452,7 @@ mod tests {
             assert_eq!(widths, [12., 19.25, 15.5, 19.25, 15.5, 12.]);
             assert!(tab.is_column_hidden(6).unwrap());
             assert!(!tab.is_column_hidden(8).unwrap());
-            assert_eq!(tab.get_column_style(5).unwrap(), Some(0));
+            assert!(book.get_style_for_cell(1, 2, 5).unwrap().font.b);
             assert_eq!(tab.rows, rows);
             assert_eq!(
                 book.get_cell_formula(1, 4, 5).unwrap().as_deref(),
