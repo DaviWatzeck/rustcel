@@ -9202,7 +9202,7 @@ mod tests {
         assert!(count.x > delete.x);
         click_position(&mut app, &ctx, delete, egui::PointerButton::Primary);
         let expected = app.delete_dialog.take().unwrap();
-        assert_eq!(expected.selected, 1..3);
+        assert_eq!(expected.selected, DeletionRows::Span(1..3));
 
         app.commands = Commands::Planilha;
         frame(&mut app, &ctx, vec![]);
@@ -10626,7 +10626,10 @@ mod tests {
         assert_eq!(app.selection(), GridRange::between((4, 1), (8, 1)));
         assert!(!app.history.is_dirty());
         app.open_delete_dialog();
-        assert_eq!(app.delete_dialog.as_ref().unwrap().selected, 1..4);
+        assert_eq!(
+            app.delete_dialog.as_ref().unwrap().selected,
+            DeletionRows::Span(1..4)
+        );
     }
 
     #[test]
