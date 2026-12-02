@@ -325,6 +325,7 @@ pub(crate) struct SpecialOptions {
 pub(crate) enum SpecialMode {
     Range(SpecialSelection),
     ByType(SpecialCriteria),
+    Blanks,
     Visible,
 }
 
@@ -448,6 +449,7 @@ impl Dialog {
                     Range(SpecialSelection::LastCell),
                     "Última célula",
                 );
+                ranges.radio_value(&mut options.mode, SpecialMode::Blanks, "Em branco");
                 ranges
                     .radio_value(
                         &mut options.mode,

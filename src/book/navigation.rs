@@ -1,6 +1,6 @@
 use super::{Book, GridRange, LAST_COLUMN, LAST_ROW, Result, sort::current_region};
 use ironcalc::base::types::{Cell, FormulaValue, Worksheet};
-use std::{ops::RangeInclusive, sync::Arc};
+use std::{collections::BTreeSet, ops::RangeInclusive, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecialSelection {
@@ -234,6 +234,61 @@ fn intersect_runs(
     columns.into()
 }
 
+fn push_band(
+    bands: &mut Vec<RowBand>,
+    rows: RangeInclusive<i32>,
+    columns: Arc<[RangeInclusive<i32>]>,
+) {
+    if rows.is_empty() || columns.is_empty() {
+        return;
+    }
+    if let Some(previous) = bands.last_mut()
+        && *previous.rows.end() + 1 == *rows.start()
+        && previous.columns.as_ref() == columns.as_ref()
+    {
+        previous.rows = *previous.rows.start()..=*rows.end();
+    } else {
+        bands.push(RowBand { rows, columns });
+    }
+}
+
+/// Subtract a stream of occupied intervals in column order, including overlaps.
+fn blank_runs(
+    selected: &Arc<[RangeInclusive<i32>]>,
+    occupied: impl Iterator<Item = (i32, i32)>,
+) -> Arc<[RangeInclusive<i32>]> {
+    let mut occupied = occupied.peekable();
+    if occupied.peek().is_none() {
+        return selected.clone();
+    }
+    let mut columns = Vec::new();
+    for run in selected.iter() {
+        let mut first = *run.start();
+        let last = *run.end();
+        while let Some(&(left, right)) = occupied.peek() {
+            if left > last {
+                break;
+            }
+            if right < first {
+                occupied.next();
+                continue;
+            }
+            if first < left {
+                columns.push(first..=left - 1);
+            }
+            first = right + 1;
+            if first > last {
+                break;
+            }
+            occupied.next();
+        }
+        if first <= last {
+            columns.push(first..=last);
+        }
+    }
+    columns.into()
+}
+
 impl Book {
     pub fn special_selection(
         &self,
@@ -343,6 +398,97 @@ impl Book {
         selected.ok_or_else(|| "Nenhuma célula atende aos critérios selecionados.".into())
     }
 
+    pub fn select_blank_cells(&self, sheet: u32, scope: CellScope<'_>) -> Result<CellAreas> {
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let area = scope.bounds(worksheet);
+        area.validate()?;
+        let data = &worksheet.sheet_data;
+        let mut stored_rows = data
+            .row_indices()
+            .skip_while(|&row| row < area.top)
+            .take_while(|&row| row <= area.bottom)
+            .peekable();
+
+        // Only nonempty anchors make the covered cells of a merge occupied.
+        let mut boundaries = Vec::new();
+        for (index, merge) in worksheet.merged_cells.iter().enumerate() {
+            let top = merge.row.max(area.top);
+            let bottom = merge.last_row().min(area.bottom);
+            let left = merge.column.max(area.left);
+            let right = merge.last_column().min(area.right);
+            if top <= bottom
+                && left <= right
+                && !worksheet.is_empty_cell(merge.row, merge.column)?
+            {
+                let key = (left, right, index);
+                boundaries.push((top, true, key));
+                boundaries.push((bottom + 1, false, key));
+            }
+        }
+        boundaries.sort_unstable();
+        let mut boundaries = boundaries.into_iter().peekable();
+        let mut merged_columns = BTreeSet::new();
+
+        let rectangle = [RowBand {
+            rows: area.top..=area.bottom,
+            columns: Arc::from([area.left..=area.right]),
+        }];
+        let selected = match scope {
+            CellScope::Areas(areas) => areas.bands.as_slice(),
+            _ => &rectangle,
+        };
+        let mut blanks = Vec::new();
+        for band in selected {
+            let mut row = *band.rows.start();
+            let end = *band.rows.end() + 1;
+            let left = *band.columns.first().unwrap().start();
+            let right = *band.columns.last().unwrap().end();
+            while row < end {
+                while let Some((_, begins, key)) =
+                    boundaries.next_if(|&(boundary, _, _)| boundary <= row)
+                {
+                    if begins {
+                        merged_columns.insert(key);
+                    } else {
+                        merged_columns.remove(&key);
+                    }
+                }
+                let mut merged = merged_columns
+                    .iter()
+                    .map(|&(left, right, _)| (left, right))
+                    .peekable();
+                while stored_rows.next_if(|&stored| stored < row).is_some() {}
+                if stored_rows.next_if_eq(&row).is_some() {
+                    let mut stored = data
+                        .cells_in_row_between(row, left, right)
+                        .filter_map(|(column, cell)| {
+                            (!matches!(cell.as_ref(), Cell::EmptyCell { .. }))
+                                .then_some((column, column))
+                        })
+                        .peekable();
+                    let occupied = std::iter::from_fn(|| match (stored.peek(), merged.peek()) {
+                        (Some(&(left, _)), Some(&(right, _))) if left <= right => stored.next(),
+                        (_, Some(_)) => merged.next(),
+                        _ => stored.next(),
+                    });
+                    push_band(&mut blanks, row..=row, blank_runs(&band.columns, occupied));
+                    row += 1;
+                } else {
+                    let next = end
+                        .min(stored_rows.peek().copied().unwrap_or(end))
+                        .min(boundaries.peek().map_or(end, |&(boundary, _, _)| boundary));
+                    push_band(
+                        &mut blanks,
+                        row..=next - 1,
+                        blank_runs(&band.columns, merged),
+                    );
+                    row = next;
+                }
+            }
+        }
+        CellAreas::from_bands(blanks).ok_or_else(|| "Nenhuma célula em branco na seleção.".into())
+    }
+
     pub fn select_visible_cells(&self, sheet: u32, scope: CellScope<'_>) -> Result<CellAreas> {
         let worksheet = self.workbook.worksheet(sheet)?;
         let area = scope.bounds(worksheet);
@@ -399,19 +545,7 @@ impl Book {
                 .take_while(|&row| row <= last)
                 .chain(std::iter::once(last + 1))
             {
-                if first < row {
-                    if let Some(previous) = bands.last_mut()
-                        && *previous.rows.end() + 1 == first
-                        && previous.columns.as_ref() == columns.as_ref()
-                    {
-                        previous.rows = *previous.rows.start()..=row - 1;
-                    } else {
-                        bands.push(RowBand {
-                            rows: first..=row - 1,
-                            columns: columns.clone(),
-                        });
-                    }
-                }
+                push_band(&mut bands, first..=row - 1, columns.clone());
                 first = row + 1;
             }
         }
@@ -423,6 +557,85 @@ impl Book {
 mod tests {
     use super::*;
     use crate::book::{FormatPatch, blank};
+
+    #[test]
+    fn blank_cells_include_format_only_and_distinguish_empty_results_from_empty_cells() {
+        let mut book = blank();
+        book.update_cell_with_text(0, 1, 1, "Rótulo").unwrap();
+        book.update_cell_with_number(0, 1, 3, 0.).unwrap();
+        book.set_user_input(0, 2, 1, "=\"\"".into()).unwrap();
+        book.update_cell_with_text(0, 3, 1, " ").unwrap();
+        book.format_grid(
+            0,
+            GridRange::between((3, 2), (3, 2)),
+            &FormatPatch {
+                bold: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        book.set_row_hidden(0, 2, true).unwrap();
+        assert_eq!(
+            book.select_blank_cells(0, CellScope::Sheet)
+                .unwrap()
+                .coordinates()
+                .collect::<Vec<_>>(),
+            [(1, 2), (2, 2), (2, 3), (3, 2), (3, 3),]
+        );
+        let scope =
+            CellAreas::from_sorted_cells([(1, 2), (2, 1), (2, 3), (3, 1), (3, 2)].into_iter())
+                .unwrap();
+        assert_eq!(
+            book.select_blank_cells(0, CellScope::Areas(&scope))
+                .unwrap()
+                .coordinates()
+                .collect::<Vec<_>>(),
+            [(1, 2), (2, 3), (3, 2),]
+        );
+        assert!(
+            book.select_blank_cells(0, CellScope::Range(GridRange::between((1, 1), (3, 1))))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn blank_selection_skips_full_merge_extents_without_expanding_the_grid() {
+        use ironcalc::base::types::MergedCell;
+
+        let mut book = blank();
+        book.update_cell_with_text(0, 2, 2, "Mesclada").unwrap();
+        book.update_cell_with_number(0, LAST_ROW, LAST_COLUMN, 7.)
+            .unwrap();
+        let worksheet = book.workbook.worksheet_mut(0).unwrap();
+        worksheet.merged_cells.extend([
+            MergedCell {
+                row: 2,
+                column: 2,
+                width: 2,
+                height: 999_999,
+            },
+            MergedCell {
+                row: 3,
+                column: 4,
+                width: 1,
+                height: 2,
+            },
+        ]);
+        let whole_grid = GridRange::between((1, 1), (LAST_ROW, LAST_COLUMN));
+        let blanks = book
+            .select_blank_cells(0, CellScope::Range(whole_grid))
+            .unwrap();
+        assert_eq!(blanks.bands.len(), 4);
+        assert_eq!(
+            blanks.count(),
+            LAST_ROW as u64 * LAST_COLUMN as u64 - 2 * 999_999 - 1
+        );
+        assert!(blanks.contains(1, 2));
+        assert!(!blanks.contains(5, 3));
+        assert!(blanks.contains(4, 4));
+        assert!(!blanks.contains(1_000_000, 3));
+        assert!(blanks.contains(1_000_001, 3));
+    }
 
     #[test]
     fn visible_cells_keep_the_selected_shape_and_compress_large_ranges() {

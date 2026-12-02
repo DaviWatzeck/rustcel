@@ -2540,7 +2540,9 @@ impl App {
                                 Some(go_to::Dialog::special_with(options, Some(error)));
                         }
                     }
-                    go_to::SpecialMode::ByType(_) | go_to::SpecialMode::Visible => {
+                    go_to::SpecialMode::ByType(_)
+                    | go_to::SpecialMode::Blanks
+                    | go_to::SpecialMode::Visible => {
                         self.start_special_search(ctx, options);
                     }
                 }
@@ -2553,8 +2555,11 @@ impl App {
     fn start_special_search(&mut self, ctx: &egui::Context, options: go_to::SpecialOptions) {
         let sheet = self.sheet;
         let range = self.selection();
-        let search_sheet =
-            self.single_selection() && matches!(options.mode, go_to::SpecialMode::ByType(_));
+        let search_sheet = self.single_selection()
+            && matches!(
+                options.mode,
+                go_to::SpecialMode::ByType(_) | go_to::SpecialMode::Blanks
+            );
         let areas = self.selection_areas.clone();
         let Some(mut model) = self.model.take() else {
             return;
@@ -2572,6 +2577,7 @@ impl App {
                 go_to::SpecialMode::ByType(criteria) => {
                     model.select_by_type(sheet, scope, criteria, options.kinds)
                 }
+                go_to::SpecialMode::Blanks => model.select_blank_cells(sheet, scope),
                 go_to::SpecialMode::Visible => model.select_visible_cells(sheet, scope),
                 go_to::SpecialMode::Range(_) => unreachable!(),
             };
@@ -10788,6 +10794,70 @@ mod tests {
         let model = app.model.as_ref().unwrap();
         assert_eq!(ids(model, 6), ["1", "2", "3", "4", "5"]);
         assert_eq!(model.saved_view_at(0, 1, 2).unwrap().1, [2, 4, 6]);
+    }
+
+    #[test]
+    fn go_to_special_formats_blank_cells_without_touching_empty_formula_results() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(0, (1, 1), "ID\tNota\tQtd\n1\t=\"\"\t0\n2\t\t5\n3\t\t8")
+            .unwrap();
+        app.load(model, "Células em branco".into());
+        app.select_cell((2, 2), false);
+        app.select_cell((3, 3), true);
+
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::G, egui::Modifiers::CTRL)],
+        );
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Especial…");
+        click(&mut app, "Em branco");
+        click(&mut app, "OK");
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.active, (3, 2));
+        assert_eq!(app.selection(), GridRange::between((3, 2), (3, 2)));
+        assert_eq!(app.status, "1 célula encontrada");
+        assert!(!app.history.is_dirty());
+
+        app.format_selection(
+            &ctx,
+            app.selection(),
+            book::FormatPatch {
+                bold: Some(true),
+                ..Default::default()
+            },
+        );
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        assert!(model.get_style_for_cell(0, 3, 2).unwrap().font.b);
+        assert!(!model.get_style_for_cell(0, 4, 2).unwrap().font.b);
+        assert!(!model.get_style_for_cell(0, 2, 2).unwrap().font.b);
+        assert!(model.get_cell_formula(0, 2, 2).unwrap().is_some());
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(
+            !app.model
+                .as_ref()
+                .unwrap()
+                .get_style_for_cell(0, 3, 2)
+                .unwrap()
+                .font
+                .b
+        );
     }
 
     #[test]

@@ -882,6 +882,48 @@ fn replay_visible_special_cells() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_blank_special_cells() -> book::Result<()> {
+    let grid: String =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (1, 1), &grid)?;
+    book.format_grid(
+        0,
+        GridRange::between((3, 4), (3, 4)),
+        &FormatPatch {
+            italic: Some(true),
+            ..Default::default()
+        },
+    )?;
+    let blanks = book.select_blank_cells(0, CellScope::Sheet)?;
+    let mut format = book.format_cell_areas(
+        0,
+        &blanks,
+        &FormatPatch {
+            bold: Some(true),
+            ..Default::default()
+        },
+    )?;
+    let styled = format.len();
+    let preserved = book.get_style_for_cell(0, 3, 4)?.font.i
+        && !book.get_style_for_cell(0, 2, 2)?.font.b
+        && book.get_cell_formula(0, 2, 2)?.is_some()
+        && cell(&book, 0, 2, 3) == json!(0);
+    format.swap(&mut book);
+    let restored =
+        book.get_style_for_cell(0, 3, 4)?.font.i && !book.get_style_for_cell(0, 3, 4)?.font.b;
+    println!(
+        "{}",
+        json!({
+            "blanks": blanks.coordinates().collect::<Vec<_>>(),
+            "preserved": preserved,
+            "styled": styled,
+            "undo": restored,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1620,6 +1662,7 @@ fn run() -> book::Result<()> {
         Some("go-to-special") => return replay_go_to_special(),
         Some("special-cell-types") => return replay_special_cell_types(),
         Some("visible-special-cells") => return replay_visible_special_cells(),
+        Some("blank-special-cells") => return replay_blank_special_cells(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {
