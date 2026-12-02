@@ -4530,14 +4530,15 @@ mod tests {
         book.create_table(0, table_area, "Origem", true).unwrap();
         book.edit_toggle_range_auto_filter(0, before).unwrap();
         let sort_at = |top, bottom| {
-            SavedSort::for_rows(
+            SavedSort::for_levels(
                 GridRange::between((top, 1), (bottom, 2)),
-                SortKey {
+                &[SortLevel {
                     column: 1,
-                    direction: SortDirection::Ascending,
-                },
-                None,
+                    order: SortOrder::Value(SortDirection::Ascending),
+                }],
+                |_, _| unreachable!("sort by value"),
             )
+            .unwrap()
         };
         book.saved_sorts.insert(0, sort_at(12, 16));
         book.paste_text(0, (18, 4), "Marcador lateral").unwrap();
