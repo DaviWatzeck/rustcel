@@ -353,7 +353,7 @@ impl Book {
             return Ok(StyleEdit::new(sheet));
         }
         let mut styles = HashMap::new();
-        self.restyle_grid(sheet, range, |book, row, column, old_style| {
+        self.restyle_grid(sheet, range, None, |book, row, column, old_style| {
             if let Some(&index) = styles.get(&old_style) {
                 return Ok(index);
             }
@@ -377,19 +377,23 @@ impl Book {
         &mut self,
         sheet: u32,
         range: GridRange,
+        includes: Option<&dyn Fn(i32, i32) -> bool>,
         mut desired_style: impl FnMut(&mut Self, i32, i32, i32) -> Result<i32>,
     ) -> Result<StyleEdit> {
         let worksheet = self.workbook.worksheet(sheet)?;
         let mut edit = StyleEdit::new(sheet);
-        let width = range.right - range.left + 1;
-        let height = range.bottom - range.top + 1;
         for merged in &worksheet.merged_cells {
-            if merged.intersects(range.top, range.left, width, height)
-                && (merged.row < range.top
-                    || merged.column < range.left
-                    || merged.last_row() > range.bottom
-                    || merged.last_column() > range.right)
-            {
+            let merged = GridRange::between(
+                (merged.row, merged.column),
+                (merged.last_row(), merged.last_column()),
+            );
+            let Some(overlap) = range.intersection(merged) else {
+                continue;
+            };
+            if includes.is_some_and(|filter| overlap.all(|row, col| !filter(row, col))) {
+                continue;
+            }
+            if overlap != merged || includes.is_some_and(|filter| !overlap.all(filter)) {
                 return Err("Inclua toda a área da célula mesclada para formatá-la.".into());
             }
         }
@@ -409,6 +413,9 @@ impl Book {
             .collect();
         for row in range.top..=range.bottom {
             for (offset, column) in (range.left..=range.right).enumerate() {
+                if includes.is_some_and(|filter| !filter(row, column)) {
+                    continue;
+                }
                 let old_style = self.model.workbook.worksheets[sheet as usize]
                     .cell(row, column)
                     .map_or_else(|| styles.inherited(row, offset), |cell| cell.get_style());

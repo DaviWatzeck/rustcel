@@ -5,7 +5,7 @@ use quick_xml::{
     Reader,
     events::{BytesStart, Event},
 };
-use std::fmt::Write;
+use std::{collections::HashMap, fmt::Write};
 
 const EXTENSION: &str = "{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}";
 const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
@@ -44,6 +44,21 @@ pub(crate) enum ListSource {
 }
 
 impl ListRule {
+    fn at_destination(mut self, destination: GridRange, repeat_single_cell: bool) -> Self {
+        if repeat_single_cell {
+            self.areas.clear();
+            self.areas.push(destination);
+        } else {
+            for area in &mut self.areas {
+                area.top += destination.top - 1;
+                area.bottom += destination.top - 1;
+                area.left += destination.left - 1;
+                area.right += destination.left - 1;
+            }
+        }
+        self
+    }
+
     pub fn property(&self, key: &str) -> Option<&str> {
         self.attributes
             .iter()
@@ -213,22 +228,54 @@ impl DataValidations {
     ) -> Self {
         let mut next = self.without_area(destination);
         if let Some(source) = source {
-            next.rules
-                .extend(source.rules.iter().cloned().map(|mut rule| {
-                    if repeat_single_cell {
-                        rule.areas.clear();
-                        rule.areas.push(destination);
-                    } else {
-                        for area in &mut rule.areas {
-                            area.top += destination.top - 1;
-                            area.bottom += destination.top - 1;
-                            area.left += destination.left - 1;
-                            area.right += destination.left - 1;
-                        }
-                    }
-                    rule
-                }));
+            next.rules.extend(
+                source
+                    .rules
+                    .iter()
+                    .cloned()
+                    .map(|rule| rule.at_destination(destination, repeat_single_cell)),
+            );
         }
+        next
+    }
+
+    pub fn pasted_sparse(
+        &self,
+        destination: GridRange,
+        source: Option<&Self>,
+        written: impl Fn(i32, i32) -> bool,
+    ) -> Self {
+        let mut next = self.clone();
+        for rule in &mut next.rules {
+            rule.areas = rule
+                .areas
+                .iter()
+                .flat_map(|&area| {
+                    let Some(overlap) = area.intersection(destination) else {
+                        return vec![area];
+                    };
+                    let untouched = masked_areas(overlap, |row, col| !written(row, col));
+                    if untouched.as_slice() == [overlap] {
+                        return vec![area];
+                    }
+                    let mut kept = outside(area, destination);
+                    kept.extend(untouched);
+                    kept
+                })
+                .collect();
+        }
+        if let Some(source) = source {
+            next.rules.extend(source.rules.iter().cloned().map(|rule| {
+                let mut rule = rule.at_destination(destination, false);
+                rule.areas = rule
+                    .areas
+                    .iter()
+                    .flat_map(|&area| masked_areas(area, &written))
+                    .collect();
+                rule
+            }));
+        }
+        next.rules.retain(|rule| !rule.areas.is_empty());
         next
     }
 
@@ -672,6 +719,44 @@ fn intersection(left: GridRange, right: GridRange) -> Option<GridRange> {
         right: left.right.min(right.right),
     };
     (shared.top <= shared.bottom && shared.left <= shared.right).then_some(shared)
+}
+
+fn masked_areas(area: GridRange, includes: impl Fn(i32, i32) -> bool) -> Vec<GridRange> {
+    let mut spans: Vec<GridRange> = Vec::new();
+    let mut previous: HashMap<(i32, i32), usize> = HashMap::new();
+    let mut current = HashMap::new();
+    for row in area.top..=area.bottom {
+        let mut col = area.left;
+        while col <= area.right {
+            if !includes(row, col) {
+                col += 1;
+                continue;
+            }
+            let left = col;
+            col += 1;
+            while col <= area.right && includes(row, col) {
+                col += 1;
+            }
+            let right = col - 1;
+            let index = if let Some(&index) = previous.get(&(left, right)) {
+                spans[index].bottom = row;
+                index
+            } else {
+                let index = spans.len();
+                spans.push(GridRange {
+                    top: row,
+                    bottom: row,
+                    left,
+                    right,
+                });
+                index
+            };
+            current.insert((left, right), index);
+        }
+        std::mem::swap(&mut previous, &mut current);
+        current.clear();
+    }
+    spans
 }
 
 fn outside(area: GridRange, cut: GridRange) -> Vec<GridRange> {

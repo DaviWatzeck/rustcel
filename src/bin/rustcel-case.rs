@@ -574,6 +574,43 @@ fn replay_paste_number_formats() -> book::Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct SkipBlanksCase {
+    source_inputs: [Option<String>; 3],
+    destination_inputs: [String; 3],
+}
+
+fn replay_paste_skip_blanks() -> book::Result<()> {
+    let case: SkipBlanksCase =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    for (column, (source, target)) in
+        (1..=3).zip(case.source_inputs.into_iter().zip(case.destination_inputs))
+    {
+        if let Some(input) = source {
+            book.set_user_input(0, 1, column, input)?;
+        }
+        book.set_user_input(0, 4, column, target)?;
+    }
+    book.evaluate();
+    let copy = book.copy_grid(0, GridRange::between((1, 1), (1, 3)))?;
+    let snapshot = |book: &book::Book| [1, 2, 3].map(|column| cell(book, 0, 4, column));
+    let original = snapshot(&book);
+    let (mut edit, _) =
+        book.paste_cell_contents(0, (4, 1), &copy, book::PasteContent::Values, true)?;
+    let updated = snapshot(&book);
+    let changed = edit.len();
+    edit.swap(&mut book);
+    let restored = snapshot(&book) == original;
+    edit.swap(&mut book);
+    let undo_redo = restored && snapshot(&book) == updated;
+    println!(
+        "{}",
+        json!({"cells_written": changed, "undo_redo": undo_redo, "values": updated})
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -1305,6 +1342,7 @@ fn run() -> book::Result<()> {
         Some("paste-link") => return replay_paste_link(),
         Some("paste-column-widths") => return replay_paste_column_widths(),
         Some("paste-number-formats") => return replay_paste_number_formats(),
+        Some("paste-skip-blanks") => return replay_paste_skip_blanks(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

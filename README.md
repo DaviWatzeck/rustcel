@@ -22,6 +22,10 @@ Use **Página Inicial → Colar → Colar fórmulas** ou pressione **Ctrl+Alt+V*
 
 Abra **Página Inicial → Colar** ou **Ctrl+Alt+V** para escolher **Fórmulas e formatos de número** (**L**) ou **Valores e formatos de número** (**U**). Os dois comandos trazem o formato numérico da origem, como data, moeda ou porcentagem, e preservam fontes, preenchimentos, bordas e listas de validação do destino. O primeiro mantém as fórmulas escalares, e o segundo cola os resultados calculados, inclusive de fórmulas matriciais.
 
+## Ignorar em branco
+
+Marque **Ignorar em branco** no diálogo **Colar especial** para preservar as posições do destino correspondentes a células vazias da origem. A opção combina com a colagem de conteúdo, formatos e validação. Zero e fórmulas que exibem texto vazio continuam sendo colados. Toda a colagem pode ser desfeita com **Ctrl+Z**.
+
 ## Colar formatos
 
 Use **Página Inicial → Colar → Colar formatos** ou pressione **Ctrl+Alt+V**, **T** e **Enter** após copiar células no RUSTCEL. O comando aplica fontes, preenchimentos, bordas, alinhamentos e formatos numéricos dentro da mesma pasta de trabalho. Valores, fórmulas, regras de validação e regras de formatação condicional do destino são preservados.

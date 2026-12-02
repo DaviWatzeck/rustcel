@@ -401,7 +401,12 @@ enum PasteChoice {
 
 enum PasteSource {
     Text(String),
-    Cells(Arc<ClipboardBlock>, PasteChoice),
+    Cells(Arc<ClipboardBlock>, PasteChoice, bool),
+}
+
+struct PasteSpecial {
+    choice: PasteChoice,
+    skip_blanks: bool,
 }
 
 struct FilterPane {
@@ -642,7 +647,7 @@ struct App {
     selection_summary: Option<((u32, GridRange), selection_summary::SummaryScan)>,
     header_resize: Option<workspace_ui::HeaderResize>,
     clipboard: Option<(u32, Arc<ClipboardBlock>)>,
-    paste_special: Option<PasteChoice>,
+    paste_special: Option<PasteSpecial>,
     input: String,
     formula_drag: Option<(f32, f32)>,
     cell_editor: Option<CellEditor>,
@@ -2419,7 +2424,7 @@ impl App {
             formatted && (text == block.text || text == block.text.replace("\r\n", "\n"))
         });
         let source = match internal {
-            Some(block) => PasteSource::Cells(Arc::clone(block), PasteChoice::All),
+            Some(block) => PasteSource::Cells(Arc::clone(block), PasteChoice::All, false),
             None => PasteSource::Text(text),
         };
         self.start_paste(ctx, source);
@@ -2433,22 +2438,38 @@ impl App {
 
     fn open_paste_special(&mut self) {
         if self.current_clipboard_block().is_some() {
-            self.paste_special = Some(PasteChoice::All);
+            self.paste_special = Some(PasteSpecial {
+                choice: PasteChoice::All,
+                skip_blanks: false,
+            });
         } else {
             self.status = "Copie células no RUSTCEL para usar Colar especial.".into();
         }
     }
 
     fn paste_copied_cells(&mut self, ctx: &egui::Context, choice: PasteChoice) {
+        self.paste_copied_cells_with(ctx, choice, false);
+    }
+
+    fn paste_copied_cells_with(
+        &mut self,
+        ctx: &egui::Context,
+        choice: PasteChoice,
+        skip_blanks: bool,
+    ) {
         if let Some(block) = self.current_clipboard_block().cloned() {
-            self.start_paste(ctx, PasteSource::Cells(block, choice));
+            self.start_paste(ctx, PasteSource::Cells(block, choice, skip_blanks));
         } else {
             self.status = "Copie células no RUSTCEL para usar Colar especial.".into();
         }
     }
 
     fn show_paste_special(&mut self, ctx: &egui::Context) {
-        let Some(choice) = &mut self.paste_special else {
+        let Some(PasteSpecial {
+            choice,
+            skip_blanks,
+        }) = &mut self.paste_special
+        else {
             return;
         };
         let modal = egui::Modal::new("paste_special".into()).show(ctx, |ui| {
@@ -2494,6 +2515,11 @@ impl App {
             )
             .on_hover_text("Colar os resultados calculados e os formatos numéricos · U");
             ui.separator();
+            ui.add_enabled(
+                *choice != PasteChoice::ColumnWidths,
+                egui::Checkbox::new(skip_blanks, "Ignorar em branco"),
+            );
+            ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let apply =
                     ui.button("OK").clicked() || ui.input(|input| input.key_pressed(Key::Enter));
@@ -2509,8 +2535,8 @@ impl App {
             self.paste_special = None;
             self.paste_copied_cells(ctx, PasteChoice::Link);
         } else if modal.inner.0 {
-            let choice = self.paste_special.take().unwrap();
-            self.paste_copied_cells(ctx, choice);
+            let options = self.paste_special.take().unwrap();
+            self.paste_copied_cells_with(ctx, options.choice, options.skip_blanks);
         }
     }
 
@@ -2525,40 +2551,48 @@ impl App {
         let (sheet, origin) = (self.sheet, (range.top, range.left));
         self.start(ctx.clone(), "Colando células…", move || {
             let (result, message) = match source {
-                PasteSource::Cells(block, PasteChoice::All) => {
-                    (model.paste_grid(sheet, origin, &block), "Seleção colada")
-                }
-                PasteSource::Cells(block, PasteChoice::Values) => {
-                    (model.paste_values(sheet, origin, &block), "Valores colados")
-                }
-                PasteSource::Cells(block, PasteChoice::Formulas) => (
-                    model.paste_formulas(sheet, origin, &block),
-                    "Fórmulas coladas",
-                ),
-                PasteSource::Cells(block, PasteChoice::ValuesAndNumberFormats) => (
-                    model.paste_values_and_number_formats(sheet, origin, &block),
-                    "Valores e formatos numéricos colados",
-                ),
-                PasteSource::Cells(block, PasteChoice::FormulasAndNumberFormats) => (
-                    model.paste_formulas_and_number_formats(sheet, origin, &block),
-                    "Fórmulas e formatos numéricos colados",
-                ),
-                PasteSource::Cells(block, PasteChoice::Formats) => {
-                    let result = model
-                        .paste_formats(sheet, origin, &block)
-                        .map(|(edit, range)| (edit, Some(range)));
-                    return Finished::Styled(model, result);
-                }
-                PasteSource::Cells(block, PasteChoice::Validation) => {
-                    let result = model.paste_validation(sheet, range, &block);
-                    return Finished::ValidationPasted(model, result);
-                }
-                PasteSource::Cells(block, PasteChoice::ColumnWidths) => {
-                    let result = model.paste_column_widths(sheet, range, &block);
-                    return Finished::ColumnWidthsPasted(model, result);
-                }
-                PasteSource::Cells(block, PasteChoice::Link) => {
-                    (model.paste_link(sheet, origin, &block), "Vínculos colados")
+                PasteSource::Cells(block, choice, skip_blanks) => {
+                    use book::PasteContent;
+                    let (content, message) = match choice {
+                        PasteChoice::All => (PasteContent::All, "Seleção colada"),
+                        PasteChoice::Values => (PasteContent::Values, "Valores colados"),
+                        PasteChoice::Formulas => (PasteContent::Formulas, "Fórmulas coladas"),
+                        PasteChoice::ValuesAndNumberFormats => (
+                            PasteContent::ValuesAndNumberFormats,
+                            "Valores e formatos numéricos colados",
+                        ),
+                        PasteChoice::FormulasAndNumberFormats => (
+                            PasteContent::FormulasAndNumberFormats,
+                            "Fórmulas e formatos numéricos colados",
+                        ),
+                        PasteChoice::Formats => {
+                            let result = model
+                                .paste_formats_with(sheet, origin, &block, skip_blanks)
+                                .map(|(edit, range)| (edit, Some(range)));
+                            return Finished::Styled(model, result);
+                        }
+                        PasteChoice::Validation => {
+                            let result =
+                                model.paste_validation_with(sheet, range, &block, skip_blanks);
+                            return Finished::ValidationPasted(model, result);
+                        }
+                        PasteChoice::ColumnWidths => {
+                            let result = model.paste_column_widths(sheet, range, &block);
+                            return Finished::ColumnWidthsPasted(model, result);
+                        }
+                        PasteChoice::Link => {
+                            let result = model.paste_link(sheet, origin, &block);
+                            return Finished::BlockEdited(
+                                model,
+                                result.map(|(edit, range)| (edit, Some(range))),
+                                "Vínculos colados",
+                            );
+                        }
+                    };
+                    (
+                        model.paste_cell_contents(sheet, origin, &block, content, skip_blanks),
+                        message,
+                    )
                 }
                 PasteSource::Text(text) => {
                     (model.paste_text(sheet, origin, &text), "Seleção colada")
@@ -9404,7 +9438,7 @@ mod tests {
 
         app.start_paste(
             &ctx,
-            PasteSource::Cells(Arc::new(copy), PasteChoice::Formulas),
+            PasteSource::Cells(Arc::new(copy), PasteChoice::Formulas, false),
         );
         finish_job(&mut app, &ctx);
         assert_eq!(app.selection(), GridRange::between((5, 4), (6, 4)));
@@ -9451,7 +9485,7 @@ mod tests {
         app.go_to("D5").unwrap();
         app.start_paste(
             &ctx,
-            PasteSource::Cells(Arc::new(copy), PasteChoice::Formats),
+            PasteSource::Cells(Arc::new(copy), PasteChoice::Formats, false),
         );
         finish_job(&mut app, &ctx);
         let bold = |app: &App| {
@@ -9499,7 +9533,7 @@ mod tests {
         app.go_to("D5:D8").unwrap();
         app.start_paste(
             &ctx,
-            PasteSource::Cells(Arc::new(copy), PasteChoice::Validation),
+            PasteSource::Cells(Arc::new(copy), PasteChoice::Validation, false),
         );
         finish_job(&mut app, &ctx);
         let has_list = |app: &App, row| app.model.as_ref().unwrap().has_list_choices(0, row, 4);
@@ -9530,7 +9564,10 @@ mod tests {
             .unwrap();
         app.load(book, "Vínculo".into());
         app.go_to("D5").unwrap();
-        app.start_paste(&ctx, PasteSource::Cells(Arc::new(copy), PasteChoice::Link));
+        app.start_paste(
+            &ctx,
+            PasteSource::Cells(Arc::new(copy), PasteChoice::Link, false),
+        );
         finish_job(&mut app, &ctx);
         assert_eq!(app.input, "=$A$2");
         assert!(app.status.starts_with("Vínculos colados"));
@@ -9565,7 +9602,7 @@ mod tests {
         assert_eq!(widths(&app), [72., 90.]);
         app.start_paste(
             &ctx,
-            PasteSource::Cells(Arc::new(copy), PasteChoice::ColumnWidths),
+            PasteSource::Cells(Arc::new(copy), PasteChoice::ColumnWidths, false),
         );
         finish_job(&mut app, &ctx);
         assert_eq!(widths(&app), [162., 162.]);
@@ -9587,7 +9624,11 @@ mod tests {
         app.load(blank_workspace(), "Colagem".into());
         app.go_to("B3:D8").unwrap();
         let selection = app.selection();
-        app.paste_special = Some(PasteChoice::All);
+        app.paste_special = Some(PasteSpecial {
+            choice: PasteChoice::All,
+            skip_blanks: false,
+        });
+        let choice = |app: &App| app.paste_special.as_ref().map(|options| options.choice);
         frame(&mut app, &ctx, vec![]);
         let dialog = frame(
             &mut app,
@@ -9595,21 +9636,24 @@ mod tests {
             vec![shortcut(Key::V, egui::Modifiers::NONE)],
         );
         assert!(visible_label(&dialog, "Valores").is_some());
-        assert!(app.paste_special == Some(PasteChoice::Values));
+        assert!(choice(&app) == Some(PasteChoice::Values));
+        let checkbox = visible_label(&dialog, "Ignorar em branco").unwrap();
+        click_position(&mut app, &ctx, checkbox, egui::PointerButton::Primary);
+        assert!(app.paste_special.as_ref().unwrap().skip_blanks);
         let dialog = frame(
             &mut app,
             &ctx,
             vec![shortcut(Key::F, egui::Modifiers::NONE)],
         );
         assert!(visible_label(&dialog, "Fórmulas").is_some());
-        assert!(app.paste_special == Some(PasteChoice::Formulas));
+        assert!(choice(&app) == Some(PasteChoice::Formulas));
         let dialog = frame(
             &mut app,
             &ctx,
             vec![shortcut(Key::T, egui::Modifiers::NONE)],
         );
         assert!(visible_label(&dialog, "Formatos").is_some());
-        assert!(app.paste_special == Some(PasteChoice::Formats));
+        assert!(choice(&app) == Some(PasteChoice::Formats));
         let dialog = frame(
             &mut app,
             &ctx,
@@ -9617,28 +9661,29 @@ mod tests {
         );
         assert!(visible_label(&dialog, "Validação").is_some());
         assert!(visible_label(&dialog, "Colar vínculo").is_some());
-        assert!(app.paste_special == Some(PasteChoice::Validation));
+        assert!(choice(&app) == Some(PasteChoice::Validation));
         let dialog = frame(
             &mut app,
             &ctx,
             vec![shortcut(Key::W, egui::Modifiers::NONE)],
         );
         assert!(visible_label(&dialog, "Larguras de coluna").is_some());
-        assert!(app.paste_special == Some(PasteChoice::ColumnWidths));
+        assert!(choice(&app) == Some(PasteChoice::ColumnWidths));
         let dialog = frame(
             &mut app,
             &ctx,
             vec![shortcut(Key::L, egui::Modifiers::NONE)],
         );
         assert!(visible_label(&dialog, "Fórmulas e formatos de número").is_some());
-        assert!(app.paste_special == Some(PasteChoice::FormulasAndNumberFormats));
+        assert!(choice(&app) == Some(PasteChoice::FormulasAndNumberFormats));
         let dialog = frame(
             &mut app,
             &ctx,
             vec![shortcut(Key::U, egui::Modifiers::NONE)],
         );
         assert!(visible_label(&dialog, "Valores e formatos de número").is_some());
-        assert!(app.paste_special == Some(PasteChoice::ValuesAndNumberFormats));
+        assert!(choice(&app) == Some(PasteChoice::ValuesAndNumberFormats));
+        assert!(app.paste_special.as_ref().unwrap().skip_blanks);
         frame(
             &mut app,
             &ctx,
