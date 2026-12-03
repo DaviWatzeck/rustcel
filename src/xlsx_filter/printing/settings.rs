@@ -19,6 +19,22 @@ pub enum PagePaper {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrintPageOrder {
+    #[default]
+    DownThenOver,
+    OverThenDown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrintCellErrors {
+    #[default]
+    Displayed,
+    Blank,
+    Dash,
+    NotAvailable,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PrintScaleMode {
     #[default]
     Percentage,
@@ -85,6 +101,11 @@ pub struct PageSettings {
     pub center_vertically: bool,
     pub print_grid_lines: bool,
     pub print_headings: bool,
+    pub first_page_number: Option<i32>,
+    pub page_order: PrintPageOrder,
+    pub cell_errors: PrintCellErrors,
+    pub black_and_white: bool,
+    pub draft: bool,
 }
 
 type Attributes = BTreeMap<String, String>;
@@ -190,12 +211,13 @@ impl PrintElements {
                 .unwrap_or(default)
         };
         let defaults = PageMargins::default();
-        let option = |name: &str| {
-            matches!(
-                self.options.get(name).map(String::as_str),
-                Some("1" | "true")
-            )
-        };
+        let option = |name: &str| boolean_attribute(&self.options, name);
+        let first_page_number = self
+            .setup
+            .get("firstPageNumber")
+            .filter(|_| boolean_attribute(&self.setup, "useFirstPageNumber"))
+            .and_then(|value| value.parse::<u32>().ok())
+            .map(|number| number as i32);
         PageSettings {
             orientation,
             paper,
@@ -212,6 +234,19 @@ impl PrintElements {
             center_vertically: option("verticalCentered"),
             print_grid_lines: option("gridLines"),
             print_headings: option("headings"),
+            first_page_number,
+            page_order: match self.setup.get("pageOrder").map(String::as_str) {
+                Some("overThenDown") => PrintPageOrder::OverThenDown,
+                _ => PrintPageOrder::DownThenOver,
+            },
+            cell_errors: match self.setup.get("errors").map(String::as_str) {
+                Some("blank") => PrintCellErrors::Blank,
+                Some("dash") => PrintCellErrors::Dash,
+                Some("NA") => PrintCellErrors::NotAvailable,
+                _ => PrintCellErrors::Displayed,
+            },
+            black_and_white: boolean_attribute(&self.setup, "blackAndWhite"),
+            draft: boolean_attribute(&self.setup, "draft"),
         }
     }
 
@@ -237,6 +272,7 @@ impl PrintElements {
             next.header_footer = xml;
         }
         next.set_scale(before.scale, settings.scale)?;
+        next.set_output_options(before, settings);
         if before.orientation != settings.orientation {
             let orientation = match settings.orientation {
                 PageOrientation::PrinterDefault => "default",
@@ -306,6 +342,47 @@ impl PrintElements {
         Ok(Some(next))
     }
 
+    fn set_output_options(&mut self, before: PageSettings, next: PageSettings) {
+        if before.first_page_number != next.first_page_number {
+            if let Some(number) = next.first_page_number {
+                // Excel stores signed page numbers as unsigned 32-bit values in XLSX.
+                self.setup
+                    .insert("firstPageNumber".into(), (number as u32).to_string());
+                self.setup.insert("useFirstPageNumber".into(), "1".into());
+            } else {
+                self.setup.remove("useFirstPageNumber");
+            }
+        }
+        if before.page_order != next.page_order {
+            let order = match next.page_order {
+                PrintPageOrder::DownThenOver => None,
+                PrintPageOrder::OverThenDown => Some("overThenDown"),
+            };
+            set_attribute(&mut self.setup, "pageOrder", order);
+        }
+        if before.cell_errors != next.cell_errors {
+            let value = match next.cell_errors {
+                PrintCellErrors::Displayed => None,
+                PrintCellErrors::Blank => Some("blank"),
+                PrintCellErrors::Dash => Some("dash"),
+                PrintCellErrors::NotAvailable => Some("NA"),
+            };
+            set_attribute(&mut self.setup, "errors", value);
+        }
+        for (name, original, value) in [
+            (
+                "blackAndWhite",
+                before.black_and_white,
+                next.black_and_white,
+            ),
+            ("draft", before.draft, next.draft),
+        ] {
+            if original != value {
+                set_attribute(&mut self.setup, name, value.then_some("1"));
+            }
+        }
+    }
+
     fn set_scale(&mut self, before: PrintScale, next: PrintScale) -> Result<()> {
         if !PrintScale::valid_percentage(next.percentage) {
             return Err("Informe uma escala de 10% a 400%.".into());
@@ -349,6 +426,18 @@ impl PrintElements {
         }
         xml.push_str(&self.header_footer);
         xml
+    }
+}
+
+fn boolean_attribute(attributes: &Attributes, name: &str) -> bool {
+    matches!(attributes.get(name).map(String::as_str), Some("1" | "true"))
+}
+
+fn set_attribute(attributes: &mut Attributes, name: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        attributes.insert(name.into(), value.into());
+    } else {
+        attributes.remove(name);
     }
 }
 

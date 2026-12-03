@@ -1,8 +1,8 @@
 use super::header_footer_ui;
 use eframe::egui;
 use rustcel::book::{
-    HeaderFooterSettings, PageMargins, PageOrientation, PagePaper, PageSettings, PrintScale,
-    PrintScaleMode,
+    HeaderFooterSettings, PageMargins, PageOrientation, PagePaper, PageSettings, PrintCellErrors,
+    PrintPageOrder, PrintScale, PrintScaleMode,
 };
 
 const CENTIMETERS_PER_INCH: f64 = 2.54;
@@ -32,6 +32,7 @@ pub(super) struct Dialog {
     percentage: String,
     pages_wide: String,
     pages_tall: String,
+    first_page: String,
     tab: Tab,
     header_footer: Result<header_footer_ui::Editor, String>,
 }
@@ -39,7 +40,9 @@ pub(super) struct Dialog {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tab {
     Page,
+    Margins,
     HeaderFooter,
+    Sheet,
 }
 
 pub(super) enum Action {
@@ -62,6 +65,9 @@ impl Dialog {
             percentage: settings.scale.percentage.to_string(),
             pages_wide: page_count_label(settings.scale.width),
             pages_tall: page_count_label(settings.scale.height),
+            first_page: settings
+                .first_page_number
+                .map_or_else(String::new, |n| n.to_string()),
             tab,
             header_footer: header_footer.map(header_footer_ui::Editor::new),
         }
@@ -207,6 +213,18 @@ impl Dialog {
         ui.separator();
         self.show_scale(ui);
         ui.separator();
+        ui.horizontal(|ui| {
+            let label = ui.label("Número da primeira página");
+            let input = egui::TextEdit::singleline(&mut self.first_page)
+                .hint_text("Automático")
+                .desired_width(95.);
+            if ui.add(input).labelled_by(label.id).changed() {
+                self.error = None;
+            }
+        });
+    }
+
+    fn show_margins(&mut self, ui: &mut egui::Ui) {
         ui.strong("Margens em cm");
         egui::Grid::new("page_margins")
             .spacing(egui::vec2(11., 4.))
@@ -234,6 +252,10 @@ impl Dialog {
             ui.checkbox(&mut self.settings.center_horizontally, "Horizontalmente");
             ui.checkbox(&mut self.settings.center_vertically, "Verticalmente");
         });
+    }
+
+    fn show_sheet(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Opções de impressão");
         ui.checkbox(
             &mut self.settings.print_grid_lines,
             "Imprimir linhas de grade",
@@ -242,20 +264,95 @@ impl Dialog {
             &mut self.settings.print_headings,
             "Imprimir letras das colunas e números das linhas",
         );
+        ui.checkbox(&mut self.settings.black_and_white, "Preto e branco");
+        ui.checkbox(&mut self.settings.draft, "Qualidade de rascunho")
+            .on_hover_text("A disponibilidade depende da impressora.");
+        ui.horizontal(|ui| {
+            ui.label("Erros de célula");
+            let choices = [
+                (PrintCellErrors::Displayed, "Como exibidos"),
+                (PrintCellErrors::Blank, "Em branco"),
+                (PrintCellErrors::Dash, "Traços duplos (--)"),
+                (PrintCellErrors::NotAvailable, "#N/A"),
+            ];
+            let selected = choices
+                .iter()
+                .find(|(value, _)| *value == self.settings.cell_errors)
+                .map(|(_, label)| *label)
+                .unwrap();
+            egui::ComboBox::from_id_salt("print_cell_errors")
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for (value, label) in choices {
+                        ui.selectable_value(&mut self.settings.cell_errors, value, label);
+                    }
+                });
+        });
+        ui.separator();
+        ui.strong("Ordem das páginas");
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.radio_value(
+                    &mut self.settings.page_order,
+                    PrintPageOrder::DownThenOver,
+                    "Para baixo e depois à direita",
+                );
+                ui.radio_value(
+                    &mut self.settings.page_order,
+                    PrintPageOrder::OverThenDown,
+                    "À direita e depois para baixo",
+                );
+            });
+            let pages = match self.settings.page_order {
+                PrintPageOrder::DownThenOver => [[1, 3], [2, 4]],
+                PrintPageOrder::OverThenDown => [[1, 2], [3, 4]],
+            };
+            egui::Grid::new("print_page_order_preview")
+                .spacing(egui::vec2(4., 4.))
+                .show(ui, |ui| {
+                    for row in pages {
+                        for number in row {
+                            egui::Frame::new()
+                                .fill(ui.visuals().extreme_bg_color)
+                                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .show(ui, |ui| ui.label(number.to_string()));
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+
+    fn applied_settings(&self) -> Result<PageSettings, String> {
+        Ok(PageSettings {
+            scale: self.scale()?,
+            margins: self.margins()?,
+            first_page_number: first_page_number(&self.first_page)?,
+            ..self.settings
+        })
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context) -> Option<Action> {
         let mut action = None;
         let modal = egui::Modal::new(egui::Id::new("page_setup")).show(ctx, |ui| {
-            ui.set_width(if self.tab == Tab::Page { 410. } else { 500. });
+            ui.set_width(if self.tab == Tab::HeaderFooter {
+                500.
+            } else {
+                410.
+            });
             ui.heading("Configurar página");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Page, "Página");
+                ui.selectable_value(&mut self.tab, Tab::Margins, "Margens");
                 ui.selectable_value(&mut self.tab, Tab::HeaderFooter, "Cabeçalho e rodapé");
+                ui.selectable_value(&mut self.tab, Tab::Sheet, "Planilha");
             });
             ui.separator();
             match self.tab {
                 Tab::Page => self.show_page(ui),
+                Tab::Margins => self.show_margins(ui),
+                Tab::Sheet => self.show_sheet(ui),
                 Tab::HeaderFooter => match &mut self.header_footer {
                     Ok(editor) => {
                         if editor.show(ui) {
@@ -273,13 +370,7 @@ impl Dialog {
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("OK").clicked() {
-                    match self.scale().and_then(|scale| {
-                        self.margins().map(|margins| PageSettings {
-                            scale,
-                            margins,
-                            ..self.settings
-                        })
-                    }) {
+                    match self.applied_settings() {
                         Ok(settings) => action = Some(Action::Apply(settings)),
                         Err(error) => self.error = Some(error),
                     }
@@ -295,6 +386,19 @@ impl Dialog {
             action
         }
     }
+}
+
+fn first_page_number(input: &str) -> Result<Option<i32>, String> {
+    let input = input.trim();
+    if input.is_empty()
+        || input.eq_ignore_ascii_case("auto")
+        || input.to_lowercase() == "automático"
+    {
+        return Ok(None);
+    }
+    input.parse::<i32>().map(Some).map_err(|_| {
+        "Informe um número inteiro para a primeira página ou deixe o campo em branco.".into()
+    })
 }
 
 fn page_count_label(value: u32) -> String {
@@ -381,5 +485,17 @@ mod tests {
                 ..PrintScale::default()
             }
         );
+    }
+
+    #[test]
+    fn first_page_field_accepts_automatic_and_signed_integers() {
+        assert_eq!(first_page_number(" ").unwrap(), None);
+        assert_eq!(first_page_number("Automático").unwrap(), None);
+        assert_eq!(first_page_number("aUtO").unwrap(), None);
+        assert_eq!(first_page_number("0").unwrap(), Some(0));
+        assert_eq!(first_page_number("-2").unwrap(), Some(-2));
+        assert_eq!(first_page_number("12").unwrap(), Some(12));
+        assert!(first_page_number("3,5").is_err());
+        assert!(first_page_number("2147483648").is_err());
     }
 }

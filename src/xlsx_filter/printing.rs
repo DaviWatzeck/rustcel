@@ -17,7 +17,8 @@ pub(crate) use page_breaks::{PageBreakAxisEdit, PageBreaks};
 pub(crate) use ranges::{PrintRanges, is_print_name};
 pub(crate) use settings::PrintElements;
 pub use settings::{
-    PageMargins, PageOrientation, PagePaper, PageSettings, PrintScale, PrintScaleMode,
+    PageMargins, PageOrientation, PagePaper, PageSettings, PrintCellErrors, PrintPageOrder,
+    PrintScale, PrintScaleMode,
 };
 
 pub(crate) const PRINTER_CONTENT_TYPE: &str =

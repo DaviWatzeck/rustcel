@@ -1,6 +1,6 @@
 pub use crate::xlsx_filter::{
     HeaderFooterSections, HeaderFooterSettings, PageMargins, PageOrientation, PagePaper,
-    PageSettings, PrintScale, PrintScaleMode, PrintedPageText,
+    PageSettings, PrintCellErrors, PrintPageOrder, PrintScale, PrintScaleMode, PrintedPageText,
 };
 use crate::{
     filter::{
@@ -5347,7 +5347,6 @@ mod tests {
         let settings = PageSettings {
             orientation: PageOrientation::Landscape,
             paper: PagePaper::Standard(9),
-            scale: original.scale,
             margins: PageMargins {
                 left: 0.5,
                 right: 0.4,
@@ -5360,6 +5359,7 @@ mod tests {
             center_vertically: true,
             print_grid_lines: true,
             print_headings: true,
+            ..original
         };
         let mut edit = book.edit_page_settings(0, settings).unwrap().unwrap();
         assert!(book.edit_page_settings(0, settings).unwrap().is_none());
@@ -5405,6 +5405,73 @@ mod tests {
         };
         reopened.edit_page_settings(0, next).unwrap().unwrap();
         assert_eq!(reopened.page_settings(0), next);
+    }
+
+    #[test]
+    fn output_options_roundtrip_and_restore_automatic_page_numbering() {
+        let mut book = blank();
+        book.add_sheet("Resumo").unwrap();
+        book.set_user_input(1, 2, 1, "=1/0".into()).unwrap();
+        let original = book.page_settings(1);
+        let mut header = HeaderFooterSettings::default();
+        header.regular.footer.center = "Página &P de &N".into();
+        let custom = PageSettings {
+            first_page_number: Some(7),
+            page_order: PrintPageOrder::OverThenDown,
+            cell_errors: PrintCellErrors::NotAvailable,
+            black_and_white: true,
+            draft: true,
+            ..original
+        };
+        let mut edit = book
+            .edit_print_configuration(1, custom, Some(&header))
+            .unwrap()
+            .unwrap();
+        edit.swap(&mut book).unwrap();
+        assert_eq!(book.page_settings(1), original);
+        edit.swap(&mut book).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opcoes.xlsx");
+        save(&book, &path).unwrap();
+        let (mut opened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(opened.page_settings(0), PageSettings::default());
+        assert_eq!(opened.page_settings(1), custom);
+        assert_eq!(opened.print_header_footer(1).unwrap(), header);
+        assert_eq!(opened.get_formatted_cell_value(1, 2, 1).unwrap(), "#DIV/0!");
+
+        for cell_errors in [
+            PrintCellErrors::Displayed,
+            PrintCellErrors::Blank,
+            PrintCellErrors::Dash,
+        ] {
+            let next = PageSettings {
+                first_page_number: None,
+                cell_errors,
+                ..custom
+            };
+            opened.edit_page_settings(1, next).unwrap();
+            save(&opened, &path).unwrap();
+            let (reopened, limits) = open(&path).unwrap();
+            assert!(limits.is_empty());
+            assert_eq!(reopened.page_settings(1), next);
+            let xml = reopened.print_layouts[&1].elements.render();
+            assert!(!xml.contains("useFirstPageNumber"));
+            assert!(xml.contains("firstPageNumber=\"7\""));
+        }
+        let negative = PageSettings {
+            first_page_number: Some(-2),
+            ..custom
+        };
+        opened.edit_page_settings(1, negative).unwrap();
+        assert_eq!(opened.page_settings(1), negative);
+        assert!(
+            opened.print_layouts[&1]
+                .elements
+                .render()
+                .contains("firstPageNumber=\"4294967294\"")
+        );
     }
 
     #[test]

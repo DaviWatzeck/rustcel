@@ -24,11 +24,13 @@ Cada aba guarda seus próprios títulos no XLSX. A área de impressão e as queb
 
 ## Configurar página
 
-Em **Layout da Página → Configurar Página**, escolha orientação e tamanho do papel, ajuste as margens em centímetros e defina se deseja centralizar a planilha na página. O mesmo diálogo permite incluir linhas de grade, letras das colunas e números das linhas na impressão.
+Em **Layout da Página → Configurar Página**, escolha orientação e tamanho do papel na aba **Página**. Edite as medidas em centímetros e a centralização em **Margens**. A aba **Planilha** reúne as opções para imprimir linhas de grade, letras das colunas e números das linhas.
 
 As escolhas são gravadas por aba no XLSX e podem ser desfeitas com **Ctrl+Z**. A configuração de impressão é independente da exibição das linhas de grade e dos cabeçalhos na tela.
 
 Em **Dimensionamento**, escolha **Percentual** para imprimir de 10% a 400% do tamanho original ou **Ajustar a páginas** para limitar a largura e a altura. Por exemplo, informe `1` na largura e deixe a altura em branco para imprimir todas as colunas juntas e usar quantas páginas forem necessárias na vertical. Quando o ajuste por páginas está ativo, as quebras manuais ficam guardadas para a escala percentual.
+
+Informe **Número da primeira página** para iniciar a numeração em outro número. Deixe o campo em branco para numeração automática. Na aba **Planilha**, escolha a ordem das páginas e, se desejar, ative a impressão em preto e branco ou em rascunho. O campo **Erros de célula** controla como os erros serão impressos, preservando os valores e fórmulas na planilha.
 
 ## Cabeçalho e rodapé de impressão
 

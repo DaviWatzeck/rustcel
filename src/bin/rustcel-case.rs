@@ -2698,6 +2698,47 @@ fn replay_page_settings() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_print_output_options() -> book::Result<()> {
+    use book::{PageSettings, PrintCellErrors, PrintPageOrder};
+    let mut book = book::blank();
+    book.set_user_input(0, 1, 1, "=1/0".into())?;
+    let custom = PageSettings {
+        first_page_number: Some(7),
+        page_order: PrintPageOrder::OverThenDown,
+        cell_errors: PrintCellErrors::Dash,
+        black_and_white: true,
+        draft: true,
+        ..PageSettings::default()
+    };
+    book.edit_page_settings(0, custom)?;
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = dir.path().join("opcoes-de-impressao.xlsx");
+    book::save(&book, &path)?;
+    let (mut opened, limitations) = book::open(&path)?;
+    let original = opened.page_settings(0);
+    let automatic = PageSettings {
+        first_page_number: None,
+        ..original
+    };
+    let mut reset = opened
+        .edit_page_settings(0, automatic)?
+        .ok_or("Numeração não atualizada.")?;
+    let reset_to_auto = opened.page_settings(0) == automatic;
+    reset.swap(&mut opened)?;
+    println!(
+        "{}",
+        json!({
+            "first_page": original.first_page_number,
+            "limitations": limitations,
+            "reset_to_auto": reset_to_auto,
+            "restored": opened.page_settings(0) == custom,
+            "roundtrip": original == custom,
+            "sheet_error": opened.get_formatted_cell_value(0, 1, 1)?,
+        })
+    );
+    Ok(())
+}
+
 fn replay_print_header_footer() -> book::Result<()> {
     let mut book = book::blank();
     let mut header_footer = book.print_header_footer(0)?;
@@ -2875,6 +2916,12 @@ fn run() -> book::Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "print-header-footer") {
         return replay_print_header_footer();
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "print-output-options")
+    {
+        return replay_print_output_options();
     }
     if args.first().is_some_and(|arg| arg == "outline") {
         return replay_outline();

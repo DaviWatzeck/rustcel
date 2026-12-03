@@ -9685,21 +9685,31 @@ mod tests {
                 .print_grid_lines
         };
         click(&mut app, "Configurar Página");
+        click(&mut app, "Planilha");
         click(&mut app, "Imprimir linhas de grade");
         click(&mut app, "Cancelar");
         assert!(!print_lines(&app));
         click(&mut app, "Configurar Página");
+        click(&mut app, "Planilha");
         click(&mut app, "Imprimir linhas de grade");
+        click(&mut app, "Preto e branco");
+        click(&mut app, "À direita e depois para baixo");
         click(&mut app, "OK");
         assert!(app.page_setup.is_none());
         assert!(print_lines(&app));
+        let output = |app: &App| app.model.as_ref().unwrap().page_settings(0);
+        assert!(output(&app).black_and_white);
+        assert_eq!(output(&app).page_order, book::PrintPageOrder::OverThenDown);
         assert!(app.model.as_ref().unwrap().workbook.worksheets[0].show_grid_lines);
         app.history(&ctx, false);
         finish_job(&mut app, &ctx);
         assert!(!print_lines(&app));
+        assert!(!output(&app).black_and_white);
+        assert_eq!(output(&app).page_order, book::PrintPageOrder::DownThenOver);
         app.history(&ctx, true);
         finish_job(&mut app, &ctx);
         assert!(print_lines(&app));
+        assert!(output(&app).black_and_white);
     }
 
     #[test]

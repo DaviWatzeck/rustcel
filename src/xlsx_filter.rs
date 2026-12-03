@@ -37,7 +37,7 @@ mod watches;
 pub(crate) use ignored_errors::IgnoredErrors;
 pub use printing::{
     HeaderFooterSections, HeaderFooterSettings, PageBreak, PageMargins, PageOrientation, PagePaper,
-    PageSettings, PrintScale, PrintScaleMode, PrintedPageText,
+    PageSettings, PrintCellErrors, PrintPageOrder, PrintScale, PrintScaleMode, PrintedPageText,
 };
 use printing::{PRINTER_CONTENT_TYPE, printer_part, printer_relationship};
 pub(crate) use printing::{
