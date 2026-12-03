@@ -2314,6 +2314,81 @@ fn replay_horizontal_sort() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_subtotal() -> book::Result<()> {
+    use book::{SubtotalFunction, SubtotalOptions};
+    let mut sheet = book::blank();
+    sheet.paste_text(0, (1, 1), "Grupo\tValor\nA\t10\nA\t20\nB\t90")?;
+    let area = GridRange::between((1, 1), (4, 2));
+    let mut edit = sheet.insert_subtotals(
+        0,
+        SubtotalOptions {
+            area,
+            group_by: 1,
+            subgroup_by: None,
+            columns: vec![2],
+            function: SubtotalFunction::Average,
+            summary_below: true,
+        },
+    )?;
+    edit.swap(&mut sheet)?;
+    let undone = sheet.get_formatted_cell_value(0, 4, 2)?;
+    edit.swap(&mut sheet)?;
+    let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = temp.path().join("subtotal.xlsx");
+    book::save(&sheet, &path)?;
+    let (reopened, limitations) = book::open(&path)?;
+    println!(
+        "{}",
+        json!({
+            "average_a": reopened.get_formatted_cell_value(0, 4, 2)?,
+            "average_b": reopened.get_formatted_cell_value(0, 6, 2)?,
+            "average_all": reopened.get_formatted_cell_value(0, 7, 2)?,
+            "limitations": limitations,
+            "outline_depth": reopened.workbook.worksheets[0].outline.rows.max_depth(),
+            "undone": undone,
+        })
+    );
+    Ok(())
+}
+
+fn measure_subtotal() -> book::Result<()> {
+    use book::{SubtotalFunction, SubtotalOptions};
+    const ROWS: i32 = 400_000;
+    const PER_GROUP: i32 = 400;
+    let mut sheet = book::blank();
+    sheet.paste_text(0, (1, 1), "Grupo\tValor")?;
+    for index in 0..ROWS {
+        sheet.update_cell_with_number(0, index + 2, 1, f64::from(index / PER_GROUP + 1))?;
+        sheet.update_cell_with_number(0, index + 2, 2, 1.)?;
+    }
+    let start = Instant::now();
+    let edit = sheet.insert_subtotals(
+        0,
+        SubtotalOptions {
+            area: GridRange::between((1, 1), (ROWS + 1, 2)),
+            group_by: 1,
+            subgroup_by: None,
+            columns: vec![2],
+            function: SubtotalFunction::Sum,
+            summary_below: true,
+        },
+    )?;
+    let write_ms = start.elapsed().as_millis();
+    if edit.subtotal_count() != (ROWS / PER_GROUP) as usize
+        || sheet.get_cell_value_by_index(0, 2 + PER_GROUP, 2)?
+            != CellValue::Number(f64::from(PER_GROUP))
+        || sheet.get_cell_value_by_index(0, ROWS + 2 + ROWS / PER_GROUP, 2)?
+            != CellValue::Number(f64::from(ROWS))
+    {
+        return Err("Os subtotais da lista grande não conferem.".into());
+    }
+    println!(
+        "{}",
+        json!({ "detail_rows": ROWS, "subtotals": edit.subtotal_count(), "write_ms": write_ms })
+    );
+    Ok(())
+}
+
 fn run() -> book::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "outline") {
@@ -2330,6 +2405,12 @@ fn run() -> book::Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "sort-horizontal") {
         return replay_horizontal_sort();
+    }
+    if args.first().is_some_and(|arg| arg == "subtotal") {
+        if args.get(1).is_some_and(|arg| arg == "--measure") {
+            return measure_subtotal();
+        }
+        return replay_subtotal();
     }
     if args.first().is_some_and(|arg| arg == "deadline-scenario") {
         return run_deadline_scenario(&args[1..]);

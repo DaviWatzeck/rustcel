@@ -127,6 +127,12 @@ Para classificar linhas agrupadas, selecione os grupos completos com suas linhas
 
 Ao salvar pelo RUSTCEL, linhas e colunas ocultadas manualmente continuam ocultas quando o grupo é expandido após reabrir o XLSX. O arquivo também preserva o estado de grupos aninhados que usam a mesma linha ou coluna de resumo. Esses detalhes adicionais podem ser descartados por outros programas que regravem a pasta de trabalho.
 
+## Inserir subtotais
+
+Selecione uma lista com cabeçalhos e abra **Dados → Estrutura de Tópicos → Subtotal**. Escolha a coluna que muda a cada grupo, a função e as colunas que recebem os cálculos. Você pode indicar uma segunda categoria e colocar os resumos acima ou abaixo dos detalhes.
+
+O RUSTCEL insere fórmulas `SUBTOTAL`, um total geral e grupos recolhíveis. O total geral usa os registros de detalhe. O comando opera em listas fora de tabelas e sem grupos de linhas existentes na seleção. **Ctrl+Z** desfaz toda a inserção.
+
 ## Classificar da esquerda para a direita
 
 Para ordenar colunas, selecione um intervalo sem tabela nem AutoFiltro e abra **Dados → Classificar**. Em **Orientação**, escolha **Da esquerda para a direita** e selecione a linha que define a ordem. Colunas ocultas fora dos grupos ficam no lugar. Para mover grupos de colunas, inclua seus resumos e todas as linhas usadas nessas colunas.

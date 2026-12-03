@@ -25,6 +25,7 @@ mod selection_names_ui;
 mod selection_summary;
 mod series_ui;
 mod sort_ui;
+mod subtotal_ui;
 mod text_columns_ui;
 mod text_export_ui;
 mod text_import_ui;
@@ -176,6 +177,12 @@ enum Finished {
     TableOptions(Book, book::Result<TableDialog>),
     TableCreated(Book, book::Result<CreateTableEdit>),
     TotalsChanged(Book, book::Result<Option<TotalsEdit>>),
+    SubtotalOptions(Book, book::Result<subtotal_ui::Dialog>),
+    SubtotalsChanged(
+        Book,
+        book::Result<book::SubtotalEdit>,
+        Option<(Filter, Vec<i32>)>,
+    ),
     Tabs(Book, book::Result<Option<TabEdit>>, u32),
     SheetStructure(
         Book,
@@ -282,6 +289,7 @@ enum SheetEdit {
     Search(SearchEdit),
     Table(CreateTableEdit),
     Totals(TotalsEdit),
+    Subtotals(book::SubtotalEdit),
     Tabs(TabEdit),
     Scenario(book::ScenarioEdit),
     Filter(FilterEdit),
@@ -320,6 +328,7 @@ impl SheetEdit {
             Self::Rows(edit) => edit.swap(book),
             Self::Dimension(edit) => edit.swap(book),
             Self::Outline(edit) => edit.swap(book),
+            Self::Subtotals(edit) => edit.swap(book),
             Self::PrintArea(edit) => edit.swap(book),
             Self::Names(edit) => {
                 edit.swap(book);
@@ -781,6 +790,7 @@ struct App {
     address_draft: Option<String>,
     table_dialog: Option<TableDialog>,
     totals_dialog: Option<TotalsDialog>,
+    subtotal_dialog: Option<subtotal_ui::Dialog>,
     tab_dialog: Option<TabDialog>,
     tab_drag: Option<u32>,
     tab_divider_drag: Option<(f32, f32)>,
@@ -952,6 +962,7 @@ impl App {
             address_draft: None,
             table_dialog: None,
             totals_dialog: None,
+            subtotal_dialog: None,
             tab_dialog: None,
             tab_drag: None,
             tab_divider_drag: None,
@@ -1823,6 +1834,28 @@ impl App {
                     Err(error) => self.status = error,
                 }
             }
+            Finished::SubtotalOptions(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(dialog) => self.subtotal_dialog = Some(dialog),
+                    Err(error) => self.status = error,
+                }
+            }
+            Finished::SubtotalsChanged(model, result, view) => {
+                self.model = Some(model);
+                match result {
+                    Ok(edit) => {
+                        self.set_restored_view(view);
+                        self.load_active();
+                        self.status = format!(
+                            "{} subtotais e um total geral inseridos · Ctrl+Z para desfazer",
+                            edit.subtotal_count()
+                        );
+                        self.history.record(Some(SheetEdit::Subtotals(edit)));
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
             Finished::SheetStructure(model, result, axis, action, first, started) => {
                 self.model = Some(model);
                 match result {
@@ -2071,6 +2104,7 @@ impl App {
                         | SheetEdit::Columns(_)
                         | SheetEdit::Table(_)
                         | SheetEdit::Filter(_)
+                        | SheetEdit::Subtotals(_)
                 );
                 let update_table_view = matches!(edit, SheetEdit::Cells(cells) if cells.changed_table_view())
                     || matches!(edit, SheetEdit::Scenario(changes) if changes.changed_table_view());
@@ -2183,6 +2217,7 @@ impl App {
         self.address_draft = None;
         self.table_dialog = None;
         self.totals_dialog = None;
+        self.subtotal_dialog = None;
         self.tab_dialog = None;
         self.tab_drag = None;
         self.tab_divider_drag = None;
@@ -2592,6 +2627,75 @@ impl App {
         self.start(ctx.clone(), "Limpando filtros da aba…", move || {
             let result = model.edit_clear_sheet_filters(sheet);
             Finished::SheetFiltersCleared(model, result)
+        });
+    }
+
+    fn open_subtotal_dialog(&mut self, ctx: &egui::Context) {
+        if !self.require_single_area() {
+            return;
+        }
+        let Some(model) = self.model.take() else {
+            return;
+        };
+        let (sheet, selection, active) = (self.sheet, self.selection(), self.active);
+        self.start(
+            ctx.clone(),
+            "Identificando a lista para subtotais…",
+            move || {
+                let result = model.subtotal_target(sheet, selection, active).map(|area| {
+                    let headers = (area.left..=area.right)
+                        .map(|column| {
+                            let letter = number_to_column(column).unwrap_or_default();
+                            let heading = model
+                                .get_formatted_cell_value(sheet, area.top, column)
+                                .unwrap_or_default();
+                            let label = if heading.is_empty() {
+                                letter
+                            } else {
+                                format!("{letter} · {heading}")
+                            };
+                            (column, label)
+                        })
+                        .collect();
+                    let summary_below = model.workbook.worksheets[sheet as usize]
+                        .outline
+                        .summary_below;
+                    subtotal_ui::Dialog::new(area, headers, summary_below)
+                });
+                Finished::SubtotalOptions(model, result)
+            },
+        );
+    }
+
+    fn show_subtotal_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.subtotal_dialog else {
+            return;
+        };
+        match dialog.show(ctx) {
+            Some(subtotal_ui::Action::Cancel) => self.subtotal_dialog = None,
+            Some(subtotal_ui::Action::Apply(options)) => {
+                self.subtotal_dialog = None;
+                self.apply_subtotals(ctx, options);
+            }
+            None => {}
+        }
+    }
+
+    fn apply_subtotals(&mut self, ctx: &egui::Context, options: book::SubtotalOptions) {
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        let (sheet, (row, column)) = (self.sheet, self.active);
+        self.start(ctx.clone(), "Inserindo subtotais…", move || {
+            let result = model.insert_subtotals(sheet, options);
+            let view = if result.is_ok() {
+                model
+                    .saved_view_at(sheet, row, column)
+                    .or_else(|| model.saved_view(sheet))
+            } else {
+                None
+            };
+            Finished::SubtotalsChanged(model, result, view)
         });
     }
 
@@ -6001,6 +6105,7 @@ impl App {
                     | SheetEdit::Columns(_)
                     | SheetEdit::Table(_)
                     | SheetEdit::Filter(_)
+                    | SheetEdit::Subtotals(_)
             ) || matches!(edit, SheetEdit::Cells(cells) if cells.changed_table_view())
                 || matches!(edit, SheetEdit::Scenario(changes) if changes.changed_table_view());
             let view = view
@@ -6721,6 +6826,7 @@ impl App {
             && self.paste_special.is_none()
             && self.table_dialog.is_none()
             && self.totals_dialog.is_none()
+            && self.subtotal_dialog.is_none()
             && self.tab_dialog.is_none()
             && self.structure_dialog.is_none()
             && self.pending_transition.is_none()
@@ -8337,6 +8443,7 @@ impl App {
         self.show_go_to_dialog(ctx);
         self.show_table_dialog(ctx);
         self.show_totals_dialog(ctx);
+        self.show_subtotal_dialog(ctx);
         self.show_structure_dialog(ctx);
         self.show_merge_confirmation(ctx);
 
@@ -9540,6 +9647,45 @@ mod tests {
         app.history(&ctx, false);
         finish_job(&mut app, &ctx);
         assert_eq!(label(&app), "Março");
+    }
+
+    #[test]
+    fn subtotal_is_one_history_edit_and_refreshes_the_group_controls() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.model
+            .as_mut()
+            .unwrap()
+            .paste_text(0, (1, 1), "Grupo\tValor\nA\t10\nA\t20\nB\t90")
+            .unwrap();
+        app.open_subtotal_dialog(&ctx);
+        finish_job(&mut app, &ctx);
+        assert!(app.subtotal_dialog.take().is_some());
+        app.apply_subtotals(
+            &ctx,
+            book::SubtotalOptions {
+                area: GridRange::between((1, 1), (4, 2)),
+                group_by: 1,
+                subgroup_by: None,
+                columns: vec![2],
+                function: book::SubtotalFunction::Sum,
+                summary_below: true,
+            },
+        );
+        finish_job(&mut app, &ctx);
+        assert!(app.status.contains("2 subtotais"));
+        assert_eq!(
+            app.model.as_ref().unwrap().workbook.worksheets[0]
+                .outline
+                .rows
+                .max_depth(),
+            2
+        );
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        assert_eq!(model.workbook.worksheets[0].outline.rows.max_depth(), 0);
+        assert_eq!(model.get_formatted_cell_value(0, 4, 2).unwrap(), "90");
     }
 
     #[test]

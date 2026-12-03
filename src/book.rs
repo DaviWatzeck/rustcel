@@ -54,6 +54,7 @@ mod search;
 mod sheet_columns;
 mod sheet_rows;
 mod sort;
+mod subtotals;
 mod table;
 mod tabs;
 mod text_export;
@@ -98,6 +99,7 @@ pub use sort::{
     SortAppearance, SortDirection, SortEdit, SortKey, SortLevel, SortOrder, SortOrientation,
     SortTarget, sort_rows,
 };
+pub use subtotals::{SubtotalEdit, SubtotalFunction, SubtotalOptions};
 pub use table::{CreateTableEdit, TableOutline};
 pub use tabs::{TabAction, TabEdit};
 pub use text_export::{
@@ -2765,6 +2767,7 @@ enum RowDataEdit {
     WholeRows(WholeRowsEdit),
     TableBand(TableBandEdit),
     InsertedRows(sheet_rows::InsertedRowsEdit),
+    SummaryRows(subtotals::SummaryRowsEdit),
 }
 
 struct WholeRowsEdit {
@@ -2896,6 +2899,7 @@ impl RowEdit {
             RowDataEdit::WholeRows(edit) => edit.swap(&mut sheet.sheet_data, undo),
             RowDataEdit::TableBand(edit) => edit.swap(&mut sheet.sheet_data, undo),
             RowDataEdit::InsertedRows(edit) => edit.swap(&mut sheet.sheet_data, undo),
+            RowDataEdit::SummaryRows(edit) => edit.swap(&mut sheet.sheet_data, undo),
         }
         std::mem::swap(&mut sheet.rows, &mut self.rows);
         for table in &mut self.tables {

@@ -36,7 +36,7 @@ impl InsertedRowsEdit {
     }
 }
 
-fn validate_rows(
+pub(super) fn validate_rows(
     book: &Book,
     sheet: u32,
     first: i32,

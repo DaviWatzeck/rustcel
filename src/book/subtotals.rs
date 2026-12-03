@@ -1,0 +1,616 @@
+use super::{
+    Book, GridRange, Result, RowDataEdit, RowEdit, address, sheet_rows, sort::current_region,
+};
+use crate::formula_rows::{GridTransform, LAST_ROW};
+use ironcalc::base::{
+    cell::CellValue,
+    expressions::utils::number_to_column,
+    outline::{AxisOutline, OutlineGroup},
+    types::SheetData,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtotalFunction {
+    Average,
+    CountNumbers,
+    Count,
+    Max,
+    Min,
+    Product,
+    StdDev,
+    PopulationStdDev,
+    Sum,
+    Variance,
+    PopulationVariance,
+}
+
+impl SubtotalFunction {
+    pub const OPTIONS: [Self; 11] = [
+        Self::Sum,
+        Self::Count,
+        Self::Average,
+        Self::Max,
+        Self::Min,
+        Self::Product,
+        Self::CountNumbers,
+        Self::StdDev,
+        Self::PopulationStdDev,
+        Self::Variance,
+        Self::PopulationVariance,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Average => "Média",
+            Self::CountNumbers => "Contar números",
+            Self::Count => "Contagem",
+            Self::Max => "Máximo",
+            Self::Min => "Mínimo",
+            Self::Product => "Produto",
+            Self::StdDev => "Desvio padrão amostral",
+            Self::PopulationStdDev => "Desvio padrão populacional",
+            Self::Sum => "Soma",
+            Self::Variance => "Variância amostral",
+            Self::PopulationVariance => "Variância populacional",
+        }
+    }
+
+    fn code(self) -> u8 {
+        // The 1-11 codes still include detail in a collapsed outline.
+        match self {
+            Self::Average => 1,
+            Self::CountNumbers => 2,
+            Self::Count => 3,
+            Self::Max => 4,
+            Self::Min => 5,
+            Self::Product => 6,
+            Self::StdDev => 7,
+            Self::PopulationStdDev => 8,
+            Self::Sum => 9,
+            Self::Variance => 10,
+            Self::PopulationVariance => 11,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SubtotalOptions {
+    pub area: GridRange,
+    pub group_by: i32,
+    pub subgroup_by: Option<i32>,
+    pub columns: Vec<i32>,
+    pub function: SubtotalFunction,
+    pub summary_below: bool,
+}
+
+pub(super) struct SummaryRowsEdit {
+    moved: Vec<(i32, i32)>,
+    inserted: Vec<i32>,
+}
+
+impl SummaryRowsEdit {
+    pub(super) fn swap(&mut self, data: &mut SheetData, undo: bool) {
+        if undo {
+            for &row in &self.inserted {
+                data.remove_row(row);
+            }
+            for &(before, after) in &self.moved {
+                data.move_row(after, before);
+            }
+        } else {
+            for &(before, after) in self.moved.iter().rev() {
+                data.move_row(before, after);
+            }
+        }
+    }
+}
+
+struct Summary {
+    detail_first: i32,
+    detail_last: i32,
+    depth: u8,
+    label_column: i32,
+    label: String,
+}
+
+struct ResultRow {
+    row: i32,
+    detail_first: i32,
+    detail_last: i32,
+    label_column: i32,
+    label: String,
+}
+
+pub struct SubtotalEdit {
+    sheet: u32,
+    rows: RowEdit,
+    summaries: Vec<ResultRow>,
+    columns: Vec<(i32, String)>,
+    function: SubtotalFunction,
+}
+
+impl SubtotalEdit {
+    pub fn sheet(&self) -> u32 {
+        self.sheet
+    }
+
+    pub fn subtotal_count(&self) -> usize {
+        self.summaries.len() - 1
+    }
+
+    pub fn swap(&mut self, book: &mut Book) -> Result<()> {
+        let undo = self.rows.applied;
+        self.rows.swap(book)?;
+        if !undo && let Err(error) = self.write_summaries(book) {
+            self.rows.swap(book)?;
+            book.evaluate();
+            return Err(error);
+        }
+        book.evaluate();
+        Ok(())
+    }
+
+    fn write_summaries(&self, book: &mut Book) -> Result<()> {
+        for summary in &self.summaries {
+            let ResultRow {
+                row,
+                detail_first,
+                detail_last,
+                label_column,
+                ref label,
+            } = *summary;
+            book.update_cell_with_text(self.sheet, row, label_column, label)?;
+            let mut name_style = book.get_style_for_cell(self.sheet, row, label_column)?;
+            name_style.font.b = true;
+            book.set_cell_style(self.sheet, row, label_column, &name_style)?;
+            for (column, letter) in &self.columns {
+                let mut style = book.get_style_for_cell(self.sheet, detail_first, *column)?;
+                style.font.b = true;
+                style.quote_prefix = false;
+                book.update_cell_with_formula(
+                    self.sheet,
+                    row,
+                    *column,
+                    format!(
+                        "=SUBTOTAL({};{letter}{detail_first}:{letter}{detail_last})",
+                        self.function.code()
+                    ),
+                )?;
+                book.set_cell_style(self.sheet, row, *column, &style)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Book {
+    pub fn subtotal_target(
+        &self,
+        sheet: u32,
+        selection: GridRange,
+        active: (i32, i32),
+    ) -> Result<GridRange> {
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let area = if selection.top == selection.bottom && selection.left == selection.right {
+            current_region(worksheet, active)
+        } else {
+            selection
+        };
+        self.validate_subtotal_target(sheet, area)?;
+        Ok(area)
+    }
+
+    fn validate_subtotal_target(&self, sheet: u32, area: GridRange) -> Result<()> {
+        area.validate()?;
+        if area.top == area.bottom || area.left == area.right {
+            return Err(
+                "Selecione uma lista com cabeçalho, detalhes e pelo menos duas colunas.".into(),
+            );
+        }
+        let worksheet = self.workbook.worksheet(sheet)?;
+        if self
+            .workbook
+            .tables
+            .values()
+            .filter(|table| table.sheet_name == worksheet.name)
+            .any(|table| {
+                table
+                    .reference
+                    .split_once(':')
+                    .and_then(|(start, end)| address(start).zip(address(end)))
+                    .is_some_and(|(start, end)| {
+                        GridRange::between(start, end).intersection(area).is_some()
+                    })
+            })
+        {
+            return Err("Use Subtotal em um intervalo comum, fora de uma tabela.".into());
+        }
+        if worksheet.outline.rows.groups().iter().any(|group| {
+            let summary = group.summary(worksheet.outline.summary_below);
+            group.first.min(summary) <= area.bottom && area.top <= group.last.max(summary)
+        }) {
+            return Err("Escolha uma lista sem grupos de linhas ou subtotais já inseridos.".into());
+        }
+        Ok(())
+    }
+
+    pub fn insert_subtotals(
+        &mut self,
+        sheet: u32,
+        options: SubtotalOptions,
+    ) -> Result<SubtotalEdit> {
+        self.validate_subtotal_target(sheet, options.area)?;
+        if !self.formula_values_current {
+            self.evaluate();
+        }
+        let mut edit = prepare(self, sheet, options)?;
+        edit.swap(self)?;
+        Ok(edit)
+    }
+}
+
+fn prepare(book: &Book, sheet: u32, options: SubtotalOptions) -> Result<SubtotalEdit> {
+    let SubtotalOptions {
+        area,
+        group_by,
+        subgroup_by,
+        mut columns,
+        function,
+        summary_below,
+    } = options;
+    let selected = area.left..=area.right;
+    let mut group_columns = vec![group_by];
+    group_columns.extend(subgroup_by);
+    columns.sort_unstable();
+    columns.dedup();
+    if group_columns
+        .iter()
+        .any(|column| !selected.contains(column))
+        || subgroup_by == Some(group_by)
+        || columns.is_empty()
+        || columns
+            .iter()
+            .any(|column| !selected.contains(column) || group_columns.contains(column))
+    {
+        return Err(
+            "Escolha categorias distintas e pelo menos uma coluna de valores na lista.".into(),
+        );
+    }
+
+    let mut summaries = find_summaries(book, sheet, area, &group_columns)?;
+    let original_position = |summary: &Summary| {
+        if summary_below {
+            summary.detail_last + 1
+        } else {
+            summary.detail_first
+        }
+    };
+    // Nested totals precede their parent below the detail, and follow it above the detail.
+    summaries.sort_unstable_by_key(|summary| {
+        (
+            original_position(summary),
+            if summary_below {
+                u8::MAX - summary.depth
+            } else {
+                summary.depth
+            },
+        )
+    });
+    if area.bottom + summaries.len() as i32 > LAST_ROW {
+        return Err("Os subtotais ultrapassariam a última linha da planilha.".into());
+    }
+    let positions: Vec<_> = summaries.iter().map(original_position).collect();
+    let first = positions[0];
+    let worksheet = sheet_rows::validate_rows(book, sheet, first, first, true)?;
+    if worksheet.merged_cells.iter().any(|merged| {
+        merged.intersects(
+            area.top,
+            area.left,
+            area.right - area.left + 1,
+            area.bottom - area.top + 1,
+        )
+    }) {
+        return Err("Desfaça as mesclagens dentro da lista antes de inserir subtotais.".into());
+    }
+    let existing_outline = &worksheet.outline;
+    if !existing_outline.rows.groups().is_empty() && existing_outline.summary_below != summary_below
+    {
+        return Err(
+            "Use a mesma posição de resumo dos grupos de linhas existentes nesta aba.".into(),
+        );
+    }
+    let transform = GridTransform::InsertAt {
+        sheet,
+        positions: &positions,
+    };
+    let relocate = |row| {
+        transform
+            .map_index(row)
+            .ok_or_else(|| "Os subtotais deslocariam dados para além da última linha.".to_owned())
+    };
+    let moved = worksheet
+        .sheet_data
+        .row_indices()
+        .skip_while(|&row| row < first)
+        .map(|row| Ok((row, relocate(row)?)))
+        .collect::<Result<_>>()?;
+    for &(row, _) in worksheet.links.keys() {
+        relocate(row)?;
+    }
+    for group in existing_outline.rows.groups() {
+        relocate(group.last)?;
+        let summary = group.summary(existing_outline.summary_below);
+        if (1..=LAST_ROW).contains(&summary) {
+            relocate(summary)?;
+        }
+    }
+    let rows = worksheet
+        .rows
+        .iter()
+        .map(|row| {
+            let mut copied = row.clone();
+            copied.r = relocate(row.r)?;
+            Ok(copied)
+        })
+        .collect::<Result<_>>()?;
+    let saved_filter = book
+        .saved_filters
+        .get(&sheet)
+        .map(|filter| -> Result<_> {
+            let mut moved = filter.clone();
+            moved.set_rows(relocate(filter.top)?, relocate(filter.bottom)?);
+            Ok(Some(moved))
+        })
+        .transpose()?;
+    let mut ranges = book.remapped_cell_ranges(sheet, &transform)?;
+    let mut outline = ranges
+        .outline
+        .take()
+        .unwrap_or_else(|| existing_outline.clone());
+    let mut groups = outline.rows.groups().to_vec();
+    let mut inserted = Vec::with_capacity(summaries.len());
+    let mut result_rows = Vec::with_capacity(summaries.len());
+    for (index, summary) in summaries.into_iter().enumerate() {
+        let row = positions[index] + index as i32;
+        let detail_first = relocate(summary.detail_first)?;
+        let detail_last = relocate(summary.detail_last)?;
+        let (first, last) = if summary_below {
+            (detail_first, row - 1)
+        } else {
+            (row + 1, detail_last)
+        };
+        groups.push(OutlineGroup {
+            first,
+            last,
+            depth: summary.depth + 1,
+            collapsed: false,
+        });
+        inserted.push(row);
+        result_rows.push(ResultRow {
+            row,
+            detail_first,
+            detail_last,
+            label_column: summary.label_column,
+            label: summary.label,
+        });
+    }
+    outline.rows = AxisOutline::from_groups(groups);
+    outline.summary_below = summary_below;
+    outline.show_symbols = true;
+    ranges.outline = Some(outline);
+
+    let rows = RowEdit {
+        sheet: sheet as usize,
+        frozen_rows: if worksheet.frozen_rows == 0 {
+            0
+        } else {
+            relocate(worksheet.frozen_rows)?.min(LAST_ROW - 1)
+        },
+        data: RowDataEdit::SummaryRows(SummaryRowsEdit { moved, inserted }),
+        rows,
+        tables: Vec::new(),
+        cell_ranges: ranges,
+        saved_filter,
+        saved_sort: book
+            .saved_sorts
+            .get(&sheet)
+            .map(|sort| sort.remap_rows(|a, b| transform.map_physical_range(a, b)))
+            .transpose()?
+            .flatten(),
+        clear_sheet_sort: true,
+        formulas: sheet_rows::prepare_formulas(book, &transform)?,
+        applied: false,
+    };
+    Ok(SubtotalEdit {
+        sheet,
+        rows,
+        summaries: result_rows,
+        columns: columns
+            .into_iter()
+            .map(|column| (column, number_to_column(column).expect("validated column")))
+            .collect(),
+        function,
+    })
+}
+
+fn find_summaries(
+    book: &Book,
+    sheet: u32,
+    area: GridRange,
+    group_columns: &[i32],
+) -> Result<Vec<Summary>> {
+    let start = area.top + 1;
+    let mut result = Vec::new();
+    let mut first = vec![start; group_columns.len()];
+    let mut previous = Vec::with_capacity(group_columns.len());
+    let mut current = Vec::with_capacity(group_columns.len());
+    let summary = |depth: usize, detail_first, detail_last| -> Result<Summary> {
+        let label_column = group_columns[depth];
+        let value = book.get_formatted_cell_value(sheet, detail_first, label_column)?;
+        let label = if value.is_empty() {
+            "(Em branco) Total".into()
+        } else {
+            format!("{value} Total")
+        };
+        Ok(Summary {
+            detail_first,
+            detail_last,
+            depth: depth as u8 + 1,
+            label_column,
+            label,
+        })
+    };
+    for row in start..=area.bottom {
+        for &column in group_columns {
+            let key = match book.get_cell_value_by_index(sheet, row, column)? {
+                CellValue::String(text) => CellValue::String(text.to_lowercase()),
+                other => other,
+            };
+            current.push(key);
+        }
+        if row != start {
+            let shared = previous
+                .iter()
+                .zip(&current)
+                .take_while(|(old, new)| old == new)
+                .count();
+            for (depth, first) in first.iter_mut().enumerate().skip(shared) {
+                result.push(summary(depth, *first, row - 1)?);
+                *first = row;
+            }
+        }
+        std::mem::swap(&mut previous, &mut current);
+        current.clear();
+    }
+    for (depth, first) in first.into_iter().enumerate() {
+        result.push(summary(depth, first, area.bottom)?);
+    }
+    result.push(Summary {
+        detail_first: start,
+        detail_last: area.bottom,
+        depth: 0,
+        label_column: group_columns[0],
+        label: "Total geral".into(),
+    });
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::book::{OutlineAction, OutlineAxis, blank, open, save};
+
+    fn value(book: &Book, row: i32, column: i32) -> CellValue {
+        book.get_cell_value_by_index(0, row, column).unwrap()
+    }
+
+    #[test]
+    fn nested_subtotals_keep_weighted_averages_and_rebase_existing_data_through_xlsx() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Região\tProduto\tValor\tUnidades\nNorte\tFruta\t10\t1\nnorte\tFruta\t20\t3\nNorte\tGrão\t60\t2\nSul\tGrão\t110\t4").unwrap();
+        book.update_cell_with_formula(0, 6, 5, "=C5".into())
+            .unwrap();
+        book.evaluate();
+        let area = GridRange::between((1, 1), (5, 4));
+        let mut edit = book
+            .insert_subtotals(
+                0,
+                SubtotalOptions {
+                    area,
+                    group_by: 1,
+                    subgroup_by: Some(2),
+                    columns: vec![3, 4],
+                    function: SubtotalFunction::Average,
+                    summary_below: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(edit.subtotal_count(), 5);
+        assert_eq!(value(&book, 4, 3), CellValue::Number(15.));
+        assert_eq!(value(&book, 7, 3), CellValue::Number(30.));
+        assert_eq!(value(&book, 11, 3), CellValue::Number(50.));
+        assert_eq!(value(&book, 11, 4), CellValue::Number(2.5));
+        assert_eq!(value(&book, 12, 5), CellValue::Number(110.));
+        assert!(book.get_style_for_cell(0, 11, 3).unwrap().font.b);
+        let overlay = &book.workbook.worksheets[0].outline.rows;
+        assert_eq!(overlay.max_depth(), 3);
+        let mut collapse = book
+            .edit_outline(0, OutlineAxis::Rows, OutlineAction::ShowLevel(1))
+            .unwrap()
+            .unwrap();
+        assert!(book.is_row_hidden(0, 2).unwrap());
+        assert!(!book.is_row_hidden(0, 11).unwrap());
+        assert_eq!(value(&book, 11, 3), CellValue::Number(50.));
+        collapse.swap(&mut book).unwrap();
+        edit.swap(&mut book).unwrap();
+        assert!(book.workbook.worksheets[0].outline.rows.groups().is_empty());
+        assert_eq!(value(&book, 5, 3), CellValue::Number(110.));
+        assert_eq!(book.get_localized_cell_content(0, 6, 5).unwrap(), "=C5");
+        edit.swap(&mut book).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("subtotais.xlsx");
+        save(&book, &path).unwrap();
+        let (reopened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        assert_eq!(value(&reopened, 11, 3), CellValue::Number(50.));
+        assert_eq!(value(&reopened, 12, 5), CellValue::Number(110.));
+        assert_eq!(
+            reopened.workbook.worksheets[0].outline,
+            book.workbook.worksheets[0].outline
+        );
+    }
+
+    #[test]
+    fn summaries_above_respect_the_existing_filter_and_restore_detail_visibility() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Nome\tValor\nA\t5\nA\t7\nB\t100")
+            .unwrap();
+        let area = GridRange::between((1, 1), (4, 2));
+        book.edit_toggle_range_auto_filter(0, area).unwrap();
+        let target = book.filter_target(0, 1, 1).unwrap();
+        book.edit_filter_values(target, vec!["A".into()]).unwrap();
+        let mut edit = book
+            .insert_subtotals(
+                0,
+                SubtotalOptions {
+                    area,
+                    group_by: 1,
+                    subgroup_by: None,
+                    columns: vec![2],
+                    function: SubtotalFunction::Sum,
+                    summary_below: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(value(&book, 2, 1), CellValue::String("Total geral".into()));
+        assert_eq!(value(&book, 2, 2), CellValue::Number(12.));
+        assert_eq!(value(&book, 6, 2), CellValue::Number(0.));
+        assert!(book.is_row_hidden(0, 7).unwrap());
+        assert!(!book.workbook.worksheets[0].outline.summary_below);
+        edit.swap(&mut book).unwrap();
+        assert_eq!(book.saved_view(0).unwrap().1, [2, 3]);
+        assert_eq!(value(&book, 4, 2), CellValue::Number(100.));
+    }
+
+    #[test]
+    fn tables_and_rows_beyond_the_grid_are_left_untouched() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Grupo\tValor\nA\t1\nB\t2")
+            .unwrap();
+        book.update_cell_with_number(0, LAST_ROW, 4, 33.).unwrap();
+        let area = GridRange::between((1, 1), (3, 2));
+        let options = SubtotalOptions {
+            area,
+            group_by: 1,
+            subgroup_by: None,
+            columns: vec![2],
+            function: SubtotalFunction::Sum,
+            summary_below: true,
+        };
+        assert!(book.insert_subtotals(0, options.clone()).is_err());
+        assert_eq!(value(&book, LAST_ROW, 4), CellValue::Number(33.));
+        book.create_table(0, area, "Registros", true).unwrap();
+        assert!(book.insert_subtotals(0, options).is_err());
+        assert_eq!(value(&book, 3, 2), CellValue::Number(2.));
+    }
+}

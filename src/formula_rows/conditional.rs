@@ -394,6 +394,7 @@ pub(crate) fn rewrite_validation_formulas(
         let mut column_cuts = Vec::new();
         let (row_changes, column_changes, band) = match transform {
             GridTransform::Insert { first, .. } => (vec![*first], vec![], None),
+            GridTransform::InsertAt { positions, .. } => (positions.to_vec(), vec![], None),
             GridTransform::Columns {
                 first,
                 last,

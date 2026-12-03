@@ -140,6 +140,11 @@ pub(crate) enum GridTransform<'a> {
         first: i32,
         count: i32,
     },
+    InsertAt {
+        sheet: u32,
+        /// Sorted positions in the original worksheet. Repeated keys insert consecutive rows.
+        positions: &'a [i32],
+    },
     Columns {
         sheet: u32,
         first: i32,
@@ -235,6 +240,7 @@ impl<'a> GridTransform<'a> {
         match self {
             Self::Delete(edit) | Self::TableRows { rows: edit, .. } => edit.sheet,
             Self::Insert { sheet, .. }
+            | Self::InsertAt { sheet, .. }
             | Self::TableInsert { sheet, .. }
             | Self::Columns { sheet, .. } => *sheet,
         }
@@ -249,6 +255,10 @@ impl<'a> GridTransform<'a> {
                 } else {
                     index
                 };
+                (1..=LAST_ROW).contains(&target).then_some(target)
+            }
+            Self::InsertAt { positions, .. } => {
+                let target = index + positions.partition_point(|&first| first <= index) as i32;
                 (1..=LAST_ROW).contains(&target).then_some(target)
             }
             Self::TableInsert { first, .. } => {
@@ -289,6 +299,7 @@ impl<'a> GridTransform<'a> {
             self,
             Self::Delete(_)
                 | Self::Insert { .. }
+                | Self::InsertAt { .. }
                 | Self::TableRows {
                     left: 1,
                     right: LAST_COLUMN,
@@ -308,6 +319,15 @@ impl<'a> GridTransform<'a> {
     pub(crate) fn map_physical_range(&self, start: i32, end: i32) -> Option<(i32, i32)> {
         match self {
             Self::Delete(edit) | Self::TableRows { rows: edit, .. } => edit.map_range(start, end),
+            Self::InsertAt { .. } => {
+                let low = self.map_index(start.min(end))?;
+                let high = self.map_index(start.max(end)).unwrap_or(LAST_ROW);
+                if start <= end {
+                    Some((low, high))
+                } else {
+                    Some((high, low))
+                }
+            }
             Self::Insert {
                 first, count: _, ..
             }
@@ -480,7 +500,10 @@ impl<'a> GridTransform<'a> {
         };
         if matches!(
             self,
-            Self::Insert { .. } | Self::TableInsert { .. } | Self::Columns { insert: true, .. }
+            Self::Insert { .. }
+                | Self::InsertAt { .. }
+                | Self::TableInsert { .. }
+                | Self::Columns { insert: true, .. }
         ) && self.map_index(last).is_none()
         {
             return Err("A inserção deslocaria uma mesclagem para além da grade.".into());

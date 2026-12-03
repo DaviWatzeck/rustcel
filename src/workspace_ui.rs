@@ -3951,6 +3951,12 @@ impl App {
     }
 
     fn show_outline_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if ui.button("Subtotal…").clicked() {
+            ui.close();
+            self.open_subtotal_dialog(ctx);
+            return;
+        }
+        ui.separator();
         let range = self.selection();
         let Some(book) = &self.model else { return };
         let outline = &book.workbook.worksheets[self.sheet as usize].outline;
