@@ -53,7 +53,7 @@ use crate::expressions::token::Error;
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::Function;
 use crate::model::Model;
-use crate::types::{ArrayKind, Cell, Worksheet};
+use crate::types::{ArrayKind, Cell, FormulaValue, Worksheet};
 use crate::worksheet::WorksheetDimension;
 
 /// The hasher of the maps the evaluation keeps about positions. Their keys are
@@ -390,13 +390,14 @@ pub(crate) struct Evaluation {
     /// Formula cells touched in the current pass, and their state.
     pub(crate) cells: HashMap<CellKey, CellState, KeyBuild>,
     /// When present, cells outside this set retain valid cached values.
-    subset: Option<HashSet<CellKey, KeyBuild>>,
-    scalar_dimensions: Vec<WorksheetDimension>,
+    pub(crate) subset: Option<HashSet<CellKey, KeyBuild>>,
+    scalar_dimensions: Vec<std::sync::OnceLock<WorksheetDimension>>,
     /// Indices of immutable criteria columns, scoped to a scalar pass.
     criterion_columns:
         HashMap<criteria_columns::CriterionColumn, Option<criteria_columns::CriterionIndex>>,
-    /// Row visibility for repeated SUBTOTAL ranges in a scalar pass, keyed by
-    /// sheet, first row, last row, and whether manually hidden rows are skipped.
+    /// Computed subtotals that share the same scan of visible rows.
+    pub(crate) subtotal_sums: HashMap<(u32, i32, i32, i32, bool), CalcResult>,
+    /// Row visibility for repeated SUBTOTAL ranges in a scalar pass.
     pub(crate) subtotal_visibility: HashMap<(u32, i32, i32, bool), Arc<Vec<bool>>>,
     /// Cells being evaluated, innermost last.
     pub(crate) stack: Vec<CellReferenceIndex>,
@@ -481,6 +482,7 @@ impl Default for Evaluation {
             subset: None,
             scalar_dimensions: Vec::new(),
             criterion_columns: HashMap::new(),
+            subtotal_sums: HashMap::new(),
             subtotal_visibility: HashMap::new(),
             stack: Vec::new(),
             root: None,
@@ -675,6 +677,17 @@ impl<'a> Model<'a> {
         visibility::after_deleting_rows(self, sheet, removed, offsets)
     }
 
+    /// Prepares scalar formula positions while the imported workbook is still
+    /// loading so that the first edit can reuse them.
+    pub fn prepare_scalar_formula_positions(&self) {
+        for sheet in &self.workbook.worksheets {
+            if !sheet.shared_formulas.is_empty() {
+                for _ in sheet.sheet_data.scalar_formula_spans() {}
+            }
+        }
+        self.prepare_subtotal_numeric_columns();
+    }
+
     /// Updates changed scalar formulas and their dependent cells, reusing
     /// the stored results of independent formulas when the plan is complete.
     pub fn evaluate_cached_scalar_changes(&mut self, dirty: &[(u32, i32, i32)]) {
@@ -732,18 +745,16 @@ impl<'a> Model<'a> {
         match plan {
             Some(positions) if positions.is_empty() => Some(positions),
             Some(positions) => {
-                self.evaluation.scalar_dimensions = self
-                    .workbook
-                    .worksheets
-                    .iter()
-                    .map(Worksheet::dimension)
-                    .collect();
+                self.evaluation
+                    .scalar_dimensions
+                    .resize_with(self.workbook.worksheets.len(), std::sync::OnceLock::new);
                 self.evaluation.subset = Some(positions);
                 self.evaluate();
                 let positions = self.evaluation.subset.take();
                 self.evaluation.scalar_dimensions.clear();
                 self.evaluation.criterion_columns.clear();
                 self.evaluation.subtotal_visibility.clear();
+                self.evaluation.subtotal_sums.clear();
                 self.evaluation.cells.clear();
                 positions
             }
@@ -1000,6 +1011,39 @@ impl<'a> Model<'a> {
             .expect("ordinary cell read")
     }
 
+    /// A number or error from a stored input that is stable in this scalar
+    /// pass. The caller checks the input against the recalculation subset.
+    #[inline]
+    pub(crate) fn stored_aggregate_number(
+        &self,
+        cell: &Cell,
+        position: CellReferenceIndex,
+    ) -> Result<Option<f64>, CalcResult> {
+        match cell {
+            Cell::NumberCell { v, .. }
+            | Cell::CellFormula {
+                v: FormulaValue::Number(v),
+                ..
+            } => Ok(Some(*v)),
+            Cell::EmptyCell { .. }
+            | Cell::BooleanCell { .. }
+            | Cell::CellFormula {
+                v: FormulaValue::Boolean(_) | FormulaValue::Text(_),
+                ..
+            } => Ok(None),
+            Cell::SharedString { si, .. }
+                if self.workbook.shared_strings.get(*si as usize).is_some() =>
+            {
+                Ok(None)
+            }
+            _ => match self.get_cell_value(cell, position) {
+                CalcResult::Number(v) => Ok(Some(v)),
+                error @ CalcResult::Error { .. } => Err(error),
+                _ => Ok(None),
+            },
+        }
+    }
+
     /// Subtotals skip references to other SUBTOTAL formulas.
     pub(crate) fn read_subtotal_cell(
         &mut self,
@@ -1026,49 +1070,63 @@ impl<'a> Model<'a> {
             Formula(FormulaCell),
             Constant(CalcResult),
         }
-        let preserve_sheet = self.evaluation.sheet_scope
-            .is_some_and(|sheet| cell_reference.sheet != sheet)
-            || (!self.evaluation.in_pass && self.calculation_mode == CalculationMode::Manual);
-        let preserve_tables = self.evaluation.preserve_data_tables
-            || (!self.evaluation.in_pass && self.calculation_mode == CalculationMode::Partial);
-        let found = match self.fetch_cell(cell_reference).as_deref() {
-            None | Some(Cell::EmptyCell { .. }) => Found::Nothing,
-            Some(Cell::SpillCell { a, .. }) if self.formula_steps.is_none() && !preserve_sheet => {
-                Found::Spill(*a)
+        let found = {
+            let stored = self.fetch_cell(cell_reference);
+            if let Some(Cell::NumberCell { v, .. }) = stored.as_deref() {
+                return Some(CalcResult::Number(*v));
             }
-            Some(cell) => {
-                if SKIP_SUBTOTAL
-                    && cell.get_formula().is_some_and(|formula| {
-                        matches!(
-                            self.parsed_formulas[cell_reference.sheet as usize][formula as usize]
-                                .0
-                                .as_ref(),
-                            Node::FunctionKind {
-                                kind: Function::Subtotal,
-                                ..
-                            }
-                        )
-                    })
+            let preserve_sheet = self
+                .evaluation
+                .sheet_scope
+                .is_some_and(|sheet| cell_reference.sheet != sheet)
+                || (!self.evaluation.in_pass && self.calculation_mode == CalculationMode::Manual);
+            let preserve_tables = self.evaluation.preserve_data_tables
+                || (!self.evaluation.in_pass && self.calculation_mode == CalculationMode::Partial);
+            match stored.as_deref() {
+                None | Some(Cell::EmptyCell { .. }) => Found::Nothing,
+                Some(Cell::SpillCell { a, .. })
+                    if self.formula_steps.is_none() && !preserve_sheet =>
                 {
-                    return None;
+                    Found::Spill(*a)
                 }
-                match FormulaCell::of(cell) {
-                    Some(formula)
-                        if preserve_sheet || self.formula_steps.is_some()
-                            || (preserve_tables && formula.array.is_some_and(|(dynamic, _)| !dynamic)
-                                && crate::DataTableDefinition::from_formula(
-                                    &self.parsed_formulas[cell_reference.sheet as usize][formula.f as usize].0
-                                ).is_some())
-                            || self
-                                .evaluation
-                                .subset
-                                .as_ref()
-                                .is_some_and(|subset| !subset.contains(&key(cell_reference))) =>
+                Some(cell) => {
+                    if SKIP_SUBTOTAL
+                        && cell.get_formula().is_some_and(|formula| {
+                            matches!(
+                                self.parsed_formulas[cell_reference.sheet as usize]
+                                    [formula as usize]
+                                    .0
+                                    .as_ref(),
+                                Node::FunctionKind {
+                                    kind: Function::Subtotal,
+                                    ..
+                                }
+                            )
+                        })
                     {
-                        Found::Constant(self.get_cell_value(cell, cell_reference))
+                        return None;
                     }
-                    Some(formula_cell) => Found::Formula(formula_cell),
-                    None => Found::Constant(self.get_cell_value(cell, cell_reference)),
+                    match FormulaCell::of(cell) {
+                        Some(formula)
+                            if preserve_sheet
+                                || self.formula_steps.is_some()
+                                || (preserve_tables
+                                    && formula.array.is_some_and(|(dynamic, _)| !dynamic)
+                                    && crate::DataTableDefinition::from_formula(
+                                        &self.parsed_formulas[cell_reference.sheet as usize]
+                                            [formula.f as usize]
+                                            .0,
+                                    )
+                                    .is_some())
+                                || self.evaluation.subset.as_ref().is_some_and(|subset| {
+                                    !subset.contains(&key(cell_reference))
+                                }) =>
+                        {
+                            Found::Constant(self.get_cell_value(cell, cell_reference))
+                        }
+                        Some(formula_cell) => Found::Formula(formula_cell),
+                        None => Found::Constant(self.get_cell_value(cell, cell_reference)),
+                    }
                 }
             }
         };
@@ -1388,10 +1446,11 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn calculation_dimension(&self, sheet: u32) -> Result<WorksheetDimension, String> {
+        let worksheet = self.workbook.worksheet(sheet)?;
         if let Some(dimension) = self.evaluation.scalar_dimensions.get(sheet as usize) {
-            return Ok(*dimension);
+            return Ok(*dimension.get_or_init(|| worksheet.dimension()));
         }
-        Ok(self.workbook.worksheet(sheet)?.dimension())
+        Ok(worksheet.dimension())
     }
 
     /// Clips a whole-column or whole-row range to the sheet's used area, so

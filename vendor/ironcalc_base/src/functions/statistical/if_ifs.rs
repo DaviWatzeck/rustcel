@@ -6,6 +6,7 @@ use crate::{
     expressions::parser::{ArrayNode, Node},
     expressions::token::Error,
     model::Model,
+    sheet_data::ProjectedNumber,
 };
 
 /// A compiled criterion predicate, as returned by `build_criteria`.
@@ -310,7 +311,45 @@ impl<'a> Model<'a> {
                     right_row - left_row + 1,
                     criterion.as_ref(),
                 ) {
-                    for criterion_row in rows {
+                    let offset = left_row - range.left.row;
+                    let sheet = sum_range.left.sheet;
+                    let stable = self.evaluation.subset.as_ref().is_some_and(|subset| {
+                        !subset.iter().any(|&(s, row, col)| {
+                            s == sheet
+                                && col == left_column
+                                && rows.binary_search(&(row - offset)).is_ok()
+                        })
+                    });
+                    if stable {
+                        let data = &self.workbook.worksheets[sheet as usize].sheet_data;
+                        let packed = data.numeric_column(left_column);
+                        for &matched in rows.iter() {
+                            let row = matched + offset;
+                            if let Some(packed) = &packed {
+                                match packed.get(row) {
+                                    ProjectedNumber::Value(v)
+                                    | ProjectedNumber::NestedSubtotal(v) => {
+                                        apply(v);
+                                        continue;
+                                    }
+                                    ProjectedNumber::Ignored => continue,
+                                    ProjectedNumber::Lookup => {}
+                                }
+                            }
+                            if let Some(stored) = data.cell(row, left_column) {
+                                let position = CellReferenceIndex {
+                                    sheet,
+                                    row,
+                                    column: left_column,
+                                };
+                                if let Some(v) = self.stored_aggregate_number(&stored, position)? {
+                                    apply(v);
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                    for &criterion_row in rows.iter() {
                         let value = self.evaluate_cell(CellReferenceIndex {
                             sheet: sum_range.left.sheet,
                             row: left_row + criterion_row - range.left.row,

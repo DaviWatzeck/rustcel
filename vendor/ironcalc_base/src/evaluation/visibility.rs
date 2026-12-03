@@ -3,7 +3,6 @@ use crate::{
     expressions::{parser::Node, types::CellReferenceIndex},
     functions::Function,
     model::Model,
-    types::{Cell, FormulaValue},
 };
 use std::collections::HashSet;
 
@@ -199,81 +198,6 @@ fn patterns(model: &Model<'_>) -> Option<Vec<Vec<FormulaPattern>>> {
         .collect::<Option<Vec<_>>>()
 }
 
-fn current_template(cell: &Cell) -> Option<usize> {
-    match cell {
-        Cell::CellFormula { f, v, .. } if !matches!(v, FormulaValue::Unevaluated) => {
-            Some(*f as usize)
-        }
-        Cell::CellFormula { .. } => {
-            trace("uncalculated scalar result");
-            None
-        }
-        _ => {
-            trace("array or spill cell in worksheet");
-            None
-        }
-    }
-}
-
-struct TemplateUses<'a> {
-    pattern: &'a FormulaPattern,
-    positions: Vec<(i32, i32)>,
-    first_column: i32,
-    last_column: i32,
-}
-
-impl TemplateUses<'_> {
-    fn reaches(&self, dirty: &[Vec<(i32, i32)>]) -> bool {
-        let (Some(&(first_row, _)), Some(&(last_row, _))) =
-            (self.positions.first(), self.positions.last())
-        else {
-            return false;
-        };
-        self.pattern.references.iter().any(|area| {
-            area.could_see(
-                first_row,
-                last_row,
-                self.first_column,
-                self.last_column,
-                dirty,
-            )
-        })
-    }
-}
-
-fn template_uses<'a>(
-    model: &Model<'_>,
-    patterns: &'a [Vec<FormulaPattern>],
-) -> Option<Vec<Vec<TemplateUses<'a>>>> {
-    model
-        .workbook
-        .worksheets
-        .iter()
-        .zip(patterns)
-        .map(|(worksheet, patterns)| {
-            if worksheet.shared_formulas.is_empty() {
-                return Some(Vec::new());
-            }
-            let mut uses: Vec<_> = patterns
-                .iter()
-                .map(|pattern| TemplateUses {
-                    pattern,
-                    positions: Vec::new(),
-                    first_column: i32::MAX,
-                    last_column: 0,
-                })
-                .collect();
-            for (row, column, cell) in worksheet.sheet_data.calculation_cells() {
-                let entry = uses.get_mut(current_template(cell)?)?;
-                entry.positions.push((row, column));
-                entry.first_column = entry.first_column.min(column);
-                entry.last_column = entry.last_column.max(column);
-            }
-            Some(uses)
-        })
-        .collect()
-}
-
 /// Finds scalar formulas on a deleted-row edit's surviving grid whose old
 /// inputs do not all survive, plus formulas that can read physical addresses.
 pub(super) fn after_deleting_rows(
@@ -294,38 +218,59 @@ pub(super) fn after_deleting_rows(
     let mut dirty = Vec::new();
     for (sheet, worksheet) in model.workbook.worksheets.iter().enumerate() {
         let sheet_idx = sheet as u32;
-        if worksheet.shared_formulas.is_empty() {
+        let templates = patterns.get(sheet)?;
+        if templates.is_empty() {
             continue;
         }
-        let patterns = patterns.get(sheet)?;
-        for (row, column, cell) in worksheet.sheet_data.calculation_cells() {
-            let formula = patterns.get(current_template(cell)?)?;
-            if sheet_idx == affected_sheet && removed.get(row as usize).copied().unwrap_or(false) {
-                continue;
-            }
-            let changed_inputs = formula.references.iter().any(|area| {
-                if area.sheet != affected_sheet {
-                    return false;
+        let changed_input = |area: &Area, first_row, last_row| {
+            let resolve = |(index, absolute), row| if absolute { index } else { row + index };
+            let first = resolve(area.row1, first_row).min(resolve(area.row2, first_row));
+            let last = resolve(area.row1, last_row).max(resolve(area.row2, last_row));
+            let before = through(first - 1);
+            through(last) != before
+                || (last >= LAST_ROW && (first_row != last_row || last == LAST_ROW) && before > 0)
+        };
+        for (base, spans) in worksheet.sheet_data.scalar_formula_spans() {
+            for &span in spans? {
+                let formula = templates.get(span.template)?;
+                let (first, last) = span.rows(base);
+                let on_deleted_sheet = sheet_idx == affected_sheet;
+                if on_deleted_sheet && through(last) - through(first - 1) == last - first + 1 {
+                    continue;
                 }
-                let resolve = |(index, absolute)| if absolute { index } else { row + index };
-                let first = resolve(area.row1);
-                let last = resolve(area.row2);
-                let before = through(first.min(last) - 1);
-                through(first.max(last)) != before || (first.max(last) == LAST_ROW && before > 0)
-            });
-            if formula.invalidated_by_visibility(Some(affected_sheet))
-                || formula.structural_seed
-                || changed_inputs
-            {
-                let destination = if sheet_idx == affected_sheet {
-                    row - through(row)
-                } else {
-                    row
+                let forced = formula.invalidated_by_visibility(Some(affected_sheet))
+                    || formula.structural_seed;
+                let may_change = |area: &Area| {
+                    area.sheet == affected_sheet
+                        && (!on_deleted_sheet
+                            || last == LAST_ROW
+                            || area.row1 != (0, false)
+                            || area.row2 != (0, false))
+                        && changed_input(area, first, last)
                 };
-                dirty.push((sheet_idx, destination, column));
-                if dirty.len() > 4096 {
-                    trace("large set of deleted-row readers");
-                    return None;
+                if !forced && !formula.references.iter().any(may_change) {
+                    continue;
+                }
+                for row in first..=last {
+                    if on_deleted_sheet && removed.get(row as usize).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    if forced
+                        || formula.references.iter().any(|area| {
+                            area.sheet == affected_sheet && changed_input(area, row, row)
+                        })
+                    {
+                        let destination = if on_deleted_sheet {
+                            row - through(row)
+                        } else {
+                            row
+                        };
+                        dirty.push((sheet_idx, destination, span.column));
+                        if dirty.len() > 4096 {
+                            trace("large set of deleted-row readers");
+                            return None;
+                        }
+                    }
                 }
             }
         }
@@ -341,7 +286,7 @@ pub(super) fn plan(
     affected_sheet: Option<u32>,
 ) -> Option<HashSet<CellKey, KeyBuild>> {
     let patterns = patterns(model)?;
-    let uses = template_uses(model, &patterns)?;
+
     let mut dirty = HashSet::<CellKey, KeyBuild>::default();
     let mut dirty_positions = vec![Vec::new(); model.workbook.worksheets.len()];
     let has_seeds = !initial.is_empty()
@@ -361,30 +306,42 @@ pub(super) fn plan(
     // and scalar readers. Long dependency chains fall back to the full pass.
     for round in 0..8 {
         let mut changed = Vec::new();
-        for (sheet, templates) in uses.iter().enumerate() {
-            for used in templates {
-                let formula = used.pattern;
-                if round == 0 && !formula.invalidated_by_visibility(affected_sheet)
-                    || round != 0 && !used.reaches(&dirty_positions)
-                {
-                    continue;
-                }
-                for &(row, column) in &used.positions {
-                    let position = CellReferenceIndex {
-                        sheet: sheet as u32,
-                        row,
-                        column,
-                    };
-                    let relevant = round == 0
-                        || formula
-                            .references
-                            .iter()
-                            .any(|area| area.sees(row, column, &dirty_positions));
-                    if relevant && dirty.insert(key(position)) {
-                        changed.push(position);
-                        if dirty.len() > 4096 {
-                            trace("large dependent-formula set");
-                            return None;
+        for (sheet, (worksheet, templates)) in
+            model.workbook.worksheets.iter().zip(&patterns).enumerate()
+        {
+            if templates.is_empty() {
+                continue;
+            }
+            for (base, spans) in worksheet.sheet_data.scalar_formula_spans() {
+                for &span in spans? {
+                    let formula = templates.get(span.template)?;
+                    let (first, last) = span.rows(base);
+                    let column = span.column;
+                    if round == 0 && !formula.invalidated_by_visibility(affected_sheet)
+                        || round != 0
+                            && !formula.references.iter().any(|area| {
+                                area.could_see(first, last, column, column, &dirty_positions)
+                            })
+                    {
+                        continue;
+                    }
+                    for row in first..=last {
+                        let position = CellReferenceIndex {
+                            sheet: sheet as u32,
+                            row,
+                            column,
+                        };
+                        let relevant = round == 0
+                            || formula
+                                .references
+                                .iter()
+                                .any(|area| area.sees(row, column, &dirty_positions));
+                        if relevant && dirty.insert(key(position)) {
+                            changed.push(position);
+                            if dirty.len() > 16_384 {
+                                trace("large dependent-formula set");
+                                return None;
+                            }
                         }
                     }
                 }

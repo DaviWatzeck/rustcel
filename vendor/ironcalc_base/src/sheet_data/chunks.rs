@@ -1,13 +1,17 @@
 //! The rows of a sheet, by position: chunks of consecutive rows, allocated as
 //! they are needed.
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
 use bitcode::{Decode, Encode};
 
 use super::row::Row;
 use crate::constants::LAST_ROW;
-use crate::types::Cell;
+use crate::types::{Cell, FormulaValue};
 
 const CHUNK_BITS: u32 = 10;
 const CHUNK_ROWS: usize = 1 << CHUNK_BITS;
@@ -26,7 +30,7 @@ const CHUNK_MASK: usize = CHUNK_ROWS - 1;
 #[derive(Encode, Decode, Debug, Clone, Default)]
 pub struct SheetData {
     /// `chunks[i]` holds rows `i * CHUNK_ROWS ..`, if any of them exists.
-    chunks: Vec<Option<Box<Chunk>>>,
+    chunks: Vec<Option<Arc<Chunk>>>,
     /// How many rows exist.
     row_count: usize,
 }
@@ -35,19 +39,121 @@ pub struct SheetData {
 #[derive(Default)]
 pub struct DetachedRows(Vec<(i32, Row)>);
 
+/// Cached scalar formula locations translated to the compacted row numbers.
+pub struct CompactedFormulaSpans(Vec<Vec<FormulaSpan>>);
+
 #[derive(Encode, Decode, Debug, Clone)]
 struct Chunk {
     /// Always `CHUNK_ROWS` long.
     rows: Vec<Option<Row>>,
     /// How many of them exist. A chunk with none is freed.
     used: usize,
+    #[bitcode(skip)]
+    formula_spans: OnceLock<Option<Vec<FormulaSpan>>>,
+    #[bitcode(skip)]
+    numeric_columns: OnceLock<Arc<Vec<(i32, Box<[ProjectedNumber]>)>>>,
+}
+
+/// Consecutive scalar formulas using the same template in one column.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FormulaSpan {
+    pub template: usize,
+    pub column: i32,
+    first: i32,
+    last: i32,
+}
+
+/// Compact read-only values for columns repeatedly walked by aggregations.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ProjectedNumber {
+    Value(f64),
+    NestedSubtotal(f64),
+    Ignored,
+    Lookup,
+}
+
+pub(crate) struct NumericColumn<'a> {
+    chunks: Vec<Option<&'a [ProjectedNumber]>>,
+}
+
+impl NumericColumn<'_> {
+    #[inline]
+    pub(crate) fn get(&self, row: i32) -> ProjectedNumber {
+        if let Some((chunk, offset)) = locate(row) {
+            if let Some(Some(values)) = self.chunks.get(chunk) {
+                return values[offset];
+            }
+        }
+        ProjectedNumber::Lookup
+    }
+}
+
+impl FormulaSpan {
+    pub(crate) fn rows(self, base: i32) -> (i32, i32) {
+        (base + self.first, base + self.last)
+    }
 }
 
 impl Chunk {
     fn new() -> Self {
         let mut rows = Vec::new();
         rows.resize_with(CHUNK_ROWS, || None);
-        Chunk { rows, used: 0 }
+        Chunk {
+            rows,
+            used: 0,
+            formula_spans: OnceLock::new(),
+            numeric_columns: OnceLock::new(),
+        }
+    }
+
+    fn scalar_formula_spans(&self) -> Option<&[FormulaSpan]> {
+        self.formula_spans
+            .get_or_init(|| {
+                let mut spans: Vec<FormulaSpan> = Vec::new();
+                let mut last_span = HashMap::new();
+                for (row, cells) in self.rows.iter().enumerate() {
+                    let Some(Row::Cells(cells)) = cells else {
+                        continue;
+                    };
+                    let row = row as i32;
+                    for (column, cell) in cells {
+                        let template = match cell {
+                            Cell::CellFormula { f, v, .. }
+                                if !matches!(v, FormulaValue::Unevaluated) =>
+                            {
+                                usize::try_from(*f).ok()?
+                            }
+                            Cell::CellFormula { .. }
+                            | Cell::ArrayFormula { .. }
+                            | Cell::SpillCell { .. } => return None,
+                            _ => continue,
+                        };
+                        let index = last_span.entry((template, *column)).or_insert(spans.len());
+                        if let Some(span) =
+                            spans.get_mut(*index).filter(|span| span.last + 1 == row)
+                        {
+                            span.last = row;
+                        } else {
+                            *index = spans.len();
+                            spans.push(FormulaSpan {
+                                template,
+                                column: *column,
+                                first: row,
+                                last: row,
+                            });
+                        }
+                    }
+                }
+                Some(spans)
+            })
+            .as_deref()
+    }
+
+    fn edit(chunk: &mut Arc<Self>) -> &mut Self {
+        let chunk = Arc::make_mut(chunk);
+        chunk.formula_spans.take();
+        chunk.numeric_columns.take();
+        chunk
     }
 }
 
@@ -75,7 +181,7 @@ impl SheetData {
     #[inline]
     fn row_mut(&mut self, row: i32) -> Option<&mut Row> {
         let (chunk, index) = locate(row)?;
-        self.chunks.get_mut(chunk)?.as_mut()?.rows[index].as_mut()
+        Chunk::edit(self.chunks.get_mut(chunk)?.as_mut()?).rows[index].as_mut()
     }
 
     /// The row, created if it does not exist. `None` outside the sheet.
@@ -84,7 +190,7 @@ impl SheetData {
         if chunk >= self.chunks.len() {
             self.chunks.resize_with(chunk + 1, || None);
         }
-        let chunk = self.chunks[chunk].get_or_insert_with(|| Box::new(Chunk::new()));
+        let chunk = Chunk::edit(self.chunks[chunk].get_or_insert_with(|| Arc::new(Chunk::new())));
         if chunk.rows[index].is_none() {
             chunk.rows[index] = Some(Row::default());
             chunk.used += 1;
@@ -175,7 +281,7 @@ impl SheetData {
     /// Returns false if a cell references a template outside the map.
     pub fn remap_imported_formulas(&mut self, indices: &[i32]) -> bool {
         for chunk in self.chunks.iter_mut().flatten() {
-            for row in chunk.rows.iter_mut().flatten() {
+            for row in Chunk::edit(chunk).rows.iter_mut().flatten() {
                 let Row::Cells(cells) = row else { continue };
                 for (_, cell) in cells {
                     if let Cell::CellFormula { f, .. } | Cell::ArrayFormula { f, .. } = cell {
@@ -193,7 +299,7 @@ impl SheetData {
     /// Resolves a detached text import's string indices and temporary date style.
     pub fn remap_imported_text(&mut self, shared_indices: &[i32], date_style: i32) {
         for chunk in self.chunks.iter_mut().flatten() {
-            for row in chunk.rows.iter_mut().flatten() {
+            for row in Arc::make_mut(chunk).rows.iter_mut().flatten() {
                 let Row::Cells(cells) = row else { continue };
                 for (_, cell) in cells {
                     match cell {
@@ -216,7 +322,9 @@ impl SheetData {
             let Some(incoming) = incoming else { continue };
             match self.chunks[index].as_mut() {
                 Some(existing) => {
-                    for (row, cells) in incoming.rows.into_iter().enumerate() {
+                    let existing = Chunk::edit(existing);
+                    for (row, cells) in Arc::unwrap_or_clone(incoming).rows.into_iter().enumerate()
+                    {
                         if let Some(cells) = cells {
                             if existing.rows[row].is_some() {
                                 return false;
@@ -254,7 +362,19 @@ impl SheetData {
         last_row: i32,
         last_column: i32,
     ) -> impl Iterator<Item = (i32, i32, Cow<'_, Cell>)> {
+        self.cells_in_rectangle_where(first_row, first_column, last_row, last_column, |_| true)
+    }
+
+    pub(crate) fn cells_in_rectangle_where(
+        &self,
+        first_row: i32,
+        first_column: i32,
+        last_row: i32,
+        last_column: i32,
+        include_row: impl Fn(i32) -> bool,
+    ) -> impl Iterator<Item = (i32, i32, Cow<'_, Cell>)> {
         self.rows_in_order_between(first_row, last_row)
+            .filter(move |(row, _)| include_row(*row))
             .flat_map(move |(row, data)| {
                 data.iter_from(first_column)
                     .take_while(move |(column, _)| *column <= last_column)
@@ -264,18 +384,139 @@ impl SheetData {
 
     /// Formula and spill records, with their row and column in worksheet order.
     pub fn calculation_cells(&self) -> impl Iterator<Item = (i32, i32, &Cell)> {
-        self.rows_in_order().flat_map(|(row, data)| {
-            let cells = match data {
-                Row::Cells(cells) => cells.as_slice(),
-                Row::Numbers { .. } => &[],
-            };
-            cells.iter().filter_map(move |(column, cell)| {
-                matches!(
-                    cell,
-                    Cell::CellFormula { .. } | Cell::ArrayFormula { .. } | Cell::SpillCell { .. }
-                )
-                .then_some((row, *column, cell))
+        self.calculation_cells_except_templates(&[])
+    }
+
+    /// Walks formula records, skipping cached scalar blocks whose templates
+    /// all remain unchanged. Mixed or unavailable blocks still use the
+    /// ordinary cell walk.
+    pub fn calculation_cells_except_templates<'a>(
+        &'a self,
+        unchanged: &'a [bool],
+    ) -> impl Iterator<Item = (i32, i32, &'a Cell)> + 'a {
+        self.chunks
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, chunk)| {
+                let chunk = chunk.as_ref()?;
+                if !unchanged.is_empty()
+                    && chunk.scalar_formula_spans().is_some_and(|spans| {
+                        spans
+                            .iter()
+                            .all(|span| unchanged.get(span.template) == Some(&true))
+                    })
+                {
+                    return None;
+                }
+                Some((index << CHUNK_BITS, chunk))
             })
+            .flat_map(move |(base, chunk)| {
+                chunk
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .flat_map(move |(offset, row)| {
+                        let cells = match row {
+                            Some(Row::Cells(cells)) => cells.as_slice(),
+                            _ => &[],
+                        };
+                        cells.iter().filter_map(move |(column, cell)| match cell {
+                            Cell::CellFormula { f, .. }
+                                if unchanged.get(*f as usize) == Some(&true) =>
+                            {
+                                None
+                            }
+                            Cell::CellFormula { .. }
+                            | Cell::ArrayFormula { .. }
+                            | Cell::SpillCell { .. } => {
+                                Some(((base + offset) as i32, *column, cell))
+                            }
+                            _ => None,
+                        })
+                    })
+            })
+    }
+
+    /// Projects a bounded set of columns used by large static aggregations.
+    /// Editing a chunk drops its projections alongside its formula index.
+    pub(crate) fn prepare_numeric_columns(&self, columns: &[i32], nested: &[bool]) {
+        if columns.is_empty() {
+            return;
+        }
+        for chunk in self.chunks.iter().flatten() {
+            chunk.numeric_columns.get_or_init(|| {
+                let mut projected: Vec<_> = columns
+                    .iter()
+                    .map(|&column| {
+                        (
+                            column,
+                            vec![ProjectedNumber::Ignored; CHUNK_ROWS].into_boxed_slice(),
+                        )
+                    })
+                    .collect();
+                for (index, stored) in chunk.rows.iter().enumerate() {
+                    let Some(row) = stored else { continue };
+                    for (column, values) in &mut projected {
+                        values[index] = match row.get(*column).as_deref() {
+                            None | Some(Cell::EmptyCell { .. } | Cell::BooleanCell { .. }) => {
+                                ProjectedNumber::Ignored
+                            }
+                            Some(Cell::NumberCell { v, .. }) => ProjectedNumber::Value(*v),
+                            Some(Cell::CellFormula {
+                                f,
+                                v: FormulaValue::Number(v),
+                                ..
+                            }) => match nested.get(*f as usize) {
+                                Some(true) => ProjectedNumber::NestedSubtotal(*v),
+                                Some(false) => ProjectedNumber::Value(*v),
+                                None => ProjectedNumber::Lookup,
+                            },
+                            Some(Cell::CellFormula {
+                                v: FormulaValue::Text(_) | FormulaValue::Boolean(_),
+                                ..
+                            }) => ProjectedNumber::Ignored,
+                            _ => ProjectedNumber::Lookup,
+                        };
+                    }
+                }
+                Arc::new(projected)
+            });
+        }
+    }
+
+    pub(crate) fn numeric_projection_bytes(&self, columns: usize) -> usize {
+        self.chunks.iter().flatten().count()
+            * CHUNK_ROWS
+            * columns
+            * std::mem::size_of::<ProjectedNumber>()
+    }
+
+    pub(crate) fn numeric_column(&self, column: i32) -> Option<NumericColumn<'_>> {
+        let chunks = self
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let columns = chunk.as_ref()?.numeric_columns.get()?;
+                columns
+                    .iter()
+                    .find(|(index, _)| *index == column)
+                    .map(|(_, values)| values.as_ref())
+            })
+            .collect::<Vec<_>>();
+        chunks
+            .iter()
+            .any(Option::is_some)
+            .then_some(NumericColumn { chunks })
+    }
+
+    /// Formula positions grouped by worksheet chunk. A chunk with arrays or
+    /// missing cached results requires the general evaluator.
+    pub(crate) fn scalar_formula_spans(
+        &self,
+    ) -> impl Iterator<Item = (i32, Option<&[FormulaSpan]>)> {
+        self.chunks.iter().enumerate().filter_map(|(index, chunk)| {
+            let chunk = chunk.as_ref()?;
+            Some(((index << CHUNK_BITS) as i32, chunk.scalar_formula_spans()))
         })
     }
 
@@ -372,7 +613,7 @@ impl SheetData {
 
     fn take_row(&mut self, row: i32) -> Option<Row> {
         let (chunk_index, index) = locate(row)?;
-        let chunk = self.chunks.get_mut(chunk_index)?.as_mut()?;
+        let chunk = Chunk::edit(self.chunks.get_mut(chunk_index)?.as_mut()?);
         let stored = chunk.rows[index].take()?;
         chunk.used -= 1;
         self.row_count -= 1;
@@ -394,13 +635,130 @@ impl SheetData {
         }
     }
 
+    /// Compacts rows into vacant positions, in ascending order, reusing
+    /// each pair of backing chunks for all consecutive moves it contains.
+    pub fn move_rows_up(&mut self, moves: &[(i32, i32)]) {
+        let chunks = |&(source, target): &(i32, i32)| {
+            (
+                (source >> CHUNK_BITS) as usize,
+                (target >> CHUNK_BITS) as usize,
+            )
+        };
+        for group in moves.chunk_by(|a, b| chunks(a) == chunks(b)) {
+            let (from, to) = chunks(&group[0]);
+            assert!(to <= from);
+            if from == to {
+                let Some(slot) = self.chunks.get_mut(from).and_then(Option::as_mut) else {
+                    continue;
+                };
+                let chunk = Chunk::edit(slot);
+                for &(source, target) in group {
+                    if let Some(row) = chunk.rows[source as usize & CHUNK_MASK].take() {
+                        let destination = &mut chunk.rows[target as usize & CHUNK_MASK];
+                        debug_assert!(destination.is_none());
+                        *destination = Some(row);
+                    }
+                }
+                continue;
+            }
+            if from >= self.chunks.len() {
+                continue;
+            }
+            let (first, rest) = self.chunks.split_at_mut(from);
+            let Some(source_slot) = rest[0].as_mut() else {
+                continue;
+            };
+            let source = Chunk::edit(source_slot);
+            let target = Chunk::edit(first[to].get_or_insert_with(|| Arc::new(Chunk::new())));
+            for &(from_row, to_row) in group {
+                if let Some(row) = source.rows[from_row as usize & CHUNK_MASK].take() {
+                    let destination = &mut target.rows[to_row as usize & CHUNK_MASK];
+                    debug_assert!(destination.is_none());
+                    *destination = Some(row);
+                    source.used -= 1;
+                    target.used += 1;
+                }
+            }
+            if source.used == 0 {
+                rest[0] = None;
+            }
+        }
+    }
+
+    /// Translate warm formula indexes along with a whole-row deletion.
+    /// Every survivor in a consecutive span is still consecutive afterwards.
+    pub fn compacted_formula_spans(&self, offsets: &[i32]) -> Option<CompactedFormulaSpans> {
+        let mut mapped = Vec::new();
+        let &count = offsets.last()?;
+        let through = |row: i32| offsets.get(row as usize).copied().unwrap_or(count);
+        for (index, chunk) in self.chunks.iter().enumerate() {
+            let Some(chunk) = chunk else { continue };
+            // Unprepared chunks and arrays keep the usual index rebuild.
+            let spans = chunk.formula_spans.get()?.as_ref()?;
+            let base = (index << CHUNK_BITS) as i32;
+            for &span in spans {
+                let (first, last) = span.rows(base);
+                let mut start = (first - through(first - 1)) as usize;
+                let end = (last - through(last)) as usize;
+                while start <= end {
+                    let target = start >> CHUNK_BITS;
+                    let stop = end.min((target << CHUNK_BITS) | CHUNK_MASK);
+                    if mapped.len() <= target {
+                        mapped.resize_with(target + 1, Vec::new);
+                    }
+                    mapped[target].push(FormulaSpan {
+                        first: (start & CHUNK_MASK) as i32,
+                        last: (stop & CHUNK_MASK) as i32,
+                        ..span
+                    });
+                    start = stop + 1;
+                }
+            }
+        }
+        Some(CompactedFormulaSpans(mapped))
+    }
+
+    pub fn restore_compacted_formula_spans(
+        &self,
+        CompactedFormulaSpans(mut mapped): CompactedFormulaSpans,
+    ) {
+        mapped.resize_with(self.chunks.len(), Vec::new);
+        for (chunk, spans) in self.chunks.iter().zip(mapped) {
+            if let Some(chunk) = chunk {
+                // Untouched chunks already carry their valid locations.
+                let _ = chunk.formula_spans.set(Some(spans));
+            }
+        }
+    }
+
     /// Backs up the given rows without changing their cell representation.
     pub fn detach_rows(&mut self, indices: &[i32], backup: &mut DetachedRows) {
         debug_assert!(backup.0.is_empty());
         backup.0.reserve(indices.len());
-        for &index in indices {
-            if let Some(row) = self.take_row(index) {
-                backup.0.push((index, row));
+        // Whole-sheet edits commonly detach hundreds of rows from each
+        // chunk. Acquire and invalidate that chunk once for the entire run.
+        for group in indices.chunk_by(|a, b| a >> CHUNK_BITS == b >> CHUNK_BITS) {
+            let chunk_index = (group[0] >> CHUNK_BITS) as usize;
+            let Some(slot) = self.chunks.get_mut(chunk_index) else {
+                continue;
+            };
+            let Some(stored) = slot.as_mut() else {
+                continue;
+            };
+            let chunk = Chunk::edit(stored);
+            let before = backup.0.len();
+            for &row in group {
+                if (1..=LAST_ROW).contains(&row) {
+                    if let Some(stored) = chunk.rows[(row as usize) & CHUNK_MASK].take() {
+                        backup.0.push((row, stored));
+                    }
+                }
+            }
+            let taken = backup.0.len() - before;
+            self.row_count -= taken;
+            chunk.used -= taken;
+            if chunk.used == 0 {
+                *slot = None;
             }
         }
     }

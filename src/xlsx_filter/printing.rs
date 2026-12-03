@@ -3,7 +3,7 @@ use quick_xml::{
     Reader, Writer,
     events::{BytesEnd, BytesStart, Event},
 };
-use std::{fs::File, io::Read};
+use std::io::Read;
 use zip::ZipArchive;
 
 mod header_footer;
@@ -44,7 +44,7 @@ impl SavedPrintLayout {
     }
 
     pub fn read(
-        archive: &mut ZipArchive<File>,
+        archive: &mut ZipArchive<impl std::io::Read + std::io::Seek>,
         worksheet: &str,
         xml: &str,
     ) -> Result<Option<(Self, Option<String>)>> {
@@ -209,7 +209,11 @@ fn normalize_print_element(xml: &str) -> Result<(String, Option<String>)> {
     Ok((rendered, printer_id))
 }
 
-fn find_printer_path(archive: &mut ZipArchive<File>, worksheet: &str, id: &str) -> Result<String> {
+fn find_printer_path(
+    archive: &mut ZipArchive<impl std::io::Read + std::io::Seek>,
+    worksheet: &str,
+    id: &str,
+) -> Result<String> {
     let (parent, filename) = worksheet
         .rsplit_once('/')
         .ok_or("Caminho de planilha inválido.")?;

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{BufReader, Read};
+use std::sync::Arc;
 
 use super::xml::XmlNode;
 
@@ -11,6 +12,12 @@ use crate::error::XlsxError;
 /// of the list per cell made such workbooks quadratic to load.
 #[derive(Clone)]
 pub(crate) struct SharedStringTable {
+    base: Arc<SharedStrings>,
+    appended: SharedStrings,
+}
+
+#[derive(Clone, Default)]
+struct SharedStrings {
     strings: Vec<String>,
     index: HashMap<String, i32>,
 }
@@ -22,26 +29,34 @@ impl SharedStringTable {
             // The first occurrence wins, as a search of the list would find it.
             index.entry(s.clone()).or_insert(i as i32);
         }
-        SharedStringTable { strings, index }
+        SharedStringTable {
+            base: Arc::new(SharedStrings { strings, index }),
+            appended: SharedStrings::default(),
+        }
     }
 
     /// The position of `s` in the list, appending it if it is not there yet.
     pub(crate) fn index_of(&mut self, s: &str) -> i32 {
-        if let Some(i) = self.index.get(s) {
+        if let Some(i) = self.base.index.get(s).or_else(|| self.appended.index.get(s)) {
             return *i;
         }
-        let i = self.strings.len() as i32;
-        self.strings.push(s.to_string());
-        self.index.insert(s.to_string(), i);
+        let i = self.len() as i32;
+        self.appended.strings.push(s.to_owned());
+        self.appended.index.insert(s.to_owned(), i);
         i
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.strings.len()
+        self.base.strings.len() + self.appended.strings.len()
     }
 
     pub(crate) fn into_strings(self) -> Vec<String> {
-        self.strings
+        let mut strings = match Arc::try_unwrap(self.base) {
+            Ok(base) => base.strings,
+            Err(base) => base.strings.clone(),
+        };
+        strings.extend(self.appended.strings);
+        strings
     }
 }
 

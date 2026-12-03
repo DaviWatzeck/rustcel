@@ -85,7 +85,7 @@ impl WorkbookXML {
 /// The row and the column of a reference in its plain form, `B12`: up to three
 /// capital letters and then a number. `None` for anything else, which is not
 /// to say that it is wrong.
-fn parse_plain_cell_reference(cell: &str) -> Option<(i32, i32)> {
+pub(super) fn parse_plain_cell_reference(cell: &str) -> Option<(i32, i32)> {
     let bytes = cell.as_bytes();
     let mut column = 0;
     let mut letters = 0;
@@ -499,7 +499,7 @@ fn parse_reference(s: &str) -> Result<CellReferenceRC, ParseReferenceError> {
 
 /// The number in the `<v>` of a cell. One that cannot be read is 0, and so is
 /// one that is not finite ("NaN", "inf", "1e400"): no cell holds such a number.
-fn parse_cell_number(cell_value: Option<&str>) -> f64 {
+pub(super) fn parse_cell_number(cell_value: Option<&str>) -> f64 {
     cell_value
         .unwrap_or("0")
         .parse::<f64>()

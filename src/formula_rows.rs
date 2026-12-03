@@ -832,12 +832,10 @@ impl FormulaEdits {
                         .map(|(node, _)| references.unaffected(node))
                         .collect::<Vec<_>>()
                 });
-            for (row, column, cell) in worksheet.sheet_data.calculation_cells() {
-                if let Cell::CellFormula { f, .. } = cell
-                    && unchanged.as_ref().and_then(|items| items.get(*f as usize)) == Some(&true)
-                {
-                    continue;
-                }
+            for (row, column, cell) in worksheet
+                .sheet_data
+                .calculation_cells_except_templates(unchanged.as_deref().unwrap_or_default())
+            {
                 let Some(destination) = transform.map_cell(sheet, row, column) else {
                     continue;
                 };

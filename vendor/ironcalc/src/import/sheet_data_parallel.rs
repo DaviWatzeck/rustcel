@@ -16,6 +16,7 @@ use std::{
         mpsc, Mutex,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 struct ParsedRows {
@@ -33,10 +34,47 @@ fn through_rows(
     mut parser: Parser<'_>,
     mut strings: SharedStringTable,
     progress: &AtomicU64,
+    scan_rows: bool,
 ) -> Result<ParsedRows, XlsxError> {
     let original_strings = strings.len();
     let mut state = new_reader(name, &mut parser, &mut strings);
-    let mut reader = quick_xml::Reader::from_reader(input);
+    let mut remaining = input;
+    let mut fast_cells = Vec::new();
+    let finder = memchr::memmem::Finder::new(ROW_END);
+    let generic_reader = |slice| quick_xml::Reader::from_reader(slice);
+    // Row boundaries come from the conventional worksheet layout. XML with a
+    // literal closing marker inside non-cell content can take the ordered path.
+    let mut parsed = 0;
+    while scan_rows && !remaining.is_empty() {
+        let body = remaining.trim_ascii_start();
+        if !body.starts_with(b"<row ") {
+            break;
+        }
+        let Some(end) = finder.find(body).map(|end| end + ROW_END.len()) else {
+            break;
+        };
+        let (row, after) = body.split_at(end);
+        if !super::fast::common_row(row, &mut state, &mut fast_cells)? {
+            let mut reader = generic_reader(row);
+            loop {
+                let event = reader.read_event()?;
+                if matches!(event, Event::Eof) {
+                    break;
+                }
+                state.process(&event)?;
+            }
+            if !state.stack.is_empty() || state.seen_array {
+                return Err(XlsxError::Xml("Worksheet row requires the ordered reader".into()));
+            }
+        }
+        remaining = after;
+        let position = input.len() - remaining.len();
+        if position - parsed >= 128 * 1024 {
+            progress.fetch_add((position - parsed) as u64, Ordering::Relaxed);
+            parsed = position;
+        }
+    }
+    let mut reader = generic_reader(remaining);
     let mut events = 0_u32;
     let mut reported = 0;
     loop {
@@ -75,7 +113,7 @@ fn through_rows(
             "Worksheet rows require shared import state".into(),
         ));
     }
-    progress.fetch_add(input.len() as u64 - reported, Ordering::Relaxed);
+    progress.fetch_add((input.len() - parsed) as u64 - reported, Ordering::Relaxed);
     Ok(ParsedRows {
         cells: state.sheet_data,
         rows: state.rows,
@@ -154,8 +192,9 @@ pub(in crate::import) fn read_large_sheet(
         return Ok(None);
     }
     let workers = match (available, size / MIB as u64) {
-        (12.., 640..) => 4,
-        (12.., 448..) | (8.., 640..) => 3,
+        (12.., 640..) => 6,
+        (12.., 448..) => 4,
+        (8.., 640..) => 3,
         _ => 2,
     };
     read_split_sheet(source, name, parser, strings, workers, 32 * MIB, report)
@@ -205,6 +244,7 @@ fn dispatch_rows(
     capacity: usize,
     ready: &mpsc::Receiver<Vec<u8>>,
     work: &mpsc::Sender<RowChunk>,
+    buffer_wait: Option<&AtomicU64>,
     mut report: impl FnMut(),
 ) -> io::Result<Option<Vec<u8>>> {
     let Ok(mut buffer) = ready.recv() else {
@@ -247,9 +287,13 @@ fn dispatch_rows(
             return Ok(None);
         };
         let end = start + relative_end + ROW_END.len();
+        let wait = buffer_wait.map(|total| (total, Instant::now()));
         let Ok(mut next) = ready.recv() else {
             return Ok(None);
         };
+        if let Some((total, started)) = wait {
+            total.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         next[..length - end].copy_from_slice(&buffer[end..length]);
         if work
             .send(RowChunk {
@@ -280,6 +324,11 @@ fn read_split_sheet(
     capacity: usize,
     mut report: impl FnMut(u64),
 ) -> Result<Option<(SheetDataXml, Vec<u8>)>, XlsxError> {
+    let profile = std::env::var_os("RUSTCEL_PROFILE_XLSX").is_some();
+    let scan_rows = std::env::var_os("RUSTCEL_GENERIC_XLSX").is_none();
+    let started = Instant::now();
+    let parse_time = AtomicU64::new(0);
+    let wait_time = AtomicU64::new(0);
     let progress = AtomicU64::new(0);
     let (ready_tx, ready_rx) = mpsc::channel();
     let (work_tx, work_rx) = mpsc::channel::<RowChunk>();
@@ -293,6 +342,7 @@ fn read_split_sheet(
                 let ready = ready_tx.clone();
                 let work = &work;
                 let progress = &progress;
+                let parse_time = &parse_time;
                 scope.spawn(move || {
                     let mut parts = Vec::new();
                     while let Ok(RowChunk {
@@ -304,13 +354,18 @@ fn read_split_sheet(
                         let receiver = work.lock().ok()?;
                         receiver.recv()
                     } {
+                        let started = profile.then(Instant::now);
                         let part = through_rows(
                             &bytes[start..end],
                             name,
                             parser.clone(),
                             strings.clone(),
                             progress,
+                            scan_rows,
                         );
+                        if let Some(started) = started {
+                            parse_time.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
                         let _ = ready.send(bytes);
                         parts.push((index, part.ok()?));
                     }
@@ -319,9 +374,14 @@ fn read_split_sheet(
             })
             .collect();
         drop(ready_tx);
-        let metadata = dispatch_rows(source, capacity, &ready_rx, &work_tx, || {
-            report(progress.load(Ordering::Relaxed));
-        });
+        let metadata = dispatch_rows(
+            source, capacity, &ready_rx, &work_tx, profile.then_some(&wait_time), || {
+                report(progress.load(Ordering::Relaxed));
+            },
+        );
+        if profile {
+            eprintln!("XLSX {name}: supplied in {:.3}s", started.elapsed().as_secs_f64());
+        }
         drop(work_tx);
         let mut parts = Vec::new();
         let mut valid = true;
@@ -336,11 +396,22 @@ fn read_split_sheet(
     });
     drop(ready_rx);
     drop(work);
-    Ok(metadata?.zip(parts).and_then(|(metadata, mut parts)| {
+    let parsed = Instant::now();
+    let result = metadata?.zip(parts).and_then(|(metadata, mut parts)| {
         parts.sort_unstable_by_key(|(sequence, _)| *sequence);
         let parts: Vec<_> = parts.into_iter().map(|(_, part)| part).collect();
         finish_sheet(metadata, parts, workers)
-    }))
+    });
+    if profile {
+        let parser_seconds = Duration::from_nanos(parse_time.load(Ordering::Relaxed)).as_secs_f64();
+        let upstream_wait = Duration::from_nanos(wait_time.load(Ordering::Relaxed)).as_secs_f64();
+        eprintln!(
+            "XLSX {name}: {} workers, {:.3}s pipeline, {:.3}s parser total, {:.3}s producer waiting for a buffer, {:.3}s merge, {}",
+            workers, (parsed - started).as_secs_f64(), parser_seconds, upstream_wait,
+            parsed.elapsed().as_secs_f64(), if result.is_some() { "ok" } else { "ordered fallback" }
+        );
+    }
+    Ok(result)
 }
 
 fn finish_sheet(
@@ -428,6 +499,26 @@ mod tests {
         assert_eq!(data.sheet_data.cell(1, 1).unwrap().get_formula(), Some(0));
         assert_eq!(data.sheet_data.cell(2, 1).unwrap().get_formula(), Some(0));
         assert!(data.formula_cache_complete);
+    }
+
+    #[test]
+    fn common_rows_match_generic_cells_and_keep_shared_and_literal_values() {
+        let source = br#"<row r="1"><c r="A1"><f t="shared" ref="A1:A2" si="2">B1+1</f><v>2</v></c></row>
+            <row r="2" ht="20" customHeight="1" hidden="1"><c r="A2" s="3"><f t="shared" si="2"/><v>3</v></c><c r="B2" s="4"><v>-2.5e+1</v></c><c r="C2" t="s"><v>0</v></c><c r="D2" s="2"/></row>
+            <row r="3"><c r="A3" t="inlineStr"><is><t>Um &amp; dois</t></is></c></row>
+            <row><c r="A4"><v>50</v></c><c r="B4"><v>0</v></c></row>"#;
+        let parser = new_parser_english(vec!["Planilha1".to_owned()], Vec::new(), HashMap::new());
+        let strings = SharedStringTable::new(vec!["Um & dois".to_owned()]);
+        let read = |scan| {
+            through_rows(source, "Planilha1", parser.clone(), strings.clone(), &AtomicU64::new(0), scan)
+                .unwrap()
+        };
+        let fast = read(true);
+        let generic = read(false);
+        assert_eq!(fast.cells, generic.cells);
+        assert_eq!(fast.formulas, generic.formulas);
+        assert_eq!(fast.rows, generic.rows);
+        assert_eq!(fast.cache_complete, generic.cache_complete);
     }
 
     #[test]

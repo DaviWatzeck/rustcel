@@ -1007,7 +1007,10 @@ fn formula_view_accepts_both_xlsx_boolean_encodings() {
     }
 }
 
-fn read_xml(archive: &mut ZipArchive<File>, name: &str) -> Result<String> {
+fn read_xml(
+    archive: &mut ZipArchive<impl std::io::Read + std::io::Seek>,
+    name: &str,
+) -> Result<String> {
     let mut out = String::new();
     archive
         .by_name(name)
@@ -1033,7 +1036,9 @@ struct WorkbookLayout {
     calculate_on_save: Option<bool>,
 }
 
-fn workbook_layout(archive: &mut ZipArchive<File>) -> Result<WorkbookLayout> {
+fn workbook_layout(
+    archive: &mut ZipArchive<impl std::io::Read + std::io::Seek>,
+) -> Result<WorkbookLayout> {
     let relationships = read_xml(archive, "xl/_rels/workbook.xml.rels")?;
     let mut rels = Reader::from_str(&relationships);
     let mut targets = HashMap::new();
@@ -1908,7 +1913,7 @@ impl SavedTable {
 }
 
 pub(crate) fn inspect(
-    archive: &mut ZipArchive<File>,
+    archive: &mut ZipArchive<impl std::io::Read + std::io::Seek>,
     worksheet_metadata: &HashMap<String, String>,
 ) -> Result<WorkbookFilterParts> {
     let layout = workbook_layout(archive)?;

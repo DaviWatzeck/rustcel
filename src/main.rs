@@ -9478,7 +9478,187 @@ mod tests {
 
     #[test]
     #[ignore = "requires RUSTCEL_DEADLINE_XLSX and an optimized build"]
+    fn workbook_edit_latency() {
+        use ironcalc::base::cell::CellValue;
+        use std::time::Duration;
+
+        let path = std::env::var_os("RUSTCEL_DEADLINE_XLSX").expect("reference workbook path");
+        let (mut workbook, limits) = book::open(Path::new(&path)).unwrap();
+        assert!(limits.is_empty());
+        let sheet = workbook.workbook.worksheets.len() as u32;
+        workbook.add_sheet("Latência").unwrap();
+        workbook.update_cell_with_number(sheet, 1, 1, 1.).unwrap();
+        workbook
+            .update_cell_with_formula(sheet, 1, 2, "=A1*2".into())
+            .unwrap();
+        workbook.update_cell_with_number(sheet, 1, 3, 1.).unwrap();
+        for row in 1..=6000 {
+            workbook
+                .update_cell_with_formula(sheet, row, 4, "=$C$1*3".into())
+                .unwrap();
+        }
+        workbook.evaluate();
+        workbook.prepare_scalar_formula_positions();
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.load(workbook, "Latência".into());
+        app.tab_request(&ctx, TabRequest::Select(sheet));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sheet, sheet);
+
+        let value = |app: &App, row, column| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_cell_value_by_index(sheet, row, column)
+                .unwrap()
+        };
+        let number = CellValue::Number;
+        let measure = |app: &mut App, event, column, expected: Option<f64>| {
+            let start = Instant::now();
+            let mut output = frame_at(app, &ctx, Vec2::new(1600., 900.), vec![event]);
+            loop {
+                if app.task.is_none()
+                    && value(app, 1, column) == expected.map_or(CellValue::None, number)
+                {
+                    let label = app
+                        .model
+                        .as_ref()
+                        .unwrap()
+                        .get_formatted_cell_value(sheet, 1, column)
+                        .unwrap();
+                    let drawn = match expected {
+                        Some(_) => visible_label(&output, &label).is_some(),
+                        None => visible_label(&output, "87501").is_none(),
+                    };
+                    if drawn {
+                        return start.elapsed().as_secs_f64() * 1000.;
+                    }
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "result missing from the frame at column {column}, expected {expected:?}, active {:?}",
+                    app.active
+                );
+                std::thread::sleep(Duration::from_millis(1));
+                output = frame_at(app, &ctx, Vec2::new(1600., 900.), vec![]);
+            }
+        };
+        let row = ["87501"; 10].join("\t");
+        let text = vec![row.as_str(); 100].join("\n");
+        let mut actions = [
+            ("Enter", 50., Vec::new()),
+            ("Colar uma célula", 50., Vec::new()),
+            ("Desfazer uma célula", 50., Vec::new()),
+            ("Colar 1.000 células", 200., Vec::new()),
+            ("Desfazer 1.000 células", 200., Vec::new()),
+            ("Recalcular 6.000 fórmulas", 500., Vec::new()),
+        ];
+        for i in 0..100 {
+            let input = f64::from(1000 + i);
+            app.select_cell((1, 1), false);
+            app.begin_cell_editor(&ctx, EditorStart::Typed(input.to_string()));
+            actions[0].2.push(measure(
+                &mut app,
+                shortcut(Key::Enter, egui::Modifiers::NONE),
+                2,
+                Some(2. * input),
+            ));
+
+            app.select_cell((1, 1), false);
+            actions[1].2.push(measure(
+                &mut app,
+                egui::Event::Paste((input + 500.).to_string()),
+                2,
+                Some(2. * (input + 500.)),
+            ));
+            actions[2].2.push(measure(
+                &mut app,
+                shortcut(Key::Z, egui::Modifiers::CTRL),
+                2,
+                Some(2. * input),
+            ));
+
+            app.select_cell((1, 5), false);
+            actions[3].2.push(measure(
+                &mut app,
+                egui::Event::Paste(text.clone()),
+                5,
+                Some(87501.),
+            ));
+            assert_eq!(value(&app, 100, 14), number(87501.));
+            actions[4].2.push(measure(
+                &mut app,
+                shortcut(Key::Z, egui::Modifiers::CTRL),
+                5,
+                None,
+            ));
+            assert_eq!(value(&app, 100, 14), CellValue::None);
+
+            app.select_cell((1, 3), false);
+            app.begin_cell_editor(&ctx, EditorStart::Typed(input.to_string()));
+            actions[5].2.push(measure(
+                &mut app,
+                shortcut(Key::Enter, egui::Modifiers::NONE),
+                4,
+                Some(3. * input),
+            ));
+            for row in 1..=6000 {
+                assert_eq!(value(&app, row, 4), number(3. * input));
+            }
+        }
+        for (operation, limit, mut samples) in actions {
+            let first = samples[0];
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "operation": operation, "limit_ms": limit,
+                    "passed": samples.iter().filter(|&&v| v < limit).count(),
+                    "samples": samples.len(), "first_ms": first, "median_ms": samples[50],
+                    "p95_ms": samples[94], "max_ms": samples[99]
+                })
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires RUSTCEL_DEADLINE_XLSX and an optimized build"]
     fn reference_workbook_release_gate() {
+        let runs = std::env::var("RUSTCEL_DEADLINE_RUNS")
+            .ok()
+            .map(|value| value.parse::<usize>().expect("valid run count"))
+            .unwrap_or(1);
+        assert!(runs > 0, "test needs at least one run");
+        let mut filter = Vec::with_capacity(runs);
+        let mut delete = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let (f, d) = reference_workbook_trial();
+            filter.push(f);
+            delete.push(d);
+        }
+        if runs > 1 {
+            for (command, measured) in [("filter", &mut filter), ("delete", &mut delete)] {
+                measured.sort_by(f64::total_cmp);
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "command": command, "runs": runs, "under_500_ms": measured.iter().filter(|&&x| x < 0.5).count(),
+                        "median_ms": measured[runs / 2] * 1000., "worst_ms": measured[runs - 1] * 1000.,
+                    })
+                );
+            }
+            if std::env::var_os("RUSTCEL_ENFORCE_500_MS").is_some() {
+                assert!(
+                    filter[runs - 1] < 0.5 && delete[runs - 1] < 0.5,
+                    "500 ms gate exceeded"
+                );
+            }
+        }
+    }
+
+    fn reference_workbook_trial() -> (f64, f64) {
         use rustcel::filter_picker::FilterPickerRow;
         let path = std::env::var_os("RUSTCEL_DEADLINE_XLSX").expect("reference workbook path");
         let tab = std::env::var("RUSTCEL_DEADLINE_TAB").unwrap_or_else(|_| "02".into());
@@ -9536,8 +9716,11 @@ mod tests {
         picker.set_value(position, index, true);
         let (target, choices) = picker.into_choices();
         assert_eq!(choices.values, [value]);
+        let menu_seconds = started.elapsed().as_secs_f64();
+        let apply_started = Instant::now();
         app.apply_filter(&ctx, target, choices);
         finish_reference_stage(&mut app, &ctx);
+        let filter_apply_seconds = apply_started.elapsed().as_secs_f64();
         let filter = started.elapsed().as_secs_f64();
         #[cfg(windows)]
         let filter_end_use = rustcel::process_metrics::resource_use().unwrap();
@@ -9596,6 +9779,8 @@ mod tests {
             "tab": tab,
             "open_seconds": open,
             "filter_seconds": filter,
+            "filter_menu_seconds": menu_seconds,
+            "filter_apply_seconds": filter_apply_seconds,
             "delete_seconds": delete,
             "deleted_rows": expected,
             "from_header": from_header,
@@ -9629,6 +9814,7 @@ mod tests {
         }
         println!("{measured}");
         assert!(open < 10. && filter < 5. && delete <= 5.);
+        (filter_apply_seconds, delete)
     }
 
     #[cfg(windows)]

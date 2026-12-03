@@ -202,13 +202,13 @@ impl BlockEdit {
     }
 
     fn recalculate(&self, book: &mut Book, values_were_current: bool) {
-        const SMALL_BLOCK: usize = 64;
+        const SCALAR_BLOCK_LIMIT: usize = 1024;
         let worksheet = &book.model.workbook.worksheets[self.sheet as usize];
         if values_were_current
             && book.calculation_mode() == super::CalculationMode::Automatic
             && !self.changed_table_view()
             && self.shift.is_none()
-            && self.cells.len() <= SMALL_BLOCK
+            && self.cells.len() <= SCALAR_BLOCK_LIMIT
             && self.cells.iter().all(|entry| {
                 let is_constant =
                     |cell: &Cell| !cell.has_formula() && !matches!(cell, Cell::SpillCell { .. });
@@ -1959,6 +1959,67 @@ mod tests {
         assert!(matches!(result, ValueEntry::Applied(Some(_))));
         assert_eq!(value(&book, 3), number(13.));
         assert_eq!(value(&book, 4), number(99.));
+    }
+
+    #[test]
+    fn medium_value_paste_and_undo_keep_independent_cached_formulas_intact() {
+        let mut book = super::super::blank();
+        book.paste_text(0, (1, 1), "2\t=A1*3\t=5+7").unwrap();
+        let worksheet = &mut book.model.workbook.worksheets[0];
+        let mut cached = worksheet.cell(1, 3).unwrap().into_owned();
+        let Cell::CellFormula { v, .. } = &mut cached else {
+            panic!("expected formula")
+        };
+        *v = FormulaValue::Number(99.);
+        worksheet.sheet_data.set_cell(1, 3, cached);
+        book.model.prepare_scalar_formula_positions();
+
+        let row = ["7"; 10].join("\t");
+        let text = vec![row.as_str(); 100].join("\n");
+        let (mut edit, _) = book.paste_text(0, (100, 1), &text).unwrap();
+        let number = ironcalc::base::cell::CellValue::Number;
+        assert_eq!(
+            book.get_cell_value_by_index(0, 199, 10).unwrap(),
+            number(7.)
+        );
+        assert_eq!(book.get_cell_value_by_index(0, 1, 3).unwrap(), number(99.));
+        edit.swap(&mut book);
+        assert_eq!(
+            book.get_cell_value_by_index(0, 199, 10).unwrap(),
+            ironcalc::base::cell::CellValue::None
+        );
+        assert_eq!(book.get_cell_value_by_index(0, 1, 3).unwrap(), number(99.));
+    }
+
+    #[test]
+    fn formula_positions_follow_replaced_formulas_across_sheet_chunks() {
+        let mut book = super::super::blank();
+        book.add_sheet("Destino").unwrap();
+        book.paste_text(0, (1, 1), "3\t10").unwrap();
+        book.update_cell_with_formula(1, 1023, 3, "=Planilha1!A1*2".into())
+            .unwrap();
+        book.update_cell_with_formula(1, 1024, 3, "=Planilha1!A1*2".into())
+            .unwrap();
+        book.evaluate();
+        book.model.prepare_scalar_formula_positions();
+        book.update_cell_with_formula(1, 1024, 3, "=Planilha1!B1*2".into())
+            .unwrap();
+        book.evaluate();
+        book.paste_text(0, (1, 1), "7").unwrap();
+        let number = ironcalc::base::cell::CellValue::Number;
+        assert_eq!(
+            book.get_cell_value_by_index(1, 1023, 3).unwrap(),
+            number(14.)
+        );
+        assert_eq!(
+            book.get_cell_value_by_index(1, 1024, 3).unwrap(),
+            number(20.)
+        );
+        book.paste_text(0, (1, 2), "11").unwrap();
+        assert_eq!(
+            book.get_cell_value_by_index(1, 1024, 3).unwrap(),
+            number(22.)
+        );
     }
 
     #[test]

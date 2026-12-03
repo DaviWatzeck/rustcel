@@ -48,6 +48,13 @@ impl Default for Row {
 /// Where the column is among the cells, or where it would go.
 #[inline]
 fn position(cells: &[(i32, Cell)], column: i32) -> Result<usize, usize> {
+    // In a contiguous row, the column address is already its index.
+    if let Some((first, _)) = cells.first() {
+        let offset = (i64::from(column) - i64::from(*first)) as usize;
+        if cells.get(offset).is_some_and(|(at, _)| *at == column) {
+            return Ok(offset);
+        }
+    }
     if cells.len() <= LINEAR_SEARCH_LIMIT {
         for (index, (c, _)) in cells.iter().enumerate() {
             if *c >= column {
