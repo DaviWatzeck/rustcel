@@ -2382,6 +2382,21 @@ fn measure_subtotal() -> book::Result<()> {
     {
         return Err("Os subtotais da lista grande não conferem.".into());
     }
+    let active = (2, 1);
+    let mut options = sheet
+        .existing_subtotals(0, active)?
+        .ok_or("Subtotais não encontrados.")?;
+    options.function = SubtotalFunction::Average;
+    let start = Instant::now();
+    let replacement = sheet.replace_subtotals(0, active, options)?;
+    let replace_ms = start.elapsed().as_millis();
+    if replacement.subtotal_count() != edit.subtotal_count()
+        || sheet.get_cell_value_by_index(0, 2 + PER_GROUP, 2)? != CellValue::Number(1.)
+        || sheet.get_cell_value_by_index(0, ROWS + 2 + ROWS / PER_GROUP, 2)?
+            != CellValue::Number(1.)
+    {
+        return Err("A substituição dos subtotais da lista grande não conferiu.".into());
+    }
     let start = Instant::now();
     let (_, removed) = sheet.remove_subtotals(0, (2, 1))?;
     let remove_ms = start.elapsed().as_millis();
@@ -2395,6 +2410,7 @@ fn measure_subtotal() -> book::Result<()> {
     println!(
         "{}",
         json!({ "detail_rows": ROWS, "subtotals": edit.subtotal_count(), "write_ms": write_ms,
+            "replaced": replacement.subtotal_count(), "replace_ms": replace_ms,
             "removed": removed, "remove_ms": remove_ms })
     );
     Ok(())
@@ -2439,6 +2455,54 @@ fn replay_subtotal_removal() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_subtotal_replacement() -> book::Result<()> {
+    use book::{SubtotalFunction, SubtotalOptions};
+    let mut sheet = book::blank();
+    sheet.paste_text(0, (1, 1), "Grupo\tValor\nA\t10\nA\t20\nB\t90")?;
+    sheet.insert_subtotals(
+        0,
+        SubtotalOptions {
+            area: GridRange::between((1, 1), (4, 2)),
+            group_by: 1,
+            subgroup_by: None,
+            columns: vec![2],
+            function: SubtotalFunction::Sum,
+            summary_below: true,
+        },
+    )?;
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = dir.path().join("subtotal.xlsx");
+    book::save(&sheet, &path)?;
+    let (mut sheet, limits) = book::open(&path)?;
+    let active = (4, 2);
+    let mut options = sheet
+        .existing_subtotals(0, active)?
+        .ok_or("Subtotais não encontrados.")?;
+    let existing = options.function.label();
+    options.function = SubtotalFunction::Average;
+    options.summary_below = false;
+    let mut edit = sheet.replace_subtotals(0, active, options)?;
+    let average = sheet.get_formatted_cell_value(0, 2, 2)?;
+    edit.swap(&mut sheet)?;
+    let undo = sheet.get_formatted_cell_value(0, 7, 2)?;
+    edit.swap(&mut sheet)?;
+    book::save(&sheet, &path)?;
+    let (reopened, reopened_limits) = book::open(&path)?;
+    if !limits.is_empty() || !reopened_limits.is_empty() {
+        return Err("O XLSX de subtotais tem limitações inesperadas.".into());
+    }
+    println!(
+        "{}",
+        json!({
+            "average": average,
+            "existing": existing,
+            "restored_sum": undo,
+            "reopened_average": reopened.get_formatted_cell_value(0, 2, 2)?,
+        })
+    );
+    Ok(())
+}
+
 fn run() -> book::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "outline") {
@@ -2464,6 +2528,9 @@ fn run() -> book::Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "subtotal-remove") {
         return replay_subtotal_removal();
+    }
+    if args.first().is_some_and(|arg| arg == "subtotal-replace") {
+        return replay_subtotal_replacement();
     }
     if args.first().is_some_and(|arg| arg == "deadline-scenario") {
         return run_deadline_scenario(&args[1..]);

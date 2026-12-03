@@ -133,6 +133,8 @@ Selecione uma lista com cabeçalhos e abra **Dados → Estrutura de Tópicos →
 
 Para remover os subtotais, selecione uma célula dentro da lista e abra **Dados → Estrutura de Tópicos → Subtotal → Remover todos**. O comando conserva as linhas de detalhe e pode ser desfeito com **Ctrl+Z**. Funciona também após salvar e reabrir o XLSX.
 
+Para mudar os cálculos ou reorganizar os grupos, abra **Subtotal** na lista existente, ajuste as opções e escolha **Substituir subtotais**. **Ctrl+Z** restaura os resumos anteriores em uma única etapa.
+
 O RUSTCEL insere fórmulas `SUBTOTAL`, um total geral e grupos recolhíveis. O total geral usa os registros de detalhe. O comando opera em listas fora de tabelas e sem grupos de linhas existentes na seleção. **Ctrl+Z** desfaz toda a inserção.
 
 ## Classificar da esquerda para a direita

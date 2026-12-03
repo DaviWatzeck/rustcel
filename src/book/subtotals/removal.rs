@@ -1,4 +1,6 @@
-use super::{Book, Result, RowEdit, sheet_rows};
+use super::{
+    Book, GridRange, Result, RowEdit, SubtotalEdit, SubtotalFunction, SubtotalOptions, sheet_rows,
+};
 use crate::formula_rows::LAST_COLUMN;
 use ironcalc::base::{
     expressions::parser::Node,
@@ -9,9 +11,33 @@ use ironcalc::base::{
 struct Removal {
     root: OutlineGroup,
     rows: Vec<i32>,
+    options: SubtotalOptions,
+}
+
+struct SummaryCells {
+    label: i32,
+    columns: Vec<i32>,
+    function: SubtotalFunction,
+}
+
+impl SummaryCells {
+    fn bounds(&self) -> (i32, i32) {
+        (
+            self.label.min(self.columns[0]),
+            self.label.max(*self.columns.last().unwrap()),
+        )
+    }
 }
 
 impl Book {
+    pub fn existing_subtotals(
+        &self,
+        sheet: u32,
+        active: (i32, i32),
+    ) -> Result<Option<SubtotalOptions>> {
+        Ok(find_removal(self, sheet, active)?.map(|removal| removal.options))
+    }
+
     /// Counts the physical summary rows, including the grand total, for the active list.
     pub fn subtotal_removal_count(&self, sheet: u32, active: (i32, i32)) -> Result<Option<usize>> {
         Ok(find_removal(self, sheet, active)?.map(|removal| removal.rows.len()))
@@ -20,6 +46,34 @@ impl Book {
     pub fn remove_subtotals(&mut self, sheet: u32, active: (i32, i32)) -> Result<(RowEdit, usize)> {
         let removal = find_removal(self, sheet, active)?
             .ok_or("Selecione uma célula da lista com subtotais.")?;
+        self.remove_subtotal_rows(sheet, removal)
+    }
+
+    pub fn replace_subtotals(
+        &mut self,
+        sheet: u32,
+        active: (i32, i32),
+        options: SubtotalOptions,
+    ) -> Result<SubtotalEdit> {
+        let removal = find_removal(self, sheet, active)?
+            .ok_or("Selecione uma célula da lista com subtotais.")?;
+        if options.area != removal.options.area {
+            return Err("A lista mudou. Abra a caixa de subtotais novamente.".into());
+        }
+        let (mut previous, _) = self.remove_subtotal_rows(sheet, removal)?;
+        match self.insert_subtotals(sheet, options) {
+            Ok(mut edit) => {
+                edit.previous = Some(Box::new(previous));
+                Ok(edit)
+            }
+            Err(error) => {
+                previous.swap(self)?;
+                Err(error)
+            }
+        }
+    }
+
+    fn remove_subtotal_rows(&mut self, sheet: u32, removal: Removal) -> Result<(RowEdit, usize)> {
         let first = removal.rows[0];
         let last = *removal.rows.last().unwrap();
         let worksheet = sheet_rows::validate_rows(self, sheet, first, last, false)?;
@@ -58,9 +112,12 @@ fn find_removal(book: &Book, sheet: u32, active: (i32, i32)) -> Result<Option<Re
         root_at(active.0 + 1).filter(|root| header(*root, after) == active.0)
     });
     let Some(root) = root else { return Ok(None) };
-    let Some((mut left, mut right)) = summary_columns(book, sheet, worksheet, root) else {
+    let Some(grand) = summary_cells(book, sheet, worksheet, root) else {
         return Ok(None);
     };
+    let (mut left, mut right) = grand.bounds();
+    let mut group_by = grand.label;
+    let mut subgroup_by = None;
     let mut rows = vec![root.summary(after)];
     for depth in 2..=outline.rows.max_depth() {
         let groups = outline.rows.groups();
@@ -69,13 +126,20 @@ fn find_removal(book: &Book, sheet: u32, active: (i32, i32)) -> Result<Option<Re
             if group.depth != depth || group.first > root.last {
                 break;
             }
-            let Some((start, end)) = summary_columns(book, sheet, worksheet, group) else {
+            let Some(summary) = summary_cells(book, sheet, worksheet, group) else {
                 return Err("Há uma linha de resumo alterada. Revise o grupo antes de remover os subtotais.".into());
             };
             let row = group.summary(after);
             if !(root.first..=root.last).contains(&row) || !within(group, root) {
                 return Err("A estrutura dos subtotais se sobrepõe a outro grupo.".into());
             }
+            if depth == 2 && rows.len() == 1 {
+                group_by = summary.label;
+            }
+            if depth == 3 && subgroup_by.is_none() && summary.label != group_by {
+                subgroup_by = Some(summary.label);
+            }
+            let (start, end) = summary.bounds();
             left = left.min(start);
             right = right.max(end);
             rows.push(row);
@@ -88,16 +152,18 @@ fn find_removal(book: &Book, sheet: u32, active: (i32, i32)) -> Result<Option<Re
     if heading < 1 {
         return Ok(None);
     }
-    let extension = if active.1 < left {
-        active.1..left
-    } else {
-        right + 1..active.1 + 1
-    };
-    if !extension.into_iter().all(|column| {
+    let has_heading = |column| {
         worksheet
             .cell(heading, column)
             .is_some_and(|cell| !matches!(*cell, Cell::EmptyCell { .. }))
-    }) {
+    };
+    while left > 1 && has_heading(left - 1) {
+        left -= 1;
+    }
+    while right < LAST_COLUMN && has_heading(right + 1) {
+        right += 1;
+    }
+    if !(left..=right).contains(&active.1) {
         return Ok(None);
     }
     rows.sort_unstable();
@@ -113,22 +179,40 @@ fn find_removal(book: &Book, sheet: u32, active: (i32, i32)) -> Result<Option<Re
     {
         return Err("Há dados vinculados ou mesclados nas linhas de resumo.".into());
     }
-    Ok(Some(Removal { root, rows }))
+    let area = GridRange {
+        top: heading,
+        bottom: root.last.max(root.summary(after)) - rows.len() as i32,
+        left,
+        right,
+    };
+    Ok(Some(Removal {
+        root,
+        rows,
+        options: SubtotalOptions {
+            area,
+            columns: grand.columns,
+            group_by,
+            subgroup_by,
+            function: grand.function,
+            summary_below: after,
+        },
+    }))
 }
 
 fn header(root: OutlineGroup, after: bool) -> i32 {
     root.first.min(root.summary(after)) - 1
 }
 
-fn summary_columns(
+fn summary_cells(
     book: &Book,
     sheet: u32,
     worksheet: &Worksheet,
     group: OutlineGroup,
-) -> Option<(i32, i32)> {
+) -> Option<SummaryCells> {
     let row = group.summary(worksheet.outline.summary_below);
     let mut label = None;
-    let mut columns = None::<(i32, i32)>;
+    let mut columns = Vec::new();
+    let mut function = None;
     let templates = book.parsed_formulas.get(sheet as usize)?;
     for (column, cell) in worksheet
         .sheet_data
@@ -137,45 +221,46 @@ fn summary_columns(
         match cell.as_ref() {
             Cell::EmptyCell { .. } => {}
             Cell::SharedString { .. } if label.is_none() => label = Some(column),
-            Cell::CellFormula { f, .. }
-                if templates.get(*f as usize).is_some_and(|(node, _)| {
-                    is_summary_formula(node, sheet, (row, column), group)
-                }) =>
-            {
-                columns = Some(columns.map_or((column, column), |(left, _)| (left, column)));
+            Cell::CellFormula { f, .. } => {
+                let (node, _) = templates.get(*f as usize)?;
+                let detected = summary_function(node, sheet, (row, column), group)?;
+                function.get_or_insert(detected);
+                columns.push(column);
             }
             _ => return None,
         }
     }
-    let (left, right) = columns?;
-    let label = label?;
-    Some((left.min(label), right.max(label)))
+    Some(SummaryCells {
+        label: label?,
+        columns,
+        function: function?,
+    })
 }
 
-fn is_summary_formula(
+fn summary_function(
     formula: &Node,
     sheet: u32,
     (row, column): (i32, i32),
     group: OutlineGroup,
-) -> bool {
+) -> Option<SubtotalFunction> {
     let Node::FunctionKind { kind, args } = formula else {
-        return false;
+        return None;
     };
     let [Node::NumberKind(code), reference] = args.as_slice() else {
-        return false;
+        return None;
     };
     if kind.to_xlsx_string() != "SUBTOTAL"
         || code.fract() != 0.0
         || !((1.0..=11.0).contains(code) || (101.0..=111.0).contains(code))
     {
-        return false;
+        return None;
     }
     let resolve = |index, absolute, origin| if absolute { index } else { origin + index };
     let matches = |r, c, absolute_row, absolute_column| {
         (group.first..=group.last).contains(&resolve(r, absolute_row, row))
             && resolve(c, absolute_column, column) == column
     };
-    match reference {
+    let valid = match reference {
         Node::RangeKind {
             sheet_index,
             row1,
@@ -201,5 +286,12 @@ fn is_summary_formula(
             ..
         } => *sheet_index == sheet && matches(*row, *column, *absolute_row, *absolute_column),
         _ => false,
+    };
+    if !valid {
+        return None;
     }
+    let code = *code as u8 % 100;
+    SubtotalFunction::OPTIONS
+        .into_iter()
+        .find(|function| function.code() == code)
 }

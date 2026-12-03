@@ -125,6 +125,7 @@ struct ResultRow {
 
 pub struct SubtotalEdit {
     sheet: u32,
+    previous: Option<Box<RowEdit>>,
     rows: RowEdit,
     summaries: Vec<ResultRow>,
     columns: Vec<(i32, String)>,
@@ -141,6 +142,26 @@ impl SubtotalEdit {
     }
 
     pub fn swap(&mut self, book: &mut Book) -> Result<()> {
+        if self.previous.is_none() {
+            return self.swap_insertion(book);
+        }
+        if self.rows.applied {
+            self.swap_insertion(book)?;
+            if let Err(error) = self.previous.as_mut().unwrap().swap(book) {
+                self.swap_insertion(book)?;
+                return Err(error);
+            }
+        } else {
+            self.previous.as_mut().unwrap().swap(book)?;
+            if let Err(error) = self.swap_insertion(book) {
+                self.previous.as_mut().unwrap().swap(book)?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn swap_insertion(&mut self, book: &mut Book) -> Result<()> {
         let undo = self.rows.applied;
         self.rows.swap(book)?;
         if !undo && let Err(error) = self.write_summaries(book) {
@@ -425,6 +446,7 @@ fn prepare(book: &Book, sheet: u32, options: SubtotalOptions) -> Result<Subtotal
     };
     Ok(SubtotalEdit {
         sheet,
+        previous: None,
         rows,
         summaries: result_rows,
         columns: columns
@@ -507,6 +529,106 @@ mod tests {
     }
 
     #[test]
+    fn replaces_reopened_subtotals_and_restores_previous_groups_on_undo() {
+        let mut book = blank();
+        book.paste_text(
+            0,
+            (1, 1),
+            "Região\tProduto\tValor\nNorte\tFruta\t10\nNorte\tGrão\t20\nSul\tGrão\t90",
+        )
+        .unwrap();
+        book.update_cell_with_formula(0, 10, 5, "=C4".into())
+            .unwrap();
+        book.edit_toggle_range_auto_filter(0, GridRange::between((1, 1), (4, 3)))
+            .unwrap();
+        book.insert_subtotals(
+            0,
+            SubtotalOptions {
+                area: GridRange::between((1, 1), (4, 3)),
+                group_by: 1,
+                subgroup_by: None,
+                columns: vec![3],
+                function: SubtotalFunction::Sum,
+                summary_below: true,
+            },
+        )
+        .unwrap();
+        book.edit_outline(0, OutlineAxis::Rows, OutlineAction::ShowLevel(1))
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("substituir.xlsx");
+        save(&book, &path).unwrap();
+        let (mut reopened, limitations) = open(&path).unwrap();
+        assert!(limitations.is_empty());
+        let before = reopened.workbook.worksheets[0].outline.clone();
+        assert!(before.rows.hides(2));
+        let mut options = reopened.existing_subtotals(0, (7, 1)).unwrap().unwrap();
+        assert_eq!(options.area, GridRange::between((1, 1), (4, 3)));
+        assert_eq!(options.columns, vec![3]);
+        assert_eq!(options.group_by, 1);
+        assert_eq!(options.function, SubtotalFunction::Sum);
+        options.group_by = 2;
+        options.function = SubtotalFunction::Average;
+        options.summary_below = false;
+        let mut edit = reopened.replace_subtotals(0, (7, 1), options).unwrap();
+        assert_eq!(edit.subtotal_count(), 2);
+        assert_eq!(value(&reopened, 2, 3), CellValue::Number(40.));
+        assert_eq!(value(&reopened, 5, 3), CellValue::Number(55.));
+        assert_eq!(value(&reopened, 7, 3), CellValue::Number(90.));
+        assert_eq!(value(&reopened, 13, 5), CellValue::Number(90.));
+        assert_eq!(
+            reopened.get_cell_formula(0, 13, 5).unwrap().as_deref(),
+            Some("=C7")
+        );
+        assert_eq!(reopened.saved_filters.get(&0).unwrap().bottom, 7);
+        edit.swap(&mut reopened).unwrap();
+        assert_eq!(reopened.workbook.worksheets[0].outline, before);
+        assert_eq!(value(&reopened, 7, 3), CellValue::Number(120.));
+        assert_eq!(
+            reopened.get_cell_formula(0, 13, 5).unwrap().as_deref(),
+            Some("=C5")
+        );
+        edit.swap(&mut reopened).unwrap();
+        save(&reopened, &path).unwrap();
+        let (reopened, _) = open(&path).unwrap();
+        assert_eq!(value(&reopened, 2, 3), CellValue::Number(40.));
+        assert_eq!(
+            reopened
+                .existing_subtotals(0, (4, 2))
+                .unwrap()
+                .unwrap()
+                .group_by,
+            2
+        );
+    }
+
+    #[test]
+    fn failed_replacement_restores_the_existing_subtotals() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Grupo\tValor\nA\t10\nB\t90")
+            .unwrap();
+        book.insert_subtotals(
+            0,
+            SubtotalOptions {
+                area: GridRange::between((1, 1), (3, 2)),
+                group_by: 1,
+                subgroup_by: None,
+                columns: vec![2],
+                function: SubtotalFunction::Sum,
+                summary_below: true,
+            },
+        )
+        .unwrap();
+        let before = book.workbook.worksheets[0].outline.clone();
+        let mut options = book.existing_subtotals(0, (1, 1)).unwrap().unwrap();
+        options.columns.clear();
+        assert!(book.replace_subtotals(0, (1, 1), options).is_err());
+        assert_eq!(book.workbook.worksheets[0].outline, before);
+        assert_eq!(book.subtotal_removal_count(0, (1, 1)).unwrap(), Some(3));
+        assert_eq!(value(&book, 6, 2), CellValue::Number(100.));
+    }
+
+    #[test]
     fn removes_reopened_subtotals_with_filters_and_keeps_other_groups() {
         for summary_below in [false, true] {
             let mut book = blank();
@@ -546,6 +668,9 @@ mod tests {
             let before = reopened.workbook.worksheets[0].outline.clone();
             assert!(before.rows.hides(if summary_below { 2 } else { 5 }));
             assert_eq!(reopened.subtotal_removal_count(0, (1, 4)).unwrap(), Some(5));
+            let settings = reopened.existing_subtotals(0, (1, 4)).unwrap().unwrap();
+            assert_eq!((settings.group_by, settings.subgroup_by), (1, Some(2)));
+            assert_eq!(settings.columns, vec![3]);
             assert_eq!(reopened.subtotal_removal_count(0, (1, 6)).unwrap(), None);
             let (mut edit, rows) = reopened.remove_subtotals(0, (1, 4)).unwrap();
             assert_eq!(rows, 5);

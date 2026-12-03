@@ -2640,10 +2640,24 @@ impl App {
             "Identificando a lista para subtotais…",
             move || {
                 let result = (|| {
-                    if let Some(count) = model.subtotal_removal_count(sheet, active)? {
-                        return Ok(subtotal_ui::Dialog::Remove { active, count });
-                    }
-                    let area = model.subtotal_target(sheet, selection, active)?;
+                    let existing = model.existing_subtotals(sheet, active)?;
+                    let replacing = existing.is_some().then_some(active);
+                    let options = if let Some(existing) = existing {
+                        existing
+                    } else {
+                        let area = model.subtotal_target(sheet, selection, active)?;
+                        book::SubtotalOptions {
+                            area,
+                            group_by: area.left,
+                            subgroup_by: None,
+                            columns: vec![area.right],
+                            function: book::SubtotalFunction::Sum,
+                            summary_below: model.workbook.worksheets[sheet as usize]
+                                .outline
+                                .summary_below,
+                        }
+                    };
+                    let area = options.area;
                     let headers = (area.left..=area.right)
                         .map(|column| {
                             let letter = number_to_column(column).unwrap_or_default();
@@ -2658,10 +2672,7 @@ impl App {
                             (column, label)
                         })
                         .collect();
-                    let summary_below = model.workbook.worksheets[sheet as usize]
-                        .outline
-                        .summary_below;
-                    Ok(subtotal_ui::Dialog::new(area, headers, summary_below))
+                    Ok(subtotal_ui::Dialog::new(options, headers, replacing))
                 })();
                 Finished::SubtotalOptions(model, result)
             },
@@ -2680,7 +2691,8 @@ impl App {
 
     fn change_subtotals(&mut self, ctx: &egui::Context, action: subtotal_ui::Action) {
         let message = match action {
-            subtotal_ui::Action::Apply(_) => "Inserindo subtotais…",
+            subtotal_ui::Action::Apply(_, Some(_)) => "Substituindo subtotais…",
+            subtotal_ui::Action::Apply(_, None) => "Inserindo subtotais…",
             subtotal_ui::Action::Remove(_) => "Removendo subtotais…",
             subtotal_ui::Action::Cancel => return,
         };
@@ -2690,11 +2702,19 @@ impl App {
         let (sheet, (row, column)) = (self.sheet, self.active);
         self.start(ctx.clone(), message, move || {
             let result = match action {
-                subtotal_ui::Action::Apply(options) => {
-                    model.insert_subtotals(sheet, options).map(|edit| {
+                subtotal_ui::Action::Apply(options, replacing) => {
+                    let (edit, message) = if let Some(active) = replacing {
+                        (
+                            model.replace_subtotals(sheet, active, options),
+                            "substituídos",
+                        )
+                    } else {
+                        (model.insert_subtotals(sheet, options), "inseridos")
+                    };
+                    edit.map(|edit| {
                         let status = format!(
-                            "{} subtotais e um total geral inseridos · Ctrl+Z para desfazer",
-                            edit.subtotal_count()
+                            "{} subtotais e um total geral {message} · Ctrl+Z para desfazer",
+                            edit.subtotal_count(),
                         );
                         (SheetEdit::Subtotals(edit), status)
                     })
@@ -9685,14 +9705,17 @@ mod tests {
         assert!(app.subtotal_dialog.take().is_some());
         app.change_subtotals(
             &ctx,
-            subtotal_ui::Action::Apply(book::SubtotalOptions {
-                area: GridRange::between((1, 1), (4, 2)),
-                group_by: 1,
-                subgroup_by: None,
-                columns: vec![2],
-                function: book::SubtotalFunction::Sum,
-                summary_below: true,
-            }),
+            subtotal_ui::Action::Apply(
+                book::SubtotalOptions {
+                    area: GridRange::between((1, 1), (4, 2)),
+                    group_by: 1,
+                    subgroup_by: None,
+                    columns: vec![2],
+                    function: book::SubtotalFunction::Sum,
+                    summary_below: true,
+                },
+                None,
+            ),
         );
         finish_job(&mut app, &ctx);
         assert!(app.status.contains("2 subtotais"));
@@ -9705,10 +9728,37 @@ mod tests {
         );
         app.open_subtotal_dialog(&ctx);
         finish_job(&mut app, &ctx);
-        let Some(subtotal_ui::Dialog::Remove { active, count }) = app.subtotal_dialog.take() else {
-            panic!("A lista deveria oferecer a remoção dos subtotais");
-        };
-        assert_eq!(count, 3);
+        assert!(app.subtotal_dialog.take().is_some());
+        let active = app.active;
+        let mut replacement = app
+            .model
+            .as_ref()
+            .unwrap()
+            .existing_subtotals(0, active)
+            .unwrap()
+            .unwrap();
+        replacement.function = book::SubtotalFunction::Average;
+        app.change_subtotals(&ctx, subtotal_ui::Action::Apply(replacement, Some(active)));
+        finish_job(&mut app, &ctx);
+        assert!(app.status.contains("total geral substituídos"));
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 7, 2)
+                .unwrap(),
+            "40"
+        );
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 7, 2)
+                .unwrap(),
+            "120"
+        );
         app.change_subtotals(&ctx, subtotal_ui::Action::Remove(active));
         finish_job(&mut app, &ctx);
         assert!(app.status.contains("total geral removidos"));
