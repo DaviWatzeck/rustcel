@@ -123,7 +123,7 @@ Em **Gerenciar regras…**, edite o intervalo, o critério e a prioridade das re
 
 Selecione um intervalo e, na guia **Dados**, abra o menu **Estrutura de Tópicos** ou **Agrupar**, conforme a largura da janela. Escolha **Agrupar linhas** ou **Agrupar colunas**. Os botões **−** e **+** junto aos cabeçalhos recolhem e expandem os grupos. Em **Níveis de linhas** ou **Níveis de colunas**, escolha quanto detalhe mostrar ou limpe a estrutura daquele eixo. O RUSTCEL grava os níveis e os botões de resumo no XLSX e permite desfazer alterações com **Ctrl+Z**.
 
-Para classificar um intervalo com linhas agrupadas, desagrupe essas linhas primeiro.
+Para classificar linhas agrupadas, selecione os grupos completos com suas linhas de resumo e inclua todas as colunas usadas nessas linhas. A ordem é definida pelo valor, pela cor ou pelo ícone do resumo. Os detalhes, os grupos aninhados e as linhas recolhidas acompanham o grupo. Uma linha de resumo que esteja oculta por filtro ou ocultação manual mantém seu grupo no lugar.
 
 Ao salvar pelo RUSTCEL, linhas e colunas ocultadas manualmente continuam ocultas quando o grupo é expandido após reabrir o XLSX. O arquivo também preserva o estado de grupos aninhados que usam a mesma linha ou coluna de resumo. Esses detalhes adicionais podem ser descartados por outros programas que regravem a pasta de trabalho.
 

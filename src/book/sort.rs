@@ -20,6 +20,9 @@ use std::{
     sync::Arc,
 };
 
+mod outline;
+use outline::{OutlineSortEdit, intersects_outline, row_blocks};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SortDirection {
@@ -74,6 +77,7 @@ pub struct SortTarget {
     pub area: GridRange,
     pub has_header: bool,
     pub fixed_header: bool,
+    pub grouped_rows: bool,
     pub(crate) sheet: u32,
     pub(crate) table: Option<String>,
 }
@@ -115,6 +119,7 @@ impl Book {
                 area,
                 has_header: true,
                 fixed_header: true,
+                grouped_rows: intersects_outline(worksheet, area),
                 sheet,
                 table: Some(table.name),
             });
@@ -156,6 +161,7 @@ impl Book {
             area,
             has_header: saved.is_some() || inferred,
             fixed_header: saved.is_some(),
+            grouped_rows: intersects_outline(worksheet, area),
             sheet,
             table: None,
         })
@@ -173,7 +179,7 @@ impl Book {
         let mut icons = BTreeSet::new();
         let mut without_icon = false;
         let check_icons = !sheet.conditional_formatting.is_empty();
-        for row in (data.top..=data.bottom).filter(|row| !hidden.contains(row)) {
+        let mut scan = |row| {
             let (fill, font) = self.filter_cell_colors(target.sheet, row, column);
             fills.insert(fill);
             fonts.insert(font);
@@ -189,6 +195,16 @@ impl Book {
                     CellIcon::Other => {}
                 }
             }
+        };
+        if let Some(blocks) = row_blocks(sheet, data, &hidden)? {
+            blocks
+                .iter()
+                .filter(|block| !block.fixed)
+                .for_each(|block| scan(block.key));
+        } else {
+            (data.top..=data.bottom)
+                .filter(|row| !hidden.contains(row))
+                .for_each(scan);
         }
         let mut icons: Vec<_> = icons.into_iter().collect();
         if without_icon && let Some(first) = icons.first() {
@@ -436,11 +452,13 @@ pub struct SortEdit {
     target: SortTarget,
     data: GridRange,
     rows: Vec<i32>,
+    row_count: usize,
     forward: Vec<usize>,
     backward: Vec<usize>,
     empty_rows: HashSet<i32>,
     full_width: bool,
     formulas: Vec<SortFormula>,
+    outline: Option<OutlineSortEdit>,
     sort: Option<SavedSort>,
     changed: bool,
     applied: bool,
@@ -448,7 +466,15 @@ pub struct SortEdit {
 
 impl SortEdit {
     pub fn row_count(&self) -> usize {
-        self.rows.len()
+        self.row_count
+    }
+
+    pub fn sheet(&self) -> u32 {
+        self.target.sheet
+    }
+
+    pub fn moves_grouped_rows(&self) -> bool {
+        self.outline.is_some()
     }
 
     pub fn changed(&self) -> bool {
@@ -456,7 +482,7 @@ impl SortEdit {
     }
 
     fn set_sort(&mut self, book: &Book, sort: SavedSort) {
-        self.changed |= self.rows.len() > 1 && book.saved_sort(&self.target) != Some(&sort);
+        self.changed |= self.row_count() > 1 && book.saved_sort(&self.target) != Some(&sort);
         self.sort = Some(sort);
     }
 
@@ -496,6 +522,9 @@ impl SortEdit {
                 }
                 change.sorted = cell;
             }
+        }
+        if let Some(outline) = &mut self.outline {
+            outline.swap(&mut book.workbook.worksheets[sheet_index as usize]);
         }
         book.evaluate();
         if let Some(table) = &self.target.table {
@@ -620,8 +649,10 @@ pub fn sort_rows(
         .map(SortLevel::from)
         .collect();
     let mut edit = plan_sort(book, target, &levels)?;
-    let sort = SavedSort::for_levels(edit.data, &levels, |_, _| unreachable!("sort by value"))?;
-    edit.set_sort(book, sort);
+    if edit.row_count() > 1 {
+        let sort = SavedSort::for_levels(edit.data, &levels, |_, _| unreachable!("sort by value"))?;
+        edit.set_sort(book, sort);
+    }
     Ok(edit)
 }
 
@@ -645,37 +676,136 @@ fn plan_sort(book: &Book, target: SortTarget, levels: &[SortLevel]) -> Result<So
         return Err("Escolha os critérios e as colunas da classificação.".into());
     }
     let sheet = book.workbook.worksheet(target.sheet)?;
-    if sheet
-        .outline
-        .rows
-        .groups()
-        .iter()
-        .any(|group| group.first <= data.bottom && group.last >= data.top)
-    {
-        return Err("Desagrupe as linhas da seleção antes de classificar esses dados.".into());
-    }
-    if sheet
-        .comments
-        .iter()
-        .any(|comment| address(&comment.cell_ref).is_some_and(|(row, col)| data.contains(row, col)))
-        || sheet.merged_cells.iter().any(|m| {
-            intersects(
-                data,
-                GridRange::between((m.row, m.column), (m.last_row(), m.last_column())),
-            )
-        })
-    {
+    let hidden = hidden_rows(sheet);
+    let blocks = row_blocks(sheet, data, &hidden)?;
+    let grouped = blocks.is_some();
+    let annotations = if grouped {
+        GridRange {
+            left: 1,
+            right: 16_384,
+            ..data
+        }
+    } else {
+        data
+    };
+    if sheet.comments.iter().any(|comment| {
+        address(&comment.cell_ref).is_some_and(|(row, col)| annotations.contains(row, col))
+    }) || sheet.merged_cells.iter().any(|m| {
+        intersects(
+            annotations,
+            GridRange::between((m.row, m.column), (m.last_row(), m.last_column())),
+        )
+    }) {
         return Err(
             "A classificação deste intervalo exige dados sem comentários ou células mescladas."
                 .into(),
         );
     }
-    let hidden = hidden_rows(sheet);
-    let rows: Vec<_> = (data.top..=data.bottom)
-        .filter(|r| !hidden.contains(r))
+    let (rows, forward, row_count) = if let Some(blocks) = blocks {
+        let keys: Vec<_> = blocks.iter().map(|block| block.key).collect();
+        let mut order: Vec<_> = (0..blocks.len()).collect();
+        let mut start = 0;
+        let mut row_count = 0;
+        // A hidden summary fixes its entire block in place. Sort the visible
+        // runs around such blocks so variable-size groups stay contiguous.
+        for end in blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, block)| block.fixed.then_some(i))
+            .chain([blocks.len()])
+        {
+            if end - start > 1 {
+                rank_rows(book, target.sheet, levels, &keys, &mut order[start..end]);
+                row_count += blocks[start..end]
+                    .iter()
+                    .map(|block| block.indices(data.top).len())
+                    .sum::<usize>();
+            }
+            start = end + 1;
+        }
+        let forward = order
+            .into_iter()
+            .flat_map(|index| blocks[index].indices(data.top))
+            .collect();
+        ((data.top..=data.bottom).collect(), forward, row_count)
+    } else {
+        let rows: Vec<_> = (data.top..=data.bottom)
+            .filter(|row| !hidden.contains(row))
+            .collect();
+        let mut forward: Vec<_> = (0..rows.len()).collect();
+        rank_rows(book, target.sheet, levels, &rows, &mut forward);
+        let row_count = rows.len();
+        (rows, forward, row_count)
+    };
+    let mut backward = vec![0; forward.len()];
+    for (destination, &source) in forward.iter().enumerate() {
+        backward[source] = destination;
+    }
+    let changed = forward
+        .iter()
+        .enumerate()
+        .any(|(destination, &source)| destination != source);
+    if grouped
+        && changed
+        && book.active_filters(target.sheet).any(|(_, filter)| {
+            let body = filter.top + 1..=filter.bottom;
+            !(*body.start() <= data.top && data.bottom <= *body.end())
+                && *body.start() <= data.bottom
+                && data.top <= *body.end()
+                && backward.iter().enumerate().any(|(source, &destination)| {
+                    body.contains(&(data.top + source as i32))
+                        != body.contains(&(data.top + destination as i32))
+                })
+        })
+    {
+        return Err(
+            "Classifique dentro da área filtrada ou limpe o filtro que cruza a seleção.".into(),
+        );
+    }
+    let outline = (grouped && changed)
+        .then(|| OutlineSortEdit::plan(sheet, data, &backward))
+        .transpose()?;
+    let formulas = prepare_formulas(book, sheet, &target, data, &rows, &forward)?;
+    let extent = sheet.dimension();
+    let empty_rows = sheet
+        .sheet_data
+        .rows()
+        .into_iter()
+        .filter(|r| {
+            (data.top..=data.bottom).contains(r)
+                && sheet
+                    .sheet_data
+                    .cells_in_row_between(*r, 1, 16_384)
+                    .next()
+                    .is_none()
+        })
         .collect();
+    Ok(SortEdit {
+        target,
+        data,
+        rows,
+        row_count,
+        forward,
+        backward,
+        empty_rows,
+        formulas,
+        outline,
+        sort: None,
+        changed,
+        full_width: grouped || data.left <= extent.min_column && data.right >= extent.max_column,
+        applied: false,
+    })
+}
+
+fn rank_rows(
+    book: &Book,
+    sheet_index: u32,
+    levels: &[SortLevel],
+    rows: &[i32],
+    forward: &mut [usize],
+) {
+    let sheet = &book.workbook.worksheets[sheet_index as usize];
     let mut cache = HashMap::new();
-    let mut forward: Vec<_> = (0..rows.len()).collect();
     // Each stable pass preserves the order established by less important levels.
     for &level in levels.iter().rev() {
         match level.order {
@@ -698,12 +828,12 @@ fn plan_sort(book: &Book, target: SortTarget, levels: &[SortLevel]) -> Result<So
             order => {
                 let mut ahead = Vec::with_capacity(forward.len());
                 let mut behind = Vec::new();
-                for &index in &forward {
+                for &index in forward.iter() {
                     let row = rows[index];
                     let match_before_rest = match order {
                         SortOrder::Color { kind, rgb, last } => {
                             let (fill, font) =
-                                book.filter_cell_colors(target.sheet, row, level.column);
+                                book.filter_cell_colors(sheet_index, row, level.column);
                             let actual = if kind == ColorFilterKind::Fill {
                                 fill
                             } else {
@@ -712,8 +842,7 @@ fn plan_sort(book: &Book, target: SortTarget, levels: &[SortLevel]) -> Result<So
                             (actual == rgb) != last
                         }
                         SortOrder::Icon { icon, last } => {
-                            icon.matches(book.get_cell_icon(target.sheet, row, level.column))
-                                != last
+                            icon.matches(book.get_cell_icon(sheet_index, row, level.column)) != last
                         }
                         SortOrder::Value(_) => unreachable!(),
                     };
@@ -724,46 +853,10 @@ fn plan_sort(book: &Book, target: SortTarget, levels: &[SortLevel]) -> Result<So
                     }
                 }
                 ahead.extend(behind);
-                forward = ahead;
+                forward.copy_from_slice(&ahead);
             }
         }
     }
-    let mut backward = vec![0; forward.len()];
-    for (destination, &source) in forward.iter().enumerate() {
-        backward[source] = destination;
-    }
-    let formulas = prepare_formulas(book, sheet, &target, data, &rows, &forward)?;
-    let changed = forward
-        .iter()
-        .enumerate()
-        .any(|(destination, &source)| destination != source);
-    let extent = sheet.dimension();
-    let empty_rows = sheet
-        .sheet_data
-        .rows()
-        .into_iter()
-        .filter(|r| {
-            (data.top..=data.bottom).contains(r)
-                && sheet
-                    .sheet_data
-                    .cells_in_row_between(*r, 1, 16_384)
-                    .next()
-                    .is_none()
-        })
-        .collect();
-    Ok(SortEdit {
-        target,
-        data,
-        rows,
-        forward,
-        backward,
-        empty_rows,
-        formulas,
-        sort: None,
-        changed,
-        full_width: data.left <= extent.min_column && data.right >= extent.max_column,
-        applied: false,
-    })
 }
 
 fn prepare_formulas(
@@ -891,7 +984,7 @@ fn keep_qualified_rows(node: &mut Node, offset: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::{FormatPatch, blank};
+    use crate::book::{FormatPatch, OutlineAction, OutlineAxis, blank};
     use ironcalc::base::{
         cf_types::{CfRuleInput, Cfvo, ExcelIcon, ExcelIconSet, Icon, IconThreshold},
         types::Color,
@@ -899,6 +992,210 @@ mod tests {
 
     fn text(book: &Book, row: i32, column: i32) -> String {
         book.get_formatted_cell_value(0, row, column).unwrap()
+    }
+
+    fn group(book: &mut Book, first: i32, last: i32) {
+        book.edit_outline(0, OutlineAxis::Rows, OutlineAction::Group(first, last))
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn summary_values_sort_variable_size_groups_with_nested_rows_and_undo() {
+        let mut book = blank();
+        book.paste_text(
+            0,
+            (1, 1),
+            "Grupo\tValor\nZ2\t4\nZ1\t6\nZ\t\nA2\t6\nA1\t2\nA0\t1\nA\t\nTotal fora da seleção\t19",
+        )
+        .unwrap();
+        book.update_cell_with_formula(0, 4, 2, "=SUBTOTAL(9;B2:B3)".into())
+            .unwrap();
+        book.update_cell_with_formula(0, 8, 2, "=SUBTOTAL(9;B5:B7)".into())
+            .unwrap();
+        book.edit_rows_hidden(0, 3, 3, true).unwrap();
+        book.set_row_height(0, 3, 40.).unwrap();
+        group(&mut book, 2, 3);
+        group(&mut book, 5, 7);
+        group(&mut book, 6, 6);
+        let rows = &book.workbook.worksheets[0].outline.rows;
+        let (first, nested) = (rows.groups()[0], rows.groups()[2]);
+        for group in [first, nested] {
+            book.edit_outline(0, OutlineAxis::Rows, OutlineAction::Toggle(group))
+                .unwrap();
+        }
+        let original_outline = book.workbook.worksheets[0].outline.clone();
+        let area = GridRange::between((1, 1), (8, 2));
+        let mut target = book.sort_target(0, area, (1, 1)).unwrap();
+        target.has_header = true;
+        let key = SortKey {
+            column: 2,
+            direction: SortDirection::Ascending,
+        };
+        let mut edit = book.plan_sort_levels(target, &[key.into()]).unwrap();
+        let ids = |book: &Book| (2..=8).map(|row| text(book, row, 1)).collect::<Vec<_>>();
+        let before = ids(&book);
+        edit.swap(&mut book).unwrap();
+        assert!(edit.moves_grouped_rows());
+        assert_eq!(edit.row_count(), 7);
+        assert_eq!(ids(&book), ["A2", "A1", "A0", "A", "Z2", "Z1", "Z"]);
+        assert_eq!(text(&book, 5, 2), "9");
+        assert_eq!(text(&book, 8, 2), "10");
+        assert_eq!(text(&book, 9, 2), "19");
+        assert_eq!(
+            book.get_localized_cell_content(0, 5, 2).unwrap(),
+            "=SUBTOTAL(9;B2:B4)"
+        );
+        assert_eq!(
+            book.get_localized_cell_content(0, 8, 2).unwrap(),
+            "=SUBTOTAL(9;B6:B7)"
+        );
+        let sheet = &book.workbook.worksheets[0];
+        assert_eq!(sheet.outline.rows.hidden_spans(), &[(3, 3), (6, 7)]);
+        assert!(
+            sheet
+                .rows
+                .iter()
+                .any(|row| row.r == 7 && row.hidden && row.custom_height)
+        );
+        let sorted_outline = sheet.outline.clone();
+        edit.swap(&mut book).unwrap();
+        assert_eq!(ids(&book), before);
+        assert_eq!(book.workbook.worksheets[0].outline, original_outline);
+        edit.swap(&mut book).unwrap();
+        assert_eq!(book.workbook.worksheets[0].outline, sorted_outline);
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("grupos-classificados.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let (mut reopened, limits) = crate::book::open(&path).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        assert_eq!(ids(&reopened), ids(&book));
+        assert_eq!(reopened.workbook.worksheets[0].outline, sorted_outline);
+        let mut target = reopened.sort_target(0, area, (1, 1)).unwrap();
+        assert_eq!(
+            reopened.saved_sort_levels(&mut target).unwrap(),
+            [key.into()]
+        );
+        reopened
+            .edit_outline(0, OutlineAxis::Rows, OutlineAction::ShowLevel(3))
+            .unwrap();
+        assert!(!reopened.is_row_hidden(0, 6).unwrap());
+        assert!(reopened.is_row_hidden(0, 7).unwrap());
+    }
+
+    #[test]
+    fn summary_colors_sort_groups_above_details_and_keep_hidden_summary_fixed() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Grupo\nZ\nZ1\nA\nA1\nFixo\nF1\nK\nK1\nB\nB1")
+            .unwrap();
+        book.workbook.worksheets[0].outline.summary_below = false;
+        for row in [3, 5, 7, 9, 11] {
+            group(&mut book, row, row);
+        }
+        for (row, fill) in [(4, "#00D0D0"), (10, "#00D0D0"), (3, "#E00000")] {
+            book.format_grid(
+                0,
+                GridRange::between((row, 1), (row, 1)),
+                &FormatPatch {
+                    fill: Some(fill.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        book.edit_rows_hidden(0, 6, 6, true).unwrap();
+        let area = GridRange::between((1, 1), (11, 1));
+        let mut target = book.sort_target(0, area, (1, 1)).unwrap();
+        target.has_header = true;
+        assert_eq!(
+            book.sort_appearance(&target, 1).unwrap().fills,
+            [None, Some(0x00D0D0)]
+        );
+        let mut edit = book
+            .plan_sort_levels(
+                target,
+                &[SortLevel {
+                    column: 1,
+                    order: SortOrder::Color {
+                        kind: ColorFilterKind::Fill,
+                        rgb: Some(0x00D0D0),
+                        last: false,
+                    },
+                }],
+            )
+            .unwrap();
+        edit.swap(&mut book).unwrap();
+        let rows: Vec<_> = (2..=11).map(|row| text(&book, row, 1)).collect();
+        assert_eq!(
+            rows,
+            ["A", "A1", "Z", "Z1", "Fixo", "F1", "B", "B1", "K", "K1"]
+        );
+        assert!(book.is_row_hidden(0, 6).unwrap());
+    }
+
+    #[test]
+    fn incomplete_groups_and_split_records_leave_the_workbook_intact() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Z1\tx\nZ\ty\nA1\tz\nA\tw")
+            .unwrap();
+        group(&mut book, 1, 1);
+        group(&mut book, 3, 3);
+        let outline = book.workbook.worksheets[0].outline.clone();
+        for area in [
+            GridRange::between((2, 1), (4, 2)),
+            GridRange::between((1, 1), (4, 1)),
+        ] {
+            let target = book.sort_target(0, area, (area.top, area.left)).unwrap();
+            let levels = [SortKey {
+                column: 1,
+                direction: SortDirection::Ascending,
+            }
+            .into()];
+            assert!(book.plan_sort_levels(target, &levels).is_err());
+        }
+        assert_eq!(book.workbook.worksheets[0].outline, outline);
+        assert_eq!(text(&book, 1, 1), "Z1");
+        assert_eq!(text(&book, 4, 2), "w");
+    }
+
+    #[test]
+    fn filtered_details_follow_the_groups_and_stay_filtered_after_expansion() {
+        let mut book = blank();
+        book.paste_text(
+            0,
+            (1, 1),
+            "Grupo\tValor\tMostrar\nZ1\t1\tNÃO\nZ2\t2\tSIM\nZ\t100\tSIM\nA1\t4\tNÃO\nA\t10\tSIM",
+        )
+        .unwrap();
+        let area = GridRange::between((1, 1), (6, 3));
+        book.edit_toggle_range_auto_filter(0, area).unwrap();
+        let filter = book.filter_target(0, 1, 3).unwrap();
+        book.edit_filter_values(filter, vec!["SIM".into()]).unwrap();
+        group(&mut book, 2, 3);
+        group(&mut book, 5, 5);
+        book.edit_outline(0, OutlineAxis::Rows, OutlineAction::ShowLevel(1))
+            .unwrap();
+        assert_eq!(book.saved_view(0).unwrap().1, [4, 6]);
+        let target = book.sort_target(0, area, (1, 1)).unwrap();
+        let mut edit = book
+            .plan_sort_levels(
+                target,
+                &[SortKey {
+                    column: 2,
+                    direction: SortDirection::Ascending,
+                }
+                .into()],
+            )
+            .unwrap();
+        edit.swap(&mut book).unwrap();
+        assert_eq!(text(&book, 3, 1), "A");
+        assert_eq!(book.saved_view(0).unwrap().1, [3, 6]);
+        book.edit_outline(0, OutlineAxis::Rows, OutlineAction::ShowLevel(2))
+            .unwrap();
+        assert_eq!(book.saved_view(0).unwrap().1, [3, 5, 6]);
+        assert!(book.is_row_hidden(0, 2).unwrap());
+        assert!(book.is_row_hidden(0, 4).unwrap());
     }
 
     #[test]

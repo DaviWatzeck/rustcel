@@ -1486,13 +1486,23 @@ impl App {
                 self.model = Some(model);
                 match result {
                     Ok(edit) if edit.changed() => {
+                        let grouped = edit.moves_grouped_rows();
+                        let rows = if grouped {
+                            "linhas classificadas em grupos"
+                        } else {
+                            "linhas visíveis classificadas"
+                        };
                         self.status = format!(
-                            "{} linhas visíveis classificadas em {:.0} ms · Ctrl+Z para desfazer",
+                            "{} {rows} em {:.0} ms · Ctrl+Z para desfazer",
                             edit.row_count(),
                             started.elapsed().as_secs_f64() * 1000.
                         );
                         self.history.record(Some(SheetEdit::Sort(edit)));
-                        self.load_active();
+                        if grouped {
+                            self.refresh_row_visibility(None);
+                        } else {
+                            self.load_active();
+                        }
                     }
                     Ok(_) => self.status = "A ordem das linhas foi mantida.".into(),
                     Err(err) => self.status = err,
@@ -2061,6 +2071,7 @@ impl App {
                             self.refresh_row_visibility(None);
                             self.select_visible_column();
                         } else if matches!(edit, SheetEdit::RowVisibility(edit) if edit.sheet() == self.sheet)
+                            || matches!(edit, SheetEdit::Sort(edit) if edit.sheet() == self.sheet && edit.moves_grouped_rows())
                         {
                             self.refresh_row_visibility(None);
                         } else if let SheetEdit::Dimension(edit) = edit
@@ -9434,6 +9445,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn grouped_sort_and_undo_refresh_the_visible_rows() {
+        use book::{OutlineAction, OutlineAxis, SortDirection, SortKey};
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let book = app.model.as_mut().unwrap();
+        book.paste_text(0, (1, 1), "Grupo\nZ2\nZ1\nZ\nA1\nA")
+            .unwrap();
+        for (first, last) in [(2, 3), (5, 5)] {
+            book.edit_outline(0, OutlineAxis::Rows, OutlineAction::Group(first, last))
+                .unwrap();
+        }
+        let group = book.workbook.worksheets[0].outline.rows.groups()[0];
+        book.edit_outline(0, OutlineAxis::Rows, OutlineAction::Toggle(group))
+            .unwrap();
+        let mut target = book
+            .sort_target(0, GridRange::between((1, 1), (6, 1)), (1, 1))
+            .unwrap();
+        target.has_header = true;
+        app.sync_hidden_rows();
+        assert_eq!(app.hidden_rows, [2, 3]);
+        app.apply_sort(
+            &ctx,
+            target,
+            vec![
+                SortKey {
+                    column: 1,
+                    direction: SortDirection::Ascending,
+                }
+                .into(),
+            ],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.hidden_rows, [4, 5]);
+        assert!(app.status.contains("classificadas em grupos"));
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.hidden_rows, [2, 3]);
     }
 
     #[test]

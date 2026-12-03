@@ -267,6 +267,9 @@ impl SortDialog {
                 "Classificar {left}{}:{right}{}",
                 area.top, area.bottom
             ));
+            if self.target.grouped_rows {
+                ui.label("Os resumos definem a ordem. As linhas de detalhe acompanham o grupo.");
+            }
             if ui
                 .add_enabled(
                     !self.target.fixed_header,

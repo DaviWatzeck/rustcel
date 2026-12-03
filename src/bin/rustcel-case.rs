@@ -2152,6 +2152,125 @@ fn replay_outline_visibility() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_sort_outline() -> book::Result<()> {
+    use book::{GridRange, OutlineAction as Action, OutlineAxis as Axis, SortDirection, SortKey};
+    let mut sheet = book::blank();
+    sheet.paste_text(
+        0,
+        (1, 1),
+        "Grupo\tValor\nZ1\t1\nZ2\t2\nZ\t100\nA1\t4\nA\t10",
+    )?;
+    sheet.edit_outline(0, Axis::Rows, Action::Group(2, 3))?;
+    sheet.edit_outline(0, Axis::Rows, Action::Group(5, 5))?;
+    let group = sheet.workbook.worksheets[0].outline.rows.groups()[0];
+    sheet.edit_outline(0, Axis::Rows, Action::Toggle(group))?;
+    let area = GridRange::between((1, 1), (6, 2));
+    let mut target = sheet.sort_target(0, area, (1, 1))?;
+    target.has_header = true;
+    let mut edit = sheet.plan_sort_levels(
+        target,
+        &[SortKey {
+            column: 2,
+            direction: SortDirection::Ascending,
+        }
+        .into()],
+    )?;
+    let labels = |book: &book::Book| {
+        (2..=6)
+            .map(|row| book.get_formatted_cell_value(0, row, 1))
+            .collect::<book::Result<Vec<_>>>()
+    };
+    edit.swap(&mut sheet)?;
+    edit.swap(&mut sheet)?;
+    let undone = labels(&sheet)?;
+    edit.swap(&mut sheet)?;
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = directory.path().join("classificar-grupos.xlsx");
+    book::save(&sheet, &path)?;
+    let (reopened, limitations) = book::open(&path)?;
+    println!(
+        "{}",
+        json!({
+            "hidden": reopened.workbook.worksheets[0].outline.rows.hidden_spans(),
+            "limitations": limitations,
+            "sorted": labels(&reopened)?,
+            "undone": undone,
+        })
+    );
+    Ok(())
+}
+
+fn measure_outline_sort() -> book::Result<()> {
+    use book::SortDirection;
+    use ironcalc::base::outline::{AxisOutline, OutlineGroup};
+    const GROUPS: i32 = 1_000;
+    const ROWS_PER_GROUP: i32 = 400;
+    const ROWS: i32 = GROUPS * ROWS_PER_GROUP;
+    let mut sheet = book::blank();
+    let mut outline = Vec::new();
+    for index in 0..GROUPS {
+        let first = index * ROWS_PER_GROUP + 2;
+        let summary = first + ROWS_PER_GROUP - 1;
+        let id = GROUPS - index;
+        outline.push(OutlineGroup {
+            first,
+            last: summary - 1,
+            depth: 1,
+            collapsed: id % 2 == 0,
+        });
+        for row in first..=summary {
+            sheet.update_cell_with_number(0, row, 1, f64::from(id))?;
+            sheet.update_cell_with_number(0, row, 2, f64::from(row - first + 1))?;
+        }
+    }
+    sheet.workbook.worksheets[0].outline.rows = AxisOutline::from_groups(outline);
+    let area = GridRange::between((1, 1), (ROWS + 1, 2));
+    let mut target = sheet.sort_target(0, area, (1, 1))?;
+    target.has_header = true;
+    let start = Instant::now();
+    let mut edit = sheet.plan_sort_levels(
+        target,
+        &[SortKey {
+            column: 1,
+            direction: SortDirection::Ascending,
+        }
+        .into()],
+    )?;
+    edit.swap(&mut sheet)?;
+    let sort_ms = start.elapsed().as_millis();
+    for (index, group) in sheet.workbook.worksheets[0]
+        .outline
+        .rows
+        .groups()
+        .iter()
+        .enumerate()
+    {
+        let id = index as i32 + 1;
+        let first = (id - 1) * ROWS_PER_GROUP + 2;
+        let summary = first + ROWS_PER_GROUP - 1;
+        if (group.first, group.last, group.collapsed) != (first, summary - 1, id % 2 == 0) {
+            return Err(format!("Estrutura do grupo {id} fora da ordem esperada."));
+        }
+        for row in first..=summary {
+            if sheet.get_cell_value_by_index(0, row, 1)? != CellValue::Number(f64::from(id))
+                || sheet.get_cell_value_by_index(0, row, 2)?
+                    != CellValue::Number(f64::from(row - first + 1))
+            {
+                return Err(format!("A linha {row} perdeu sua posição no grupo {id}."));
+            }
+        }
+    }
+    println!(
+        "{}",
+        json!({
+            "groups": sheet.workbook.worksheets[0].outline.rows.groups().len(),
+            "rows": edit.row_count(),
+            "sort_ms": sort_ms,
+        })
+    );
+    Ok(())
+}
+
 fn run() -> book::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "outline") {
@@ -2159,6 +2278,12 @@ fn run() -> book::Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "outline-visibility") {
         return replay_outline_visibility();
+    }
+    if args.first().is_some_and(|arg| arg == "sort-outline") {
+        if args.get(1).is_some_and(|arg| arg == "--measure") {
+            return measure_outline_sort();
+        }
+        return replay_sort_outline();
     }
     if args.first().is_some_and(|arg| arg == "deadline-scenario") {
         return run_deadline_scenario(&args[1..]);
