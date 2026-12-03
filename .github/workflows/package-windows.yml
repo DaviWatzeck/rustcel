@@ -1,0 +1,140 @@
+name: Package verified Windows versions
+
+on:
+  push:
+    branches: [ci/package-windows-3.62]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package RUSTCEL ${{ matrix.version }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '3.62.0'
+            ref: f68d3e07dc9e067bae60bcea616a014248139105
+    env:
+      EXPECTED_VERSION: ${{ matrix.version }}
+      EXPECTED_REF: ${{ matrix.ref }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Verify source revision
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -cne $env:EXPECTED_REF) {
+            throw 'Unexpected source commit.'
+          }
+          $metadata = cargo +1.100.0 metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata.packages | Where-Object name -eq rustcel).version
+          if ($version -cne $env:EXPECTED_VERSION) { throw 'Unexpected package version.' }
+      - name: Test desktop and spreadsheet behavior
+        run: cargo +1.100.0 test --locked
+      - name: Build optimized executable
+        run: cargo +1.100.0 build --release --locked --bin RUSTCEL --bin rustcel-case
+      - name: Replay Rust Anything cases
+        shell: pwsh
+        run: |
+          $asset = 'rust-anything-v5.1.0-x86_64-pc-windows-msvc.zip'
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $directory = Join-Path $env:RUNNER_TEMP 'rust-anything'
+          Invoke-WebRequest "https://github.com/erkamyaman/rust-anything/releases/download/v5.1.0/$asset" -OutFile $archive
+          $expected = '1a549dba9f0d5550520b3d8285e1e263199aa26618e347714334221fd7c00180'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $expected) {
+            throw 'Rust Anything archive hash mismatch.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $directory
+          $runner = Get-ChildItem -LiteralPath $directory -Recurse -Filter rust-anything.exe |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (!$runner) { throw 'Rust Anything executable not found.' }
+          & $runner app replay . --build 'target/release/rustcel-case.exe'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Measure synthetic CSV import
+        shell: pwsh
+        run: |
+          $output = '{"rows":400000,"measure":true}' | & 'target/release/rustcel-case.exe' text-import
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          $report = $output | ConvertFrom-Json
+          if ($report.rows -ne 400000 -or $report.last -cne '00400000' -or $report.table -ne 1 -or !$report.undone) {
+            throw 'Bulk import regression.'
+          }
+          $output
+      - name: Measure filtered CSV export
+        shell: pwsh
+        run: |
+          $output = '{"rows":400000,"measure":true}' | & 'target/release/rustcel-case.exe' text-export
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          $report = $output | ConvertFrom-Json
+          if ($report.rows -ne 200001 -or $report.data_rows -ne 200000 -or $report.columns -ne 4 -or $report.first_id -cne '00000002' -or !$report.selected_only) {
+            throw 'Filtered export regression.'
+          }
+          $output
+      - name: Measure validation audit on synthetic rows
+        shell: pwsh
+        run: |
+          $output = '{"rows":400000,"measure":true}' | & 'target/release/rustcel-case.exe' validation-messages
+          if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+          $report = $output | ConvertFrom-Json
+          if ($report.invalid -ne 200000 -or $report.first_invalid -ne 2 -or $report.original_value -ne 1) {
+            throw 'Validation audit regression.'
+          }
+          $output
+      - name: Measure grouped row sorting
+        shell: pwsh
+        run: |
+          $output = & 'target/release/rustcel-case.exe' sort-outline --measure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = $output | ConvertFrom-Json
+          if ($report.rows -ne 400000 -or $report.groups -ne 1000) {
+            throw 'Grouped row sorting regression.'
+          }
+          $output
+      - name: Measure subtotal insertion, replacement, and removal
+        shell: pwsh
+        run: |
+          $output = & 'target/release/rustcel-case.exe' subtotal --measure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = $output | ConvertFrom-Json
+          if ($report.detail_rows -ne 400000 -or $report.subtotals -ne 1000 -or $report.removed -ne 1001 -or $report.replaced -ne 1000 -or $report.reference_preserved -ne $true -or $report.moved -ne 1000 -or $report.moved_reference_preserved -ne $true -or $report.group_page_breaks -ne 999) {
+            throw 'Subtotal insertion, replacement, or removal regression.'
+          }
+          $output
+      - name: Stage and verify Windows executable
+        shell: pwsh
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP 'rustcel-package'
+          New-Item -ItemType Directory -Path $directory | Out-Null
+          $name = "RUSTCEL-$env:EXPECTED_VERSION.exe"
+          $exe = Join-Path $directory $name
+          Copy-Item -LiteralPath 'target/release/RUSTCEL.exe' -Destination $exe
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $pe = [BitConverter]::ToInt32($bytes, 60)
+          if ($bytes[0] -ne 77 -or $bytes[1] -ne 90 -or
+              [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) {
+            throw 'Expected a Windows x64 executable.'
+          }
+          $sum = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sum  $name" | Set-Content -LiteralPath "$exe.sha256" -Encoding ascii
+          $env:EXPECTED_REF | Set-Content -LiteralPath (Join-Path $directory 'commit.txt') -Encoding ascii
+          Copy-Item -LiteralPath 'LICENSE','THIRD-PARTY-LICENSES.txt','THIRD-PARTY.md' -Destination $directory
+          "SHA256 $sum" | Write-Output
+      - name: Upload Windows x64 package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: RUSTCEL-${{ matrix.version }}-Windows-x64
+          path: ${{ runner.temp }}/rustcel-package
+          if-no-files-found: error
+          compression-level: 3
+          retention-days: 30
+
