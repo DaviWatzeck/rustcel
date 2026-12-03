@@ -83,7 +83,7 @@ impl DefinedNameEdit {
     pub fn swap(&mut self, book: &mut Book) {
         book.sync_worksheet_filters();
         book.model.swap_defined_names(&mut self.other);
-        book.formula_values_current = true;
+        book.formula_values_current = !book.calculation_pending();
     }
 }
 

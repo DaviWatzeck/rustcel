@@ -380,6 +380,8 @@ impl RestartLog {
 
 /// Everything the evaluation needs besides the workbook itself.
 pub(crate) struct Evaluation {
+    sheet_scope: Option<u32>,
+    preserve_data_tables: bool,
     /// The dynamic anchors, in the order in which they are evaluated. Kept
     /// across evaluations: the order the restarts arrived at stays, so the
     /// next evaluation needs no restart. New anchors are appended in natural
@@ -488,6 +490,8 @@ impl Default for Evaluation {
             restart: None,
             in_pass: false,
             data_table_ancestors: Vec::new(),
+            sheet_scope: None,
+            preserve_data_tables: false,
             restarts_in_last_evaluation: 0,
             depth: 0,
             max_depth: default_max_depth(),
@@ -518,17 +522,89 @@ impl Evaluation {
     }
 }
 
+/// Controls what is recalculated when a cell or workbook structure changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CalculationMode {
+    /// Recalculate formulas and what-if data tables.
+    #[default]
+    Automatic,
+    /// Recalculate formulas while keeping the results of what-if data tables.
+    Partial,
+    /// Keep cached values until a calculation is requested.
+    Manual,
+}
+
 impl<'a> Model<'a> {
-    /// Evaluates every formula in the workbook.
+    /// The workbook's current calculation mode.
+    pub fn calculation_mode(&self) -> CalculationMode {
+        self.calculation_mode
+    }
+
+    /// Whether calculation was deferred by the current or previous mode.
+    pub fn calculation_pending(&self) -> bool {
+        self.calculation_pending
+    }
+
+    /// Restores the saved calculation policy and whether it has pending work.
+    pub fn restore_calculation_state(&mut self, mode: CalculationMode, pending: bool) {
+        self.calculation_mode = mode;
+        self.calculation_pending = pending;
+    }
+
+    /// Respond to an edit using the workbook's calculation mode.
+    pub fn evaluate(&mut self) {
+        match self.calculation_mode {
+            CalculationMode::Automatic => self.calculate_all(),
+            CalculationMode::Partial => {
+                self.evaluation.preserve_data_tables = true;
+                self.evaluate_with_roots(None);
+                self.evaluate_conditional_formatting();
+                self.evaluation.preserve_data_tables = false;
+                self.calculation_pending = self
+                    .parsed_formulas
+                    .iter()
+                    .flatten()
+                    .any(|(node, _)| crate::DataTableDefinition::from_formula(node).is_some());
+            }
+            CalculationMode::Manual => {
+                let has_formulas = self.sheets_with_formulas().next().is_some();
+                self.calculation_pending = has_formulas;
+                self.evaluate_conditional_formatting();
+            }
+        }
+    }
+
+    /// Explicitly evaluates every formula in the workbook, including data tables.
     ///
     /// Runs passes until one completes without a restart. `RestartLog` learns
     /// from each restart, reorders the anchors and marks what it proves
     /// circular; see there for why the loop ends. A marked anchor stores
     /// `#CIRC!` and keeps no spill cells: its stale cells are dropped when it
     /// is marked, so there is nothing of it to read or to contradict.
-    pub fn evaluate(&mut self) {
+    pub fn calculate_all(&mut self) {
         self.evaluate_with_roots(None);
         self.evaluate_conditional_formatting();
+        self.calculation_pending = false;
+    }
+
+    /// Explicitly recalculates one sheet using cached values from other sheets.
+    pub fn calculate_sheet(&mut self, sheet: u32) -> Result<(), String> {
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let roots: Vec<_> = worksheet
+            .sheet_data
+            .calculation_cells()
+            .filter(|(_, _, cell)| cell.has_formula())
+            .map(|(row, column, _)| CellReferenceIndex { sheet, row, column })
+            .collect();
+        self.sync_anchor_order();
+        self.evaluation.sheet_scope = Some(sheet);
+        self.evaluate_with_roots(Some(&roots));
+        self.evaluate_conditional_formatting();
+        self.evaluation.sheet_scope = None;
+        if self.sheets_with_formulas().all(|(index, _)| sheet == index) {
+            self.calculation_pending = false;
+        }
+        Ok(())
     }
 
     pub(crate) fn prepare_data_table_trials(&mut self) {
@@ -581,7 +657,11 @@ impl<'a> Model<'a> {
     /// Unknown dependencies, arrays and conditional formats use evaluation
     /// of the whole workbook.
     pub fn evaluate_after_row_visibility_change(&mut self, sheet: u32) {
-        self.evaluate_cached_subset(&[], Some(sheet));
+        if self.calculation_mode == CalculationMode::Automatic {
+            self.evaluate_cached_subset(&[], Some(sheet));
+        } else {
+            self.evaluate();
+        }
     }
 
     /// Identifies the surviving formula cells that require recalculation
@@ -598,7 +678,11 @@ impl<'a> Model<'a> {
     /// Updates changed scalar formulas and their dependent cells, reusing
     /// the stored results of independent formulas when the plan is complete.
     pub fn evaluate_cached_scalar_changes(&mut self, dirty: &[(u32, i32, i32)]) {
-        self.evaluate_cached_subset(dirty, None);
+        if self.calculation_mode == CalculationMode::Automatic {
+            self.evaluate_cached_subset(dirty, None);
+        } else {
+            self.evaluate();
+        }
     }
 
     /// Run numeric trials in a working model, reusing the dependency plan for each value.
@@ -844,6 +928,8 @@ impl<'a> Model<'a> {
         // On a restricted pass only links produced in recalculated cells change.
         if let Some(subset) = &state.subset {
             self.links.retain(|position, _| !subset.contains(position));
+        } else if let Some(sheet) = state.sheet_scope {
+            self.links.retain(|position, _| position.0 != sheet);
         } else {
             self.links.clear();
         }
@@ -868,6 +954,13 @@ impl<'a> Model<'a> {
         let profile =
             self.evaluation.subset.is_some() && std::env::var_os("RUSTCEL_PROFILE_CALC").is_some();
         for cell in anchors.into_iter().chain(formulas) {
+            if self
+                .evaluation
+                .sheet_scope
+                .is_some_and(|sheet| sheet != cell.sheet)
+            {
+                continue;
+            }
             self.evaluation.root = Some(cell);
             let started = profile.then(std::time::Instant::now);
             self.evaluate_cell(cell);
@@ -933,9 +1026,16 @@ impl<'a> Model<'a> {
             Formula(FormulaCell),
             Constant(CalcResult),
         }
+        let preserve_sheet = self.evaluation.sheet_scope
+            .is_some_and(|sheet| cell_reference.sheet != sheet)
+            || (!self.evaluation.in_pass && self.calculation_mode == CalculationMode::Manual);
+        let preserve_tables = self.evaluation.preserve_data_tables
+            || (!self.evaluation.in_pass && self.calculation_mode == CalculationMode::Partial);
         let found = match self.fetch_cell(cell_reference).as_deref() {
             None | Some(Cell::EmptyCell { .. }) => Found::Nothing,
-            Some(Cell::SpillCell { a, .. }) if self.formula_steps.is_none() => Found::Spill(*a),
+            Some(Cell::SpillCell { a, .. }) if self.formula_steps.is_none() && !preserve_sheet => {
+                Found::Spill(*a)
+            }
             Some(cell) => {
                 if SKIP_SUBTOTAL
                     && cell.get_formula().is_some_and(|formula| {
@@ -953,8 +1053,12 @@ impl<'a> Model<'a> {
                     return None;
                 }
                 match FormulaCell::of(cell) {
-                    Some(_)
-                        if self.formula_steps.is_some()
+                    Some(formula)
+                        if preserve_sheet || self.formula_steps.is_some()
+                            || (preserve_tables && formula.array.is_some_and(|(dynamic, _)| !dynamic)
+                                && crate::DataTableDefinition::from_formula(
+                                    &self.parsed_formulas[cell_reference.sheet as usize][formula.f as usize].0
+                                ).is_some())
                             || self
                                 .evaluation
                                 .subset

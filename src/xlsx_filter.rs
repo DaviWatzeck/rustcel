@@ -807,6 +807,9 @@ pub(crate) struct WorkbookFilterParts {
     pub view_options: HashMap<u32, SheetViewOptions>,
     pub package_metadata: PackageMetadata,
     pub use_formula_cache: bool,
+    pub calculation_mode: ironcalc::base::CalculationMode,
+    pub calculation_pending: Option<bool>,
+    pub calculate_on_save: Option<bool>,
 }
 
 fn attr(start: &BytesStart<'_>, name: &str) -> Result<Option<String>> {
@@ -982,6 +985,9 @@ struct WorkbookLayout {
     tab_ratio: Option<u16>,
     first_sheet: Option<u32>,
     use_formula_cache: bool,
+    calculation_mode: ironcalc::base::CalculationMode,
+    calculation_pending: Option<bool>,
+    calculate_on_save: Option<bool>,
 }
 
 fn workbook_layout(archive: &mut ZipArchive<File>) -> Result<WorkbookLayout> {
@@ -1017,17 +1023,28 @@ fn workbook_layout(archive: &mut ZipArchive<File>) -> Result<WorkbookLayout> {
                 layout.date_1904 = attr(&tag, "date1904")?.is_some_and(|v| v == "1" || v == "true");
             }
             Event::Empty(tag) | Event::Start(tag) if tag.local_name().as_ref() == "calcPr" => {
+                use ironcalc::base::CalculationMode;
+                layout.calculation_mode = match attr(&tag, "calcMode")?.as_deref() {
+                    Some("manual") => CalculationMode::Manual,
+                    Some("autoNoTable") => CalculationMode::Partial,
+                    _ => CalculationMode::Automatic,
+                };
+                layout.calculate_on_save =
+                    attr(&tag, "calcOnSave")?.map(|value| value == "1" || value == "true");
                 let enabled = |key| {
                     attr(&tag, key).map(|value| value.is_some_and(|v| v == "1" || v == "true"))
                 };
-                let incomplete =
-                    attr(&tag, "calcCompleted")?.is_some_and(|v| v == "0" || v == "false");
+                layout.calculation_pending = match attr(&tag, "calcCompleted")?.as_deref() {
+                    Some("0" | "false") => Some(true),
+                    Some("1" | "true") => Some(false),
+                    _ => None,
+                };
                 layout.use_formula_cache = attr(&tag, "calcId")?
                     .and_then(|v| v.parse::<u32>().ok())
                     .is_some_and(|id| id > 0)
                     && !enabled("fullCalcOnLoad")?
                     && !enabled("forceFullCalc")?
-                    && !incomplete;
+                    && layout.calculation_pending != Some(true);
             }
             Event::Empty(tag) | Event::Start(tag)
                 if tag.local_name().as_ref() == "workbookProtection" =>
@@ -1857,6 +1874,9 @@ pub(crate) fn inspect(
         tab_ratio: layout.tab_ratio,
         first_sheet: layout.first_sheet,
         use_formula_cache: layout.use_formula_cache,
+        calculation_mode: layout.calculation_mode,
+        calculation_pending: layout.calculation_pending,
+        calculate_on_save: layout.calculate_on_save,
         ..Default::default()
     };
     if layout.date_1904 {
@@ -2077,7 +2097,7 @@ pub(crate) fn write_workbook_with_parts(
     visible_totals: &HashMap<String, Vec<crate::book::TotalSetting>>,
     (first_visible, active): (u32, u32),
     (tab_ratio, first_sheet): (u16, Option<u32>),
-    package_metadata: &PackageMetadata,
+    (package_metadata, calculate_on_save): (&PackageMetadata, bool),
     mut sheet_written: impl FnMut(),
 ) -> Result<File> {
     let mut dest = ZipWriter::new(dest);
@@ -2255,6 +2275,20 @@ pub(crate) fn write_workbook_with_parts(
             return write_part(dest, name, &xml);
         }
         if name == "xl/workbook.xml" {
+            use ironcalc::base::CalculationMode;
+            if source.calculation_mode() != CalculationMode::Automatic || !calculate_on_save {
+                let mode = match source.calculation_mode() {
+                    CalculationMode::Automatic => "auto",
+                    CalculationMode::Partial => "autoNoTable",
+                    CalculationMode::Manual => "manual",
+                };
+                let on_save = u8::from(calculate_on_save);
+                let complete = u8::from(!source.calculation_pending());
+                let properties = format!(
+                    r#"<calcPr calcMode="{mode}" calcOnSave="{on_save}" calcCompleted="{complete}"/>"#
+                );
+                xml = xml.replacen("<calcPr/>", &properties, 1);
+            }
             if selection_changed
                 || tab_ratio != crate::book::DEFAULT_TAB_STRIP_RATIO
                 || first_sheet.is_some()

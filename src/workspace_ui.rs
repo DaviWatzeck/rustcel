@@ -120,6 +120,7 @@ pub(super) fn show_workbook_saving(
     use rustcel::book::SaveProgress;
     let (stage, count, fraction) = match progress {
         SaveProgress::Preparing => ("Preparando a gravação", String::new(), 0.),
+        SaveProgress::Recalculating => ("Recalculando fórmulas", String::new(), 0.),
         SaveProgress::Writing { completed, total } => {
             let stage = if completed < total {
                 "Processando as abas"
@@ -3443,7 +3444,8 @@ impl App {
         editable: bool,
         use_name: bool,
     ) {
-        let compact = ui.ctx().content_rect().width() < 1100.;
+        let width = ui.ctx().content_rect().width();
+        let compact = width < 1100.;
         let library_width = if compact { 199. } else { 229. };
         ribbon_group(
             ui,
@@ -3558,37 +3560,142 @@ impl App {
                 });
             });
         });
-        let (edit_width, centering) = if compact {
-            (151., None)
-        } else {
-            (211., Some(178.))
-        };
-        ribbon_group(ui, "Edição de fórmulas", edit_width, centering, |ui| {
-            let action = |ui: &mut egui::Ui, enabled, icon, label| {
-                if compact {
-                    inline_action(ui, enabled, icon, label, false)
-                } else {
-                    let color = if matches!(icon, Icon::Formula) {
-                        ACCENT
-                    } else {
-                        INK
-                    };
-                    ribbon_tile(ui, enabled, icon, label, color)
-                }
+        let compact_calculation = width < 1160.;
+        if !compact_calculation {
+            let small_tiles = width < 1280.;
+            let (edit_width, centering) = if small_tiles {
+                (151., None)
+            } else {
+                (211., Some(178.))
             };
-            if action(ui, editable, Icon::Formula, "Editar fórmula")
-                .on_hover_text("F2")
-                .clicked()
+            ribbon_group(ui, "Edição de fórmulas", edit_width, centering, |ui| {
+                let action = |ui: &mut egui::Ui, enabled, icon, label| {
+                    if small_tiles {
+                        inline_action(ui, enabled, icon, label, false)
+                    } else {
+                        let color = if matches!(icon, Icon::Formula) {
+                            ACCENT
+                        } else {
+                            INK
+                        };
+                        ribbon_tile(ui, enabled, icon, label, color)
+                    }
+                };
+                if action(ui, editable, Icon::Formula, "Editar fórmula")
+                    .on_hover_text("F2")
+                    .clicked()
+                {
+                    self.begin_cell_editor(ctx, super::EditorStart::Existing(None));
+                }
+                if action(ui, enabled, Icon::GoTo, "Ir para…")
+                    .on_hover_text("Endereços e nomes definidos · Ctrl+G")
+                    .clicked()
+                {
+                    self.go_to_dialog = Some(super::go_to::Dialog::new(String::new(), None));
+                }
+            });
+        }
+        ribbon_group(ui, "Cálculo", 151., None, |ui| {
+            ui.vertical(|ui| {
+                self.show_calculation_commands(ui, ctx, enabled, editable, compact_calculation)
+            });
+        });
+    }
+
+    fn show_calculation_commands(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        enabled: bool,
+        editable: bool,
+        compact: bool,
+    ) {
+        use rustcel::book::CalculationMode;
+        ui.spacing_mut().item_spacing.y = 0.;
+        let height = if ui.ctx().content_rect().width() < 900. {
+            17.
+        } else {
+            20.
+        };
+        let calculation_commands = [
+            ("Calcular agora", "F9", None),
+            ("Calcular planilha", "Shift+F9", Some(self.sheet)),
+        ];
+        let menu = ribbon_action_row_at_height(
+            ui,
+            editable,
+            Icon::Function,
+            "Opções de cálculo",
+            true,
+            height,
+        );
+        if let Some(mut options) = self.model.as_ref().map(|book| book.calculation_options()) {
+            egui::Popup::menu(&menu).show(|ui| {
+                for (mode, label) in [
+                    (CalculationMode::Automatic, "Automático"),
+                    (
+                        CalculationMode::Partial,
+                        "Parcial (exceto tabelas de dados)",
+                    ),
+                    (CalculationMode::Manual, "Manual"),
+                ] {
+                    if ui.selectable_label(options.mode == mode, label).clicked() {
+                        options.mode = mode;
+                        self.change_calculation_options(ctx, options);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if workspace_check(
+                    ui,
+                    options.mode == CalculationMode::Manual,
+                    &mut options.on_save,
+                    "Recalcular antes de salvar",
+                ) {
+                    self.change_calculation_options(ctx, options);
+                    ui.close();
+                }
+                if compact {
+                    ui.separator();
+                    for (label, shortcut, sheet) in calculation_commands {
+                        if ui.button(label).on_hover_text(shortcut).clicked() {
+                            self.calculate_now(ctx, sheet);
+                            ui.close();
+                        }
+                    }
+                }
+            });
+        }
+        if compact {
+            if ribbon_action_row_at_height(
+                ui,
+                editable,
+                Icon::Formula,
+                "Editar fórmula",
+                false,
+                height,
+            )
+            .on_hover_text("F2")
+            .clicked()
             {
                 self.begin_cell_editor(ctx, super::EditorStart::Existing(None));
             }
-            if action(ui, enabled, Icon::GoTo, "Ir para…")
+            if ribbon_action_row_at_height(ui, enabled, Icon::GoTo, "Ir para…", false, height)
                 .on_hover_text("Endereços e nomes definidos · Ctrl+G")
                 .clicked()
             {
                 self.go_to_dialog = Some(super::go_to::Dialog::new(String::new(), None));
             }
-        });
+            return;
+        }
+        for (label, shortcut, sheet) in calculation_commands {
+            if ribbon_action_row_at_height(ui, enabled, Icon::Function, label, false, height)
+                .on_hover_text(shortcut)
+                .clicked()
+            {
+                self.calculate_now(ctx, sheet);
+            }
+        }
     }
 
     fn show_formula_trace_commands(

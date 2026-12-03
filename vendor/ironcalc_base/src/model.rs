@@ -221,6 +221,8 @@ pub struct Model<'a> {
     pub(crate) last_lambda_id: usize,
     /// Everything the evaluation algorithm needs besides the workbook. See `evaluation.rs`.
     pub(crate) evaluation: Evaluation,
+    pub(crate) calculation_mode: crate::CalculationMode,
+    pub(crate) calculation_pending: bool,
     pub(crate) formula_steps: Option<crate::formula_steps::Trace>,
     /// Evaluated CF results per cell, keyed by (sheet_index, row, column).
     /// Rebuilt from scratch on every call to evaluate_conditional_formatting().
@@ -1875,6 +1877,14 @@ impl<'a> Model<'a> {
         Self::from_workbook_impl(workbook, language_id, true)
     }
 
+    /// Opens a workbook without evaluating formulas or conditional rules yet.
+    pub fn from_workbook_preserving_values(
+        workbook: Workbook,
+        language_id: &str,
+    ) -> Result<Model<'_>, String> {
+        Self::from_workbook_impl(workbook, language_id, false)
+    }
+
     pub(crate) fn from_workbook_impl(
         workbook: Workbook,
         language_id: &str,
@@ -1931,6 +1941,8 @@ impl<'a> Model<'a> {
             lambdas: HashMap::new(),
             last_lambda_id: 0,
             evaluation: Evaluation::default(),
+            calculation_mode: crate::CalculationMode::Automatic,
+            calculation_pending: false,
             formula_steps: None,
             cf_cache: HashMap::new(),
             links: HashMap::new(),

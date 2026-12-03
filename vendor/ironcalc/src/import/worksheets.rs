@@ -630,7 +630,9 @@ pub(super) fn get_cell_from_excel(
             },
         };
         match cell_type {
+            "empty" => make_cell(FormulaValue::Unevaluated),
             "b" => make_cell(FormulaValue::Boolean(cell_value == Some("1"))),
+            "n" if cell_value.is_none_or(str::is_empty) => make_cell(FormulaValue::Unevaluated),
             "n" => make_cell(FormulaValue::Number(parse_cell_number(cell_value))),
             "e" => {
                 // For compatibility reasons Excel does not put the value #SPILL! but adds it as a metadata

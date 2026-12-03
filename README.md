@@ -154,6 +154,12 @@ Selecione uma célula e abra **Fórmulas → Auditoria de fórmulas → Avaliar 
 
 A avaliação lê os valores atuais das referências sem alterar a pasta. Funções voláteis podem produzir outro resultado na avaliação. Para fórmulas matriciais, o resultado final mostra o valor da célula de origem.
 
+## Opções de cálculo
+
+Em **Fórmulas → Cálculo → Opções de cálculo**, escolha **Automático**, **Parcial (exceto tabelas de dados)** ou **Manual**. No modo manual, as edições preservam os resultados já calculados, e a barra de status indica quando há cálculo pendente. Use **Calcular agora** (**F9**) para atualizar a pasta ou **Calcular planilha** (**Shift+F9**) para atualizar a aba ativa usando os valores disponíveis nas outras abas.
+
+As opções são gravadas no XLSX. No modo manual, **Recalcular antes de salvar** pode ser desmarcado para manter os resultados existentes no arquivo.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

@@ -36,6 +36,51 @@ mod tests {
     }
 
     #[test]
+    fn partial_calculation_defers_each_data_table_until_explicit_calculation() {
+        use crate::book::{CalculationMode, CalculationOptions};
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "100\t200\t1").unwrap();
+        book.paste_text(0, (2, 4), "=A1*B1+C1\t2\t3\n4\n5").unwrap();
+        let plan = book.plan_data_table(0, options(2, 4, true, true)).unwrap();
+        book.apply_data_table(plan, false).unwrap();
+        book.paste_text(0, (3, 7), "=E3+F4").unwrap();
+        book.swap_calculation_options(&mut CalculationOptions {
+            mode: CalculationMode::Partial,
+            on_save: true,
+        });
+        book.paste_text(0, (1, 3), "10").unwrap();
+        assert_eq!(values(&book, 3), [9., 13., 11., 16.].map(CellValue::Number));
+        assert_eq!(
+            book.get_cell_value_by_index(0, 2, 4).unwrap(),
+            CellValue::Number(20_010.)
+        );
+        assert_eq!(
+            book.get_cell_value_by_index(0, 3, 7).unwrap(),
+            CellValue::Number(25.)
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("parcial.xlsx");
+        save(&book, &path).unwrap();
+        let (mut restored, limits) = open(&path).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        assert_eq!(restored.calculation_mode(), CalculationMode::Partial);
+        assert_eq!(
+            values(&restored, 3),
+            [9., 13., 11., 16.].map(CellValue::Number)
+        );
+        restored.calculate_now(None).unwrap();
+        assert_eq!(
+            values(&restored, 3),
+            [18., 22., 20., 25.].map(CellValue::Number)
+        );
+        assert_eq!(
+            restored.get_cell_value_by_index(0, 3, 7).unwrap(),
+            CellValue::Number(43.)
+        );
+        assert!(!restored.calculation_pending());
+    }
+
+    #[test]
     fn two_inputs_recalculate_dependents_and_round_trip_in_native_xlsx() {
         let mut book = blank();
         book.paste_text(0, (1, 1), "100\t200\t1").unwrap();

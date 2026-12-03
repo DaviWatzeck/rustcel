@@ -1514,6 +1514,39 @@ fn replay_formula_evaluation() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_calculation_modes() -> book::Result<()> {
+    let new_input: u32 =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.add_sheet("Resumo")?;
+    book.paste_text(0, (1, 1), "2\t=A1*3")?;
+    book.paste_text(1, (1, 1), "3\t=A1*5")?;
+    let values = |book: &book::Book| [cell(book, 0, 1, 2), cell(book, 1, 1, 2)];
+    book.swap_calculation_options(&mut book::CalculationOptions {
+        mode: book::CalculationMode::Manual,
+        on_save: false,
+    });
+    book.paste_text(0, (1, 1), &new_input.to_string())?;
+    book.paste_text(1, (1, 1), &new_input.to_string())?;
+    let deferred = values(&book);
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = directory.path().join("manual.xlsx");
+    book.prepare_calculation_for_save()?;
+    book::save(&book, &path)?;
+    let (mut book, _) = book::open(&path)?;
+    let reopened = values(&book);
+    let manual = book.calculation_mode() == book::CalculationMode::Manual;
+    book.calculate_now(Some(1))?;
+    let active = values(&book);
+    book.calculate_now(None)?;
+    println!(
+        "{}",
+        json!({ "deferred": deferred, "manual": manual, "reopened": reopened,
+        "active": active, "all": values(&book), "pending": book.calculation_pending() })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2269,6 +2302,7 @@ fn run() -> book::Result<()> {
         Some("watch-window") => return replay_watches(),
         Some("formula-errors") => return replay_formula_errors(),
         Some("formula-evaluation") => return replay_formula_evaluation(),
+        Some("calculation-modes") => return replay_calculation_modes(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

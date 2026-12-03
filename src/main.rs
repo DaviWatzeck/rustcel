@@ -120,6 +120,8 @@ enum Finished {
     FormulaAudited(Book, book::FormulaAudit, book::AuditStep),
     FormulaChecked(Book, u32, book::Result<Vec<SearchAddress>>),
     FormulaEvaluated(Book, CellReferenceIndex, bool, book::Result<FormulaSteps>),
+    CalculationChanged(Book, book::CalculationOptions),
+    Calculated(Book, Option<u32>, bool, book::Result<()>),
     ScenarioChanged(Book, book::Result<book::ScenarioEdit>, &'static str),
     ScenarioSummary(Book, book::Result<TabEdit>, u32),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
@@ -274,6 +276,7 @@ enum SheetEdit {
     Names(DefinedNameEdit),
     Watches(book::WatchEdit),
     FormulaErrors(book::FormulaErrorEdit),
+    CalculationOptions(book::CalculationOptions),
     Panes {
         sheet: usize,
         rows: i32,
@@ -310,6 +313,10 @@ impl SheetEdit {
             }
             Self::FormulaErrors(edit) => {
                 edit.swap(book);
+                Ok(())
+            }
+            Self::CalculationOptions(options) => {
+                book.swap_calculation_options(options);
                 Ok(())
             }
             Self::Columns(edit) => edit.swap(book),
@@ -403,16 +410,18 @@ struct EditHistory {
     redo: Vec<HistoryEntry>,
     current: u64,
     saved: u64,
+    calculated_since_save: bool,
     next: u64,
 }
 
 impl EditHistory {
     fn is_dirty(&self) -> bool {
-        self.current != self.saved
+        self.current != self.saved || self.calculated_since_save
     }
 
     fn mark_saved(&mut self) {
         self.saved = self.current;
+        self.calculated_since_save = false;
     }
 
     fn record(&mut self, edit: Option<SheetEdit>) {
@@ -1252,6 +1261,27 @@ impl App {
             Finished::FormulaEvaluated(model, cell, enter, result) => {
                 self.model = Some(model);
                 self.finish_formula_evaluation(cell, enter, result);
+            }
+            Finished::CalculationChanged(model, previous) => {
+                self.model = Some(model);
+                self.history
+                    .record(Some(SheetEdit::CalculationOptions(previous)));
+                self.finish_calculation("Opções de cálculo atualizadas");
+            }
+            Finished::Calculated(model, sheet, has_formulas, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(()) => {
+                        self.history.calculated_since_save |=
+                            has_formulas && self.limitations.is_empty();
+                        self.finish_calculation(if sheet.is_some() {
+                            "Planilha recalculada"
+                        } else {
+                            "Pasta de trabalho recalculada"
+                        });
+                    }
+                    Err(error) => self.status = error,
+                }
             }
             Finished::ScenarioChanged(model, result, status) => {
                 let selected = model.selected_scenario(self.sheet);
@@ -3825,6 +3855,55 @@ impl App {
         self.start_save(ctx, path, None, None);
     }
 
+    fn change_calculation_options(
+        &mut self,
+        ctx: &egui::Context,
+        mut options: book::CalculationOptions,
+    ) {
+        if self
+            .model
+            .as_ref()
+            .is_none_or(|book| book.calculation_options() == options)
+        {
+            return;
+        }
+        let mut book = self.model.take().unwrap();
+        self.start(
+            ctx.clone(),
+            "Atualizando opções de cálculo…",
+            move || {
+                book.swap_calculation_options(&mut options);
+                Finished::CalculationChanged(book, options)
+            },
+        );
+    }
+
+    fn calculate_now(&mut self, ctx: &egui::Context, sheet: Option<u32>) {
+        let Some(mut book) = self.model.take() else {
+            return;
+        };
+        let has_formulas = book
+            .workbook
+            .worksheets
+            .iter()
+            .enumerate()
+            .any(|(index, tab)| {
+                sheet.is_none_or(|sheet| sheet as usize == index) && !tab.shared_formulas.is_empty()
+            });
+        self.start(ctx.clone(), "Recalculando fórmulas…", move || {
+            let result = book.calculate_now(sheet);
+            Finished::Calculated(book, sheet, has_formulas, result)
+        });
+    }
+
+    fn finish_calculation(&mut self, status: &str) {
+        self.formula_checker = None;
+        self.formula_evaluation = None;
+        self.selection_summary = None;
+        self.load_active();
+        self.status = status.into();
+    }
+
     fn start_save(
         &mut self,
         ctx: &egui::Context,
@@ -3835,16 +3914,23 @@ impl App {
         self.remember_sheet_position();
         let mut model = self.model.take().unwrap();
         model.set_tab_strip_view(self.tab_strip_view);
-        let saving = WorkbookProgress::new(&path, book::SaveProgress::Preparing);
+        let stage = if model.calculation_required_on_save() {
+            book::SaveProgress::Recalculating
+        } else {
+            book::SaveProgress::Preparing
+        };
+        let saving = WorkbookProgress::new(&path, stage);
         let progress = Arc::clone(&saving.progress);
         self.saving_workbook = Some(saving);
         let repaint = ctx.clone();
         self.start(ctx.clone(), "Salvando…", move || {
-            let result = book::save_with_revision(&model, &path, revision, |next| {
-                if let Ok(mut current) = progress.lock() {
-                    *current = next;
-                }
-                repaint.request_repaint();
+            let result = model.prepare_calculation_for_save().and_then(|()| {
+                book::save_with_revision(&model, &path, revision, |next| {
+                    if let Ok(mut current) = progress.lock() {
+                        *current = next;
+                    }
+                    repaint.request_repaint();
+                })
             });
             Finished::Saved(model, path, result, transition)
         });
@@ -6371,6 +6457,18 @@ impl App {
             && self.pending_transition.is_none()
         {
             if self.find_dialog.is_none() {
+                let calculation = ctx.input_mut(|input| {
+                    if input.consume_key(egui::Modifiers::SHIFT, Key::F9) {
+                        Some(Some(self.sheet))
+                    } else if input.consume_key(egui::Modifiers::NONE, Key::F9) {
+                        Some(None)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(sheet) = calculation {
+                    self.calculate_now(ctx, sheet);
+                }
                 if ctx.input_mut(take_show_formulas_shortcut) {
                     self.toggle_sheet_formulas();
                 }
@@ -6905,6 +7003,11 @@ impl App {
                         self.busy.to_owned()
                     }
                 });
+                let calculation_status = self
+                    .model
+                    .as_ref()
+                    .filter(|book| book.calculation_pending())
+                    .map(|_| format!("{} · Cálculo pendente", self.status));
                 let status = if let Some(status) = &busy_status {
                     status
                 } else if pointing
@@ -6915,7 +7018,7 @@ impl App {
                 {
                     "Selecione células para a fórmula · F2 para editar o texto"
                 } else {
-                    &self.status
+                    calculation_status.as_deref().unwrap_or(&self.status)
                 };
                 let dimensions = if self.selection_areas.is_some() {
                     (1, 1)
@@ -10293,6 +10396,70 @@ mod tests {
         app.history(&ctx, false);
         finish_job(&mut app, &ctx);
         assert_eq!(count_markers(&frame(&mut app, &ctx, vec![])), 1);
+    }
+
+    #[test]
+    fn calculation_ribbon_and_shortcuts_defer_updates_until_requested() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.add_sheet("Resumo").unwrap();
+        book.paste_text(0, (1, 1), "2\t=A1*3").unwrap();
+        book.paste_text(1, (1, 1), "3\t=A1*5").unwrap();
+        app.load(book, "Cálculo".into());
+        app.commands = Commands::Formulas;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let pos = visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, pos, egui::PointerButton::Primary);
+        };
+        click(&mut app, "Opções de cálculo");
+        click(&mut app, "Manual");
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.model.as_ref().unwrap().calculation_mode(),
+            book::CalculationMode::Manual
+        );
+        assert!(app.edit_cell("4".into()));
+        let read = |app: &App, sheet| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(sheet, 1, 2)
+                .unwrap()
+        };
+        assert_eq!(read(&app, 0), "6");
+        app.tab_request(&ctx, TabRequest::Select(1));
+        assert!(app.edit_cell("5".into()));
+        assert_eq!(read(&app, 1), "15");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::F9, egui::Modifiers::SHIFT)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(read(&app, 1), "25");
+        assert_eq!(read(&app, 0), "6");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::F9, egui::Modifiers::NONE)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(read(&app, 0), "12");
+        assert!(!app.model.as_ref().unwrap().calculation_pending());
+        assert!(app.edit_cell("6".into()));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("manual.xlsx");
+        app.save_path(&ctx, path.clone());
+        finish_job(&mut app, &ctx);
+        assert_eq!(read(&app, 1), "30");
+        let (saved, limits) = book::open(&path).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        assert_eq!(saved.get_formatted_cell_value(1, 1, 2).unwrap(), "30");
+        assert_eq!(saved.calculation_mode(), book::CalculationMode::Manual);
+        assert!(!app.history.is_dirty());
     }
 
     #[test]

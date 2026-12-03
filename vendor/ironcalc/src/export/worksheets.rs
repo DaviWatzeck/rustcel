@@ -58,10 +58,10 @@ fn write_data_table(
     let col = number_to_column(column).unwrap();
     let style = get_cell_style_attribute(style);
     let kind = match value {
-        FormulaValue::Number(_) => "",
+        FormulaValue::Number(_) | FormulaValue::Unevaluated => "",
         FormulaValue::Boolean(_) => r#" t="b""#,
         FormulaValue::Text(_) => r#" t="str""#,
-        FormulaValue::Error { .. } | FormulaValue::Unevaluated => r#" t="e""#,
+        FormulaValue::Error { .. } => r#" t="e""#,
     };
     write!(
         xml,
@@ -89,13 +89,17 @@ fn write_data_table(
             DataTableInput::Deleted => write!(xml, r#" del{index}="1""#).unwrap(),
         }
     }
+    if matches!(value, FormulaValue::Unevaluated) {
+        xml.push_str("/></c>");
+        return;
+    }
     xml.push_str("/><v>");
     match value {
         FormulaValue::Boolean(value) => xml.push(if *value { '1' } else { '0' }),
         FormulaValue::Number(value) => write!(xml, "{value}").unwrap(),
         FormulaValue::Text(value) => xml.push_str(&escape_xml(value)),
         FormulaValue::Error { ei, .. } => write!(xml, "{ei}").unwrap(),
-        FormulaValue::Unevaluated => xml.push_str("#N/A"),
+        FormulaValue::Unevaluated => unreachable!("handled above"),
     }
     xml.push_str("</v></c>");
 }
@@ -343,16 +347,32 @@ fn write_sheet_data(
                     .unwrap();
                 }
                 Cell::CellFormula {
+                    f,
+                    s,
                     v: FormulaValue::Unevaluated,
-                    ..
-                }
-                | Cell::ArrayFormula {
-                    v: FormulaValue::Unevaluated,
-                    ..
                 } => {
-                    // TODO: We should NOT panic here.
-                    // Is there like an "import error" we can set in Excel?
-                    panic!("Model needs to be evaluated before saving!");
+                    let style = get_cell_style_attribute(*s);
+                    let formula = get_formula_attribute(
+                        worksheet.get_name(), row_index, column_index, &parsed_formulas[*f as usize].0,
+                    );
+                    write!(xml, r#"<c r="{column_name}{row_index}"{style}><f>{formula}</f></c>"#).unwrap();
+                }
+                Cell::ArrayFormula {
+                    f,
+                    s,
+                    r,
+                    kind,
+                    v: FormulaValue::Unevaluated,
+                } => {
+                    let Some(range) = get_range_str(row_index, column_index, r.0, r.1) else {
+                        continue;
+                    };
+                    let style = get_cell_style_attribute(*s);
+                    let cm = if matches!(kind, ArrayKind::Dynamic) { r#" cm="1""# } else { "" };
+                    let formula = get_array_formula_attribute(
+                        worksheet.get_name(), row_index, column_index, &parsed_formulas[*f as usize].0,
+                    );
+                    write!(xml, r#"<c r="{column_name}{row_index}"{style}{cm}><f t="array" ref="{range}">{formula}</f></c>"#).unwrap();
                 }
                 Cell::CellFormula { f, v, s } => {
                     let style = get_cell_style_attribute(*s);

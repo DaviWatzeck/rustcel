@@ -39,6 +39,7 @@ use std::{
 
 mod advanced_filter;
 mod autosum;
+mod calculation;
 mod clipboard;
 mod conditional;
 mod dimensions;
@@ -60,6 +61,7 @@ mod watches;
 pub use crate::xlsx_filter::SheetPosition;
 pub use crate::xlsx_filter::{Scenario, ScenarioInput, ScenarioValue};
 pub use advanced_filter::{AdvancedFilterOptions, AdvancedFilterPlan};
+pub use calculation::{CalculationMode, CalculationOptions};
 pub use clipboard::{
     BlockEdit, ClipboardBlock, FillDirection, GridRange, PasteContent, PasteOperation, PasteOptions,
 };
@@ -126,6 +128,7 @@ impl Default for TabStripView {
 pub struct Book {
     model: Model<'static>,
     formula_values_current: bool,
+    calculate_on_save: bool,
     saved_filters: HashMap<u32, SavedFilter>,
     saved_sorts: HashMap<u32, SavedSort>,
     print_layouts: HashMap<u32, SavedPrintLayout>,
@@ -330,7 +333,7 @@ impl Book {
     pub fn evaluate(&mut self) {
         self.sync_worksheet_filters();
         self.model.evaluate();
-        self.formula_values_current = true;
+        self.formula_values_current = !self.model.calculation_pending();
     }
 
     pub fn sheet_zoom(&self, sheet: u32) -> u16 {
@@ -2126,6 +2129,7 @@ pub fn blank() -> Book {
     Book {
         model,
         formula_values_current: true,
+        calculate_on_save: true,
         saved_filters: HashMap::new(),
         saved_sorts: HashMap::new(),
         print_layouts: HashMap::new(),
@@ -2277,7 +2281,14 @@ pub fn open_with_progress(
             .metadata
             .application
             .eq_ignore_ascii_case("Microsoft Excel");
-    let mut model = Model::from_workbook(workbook, language())?;
+    let mut model = Model::from_workbook_preserving_values(workbook, language())?;
+    let preserve_manually = parts.calculation_mode == CalculationMode::Manual;
+    model.restore_calculation_state(
+        parts.calculation_mode,
+        parts
+            .calculation_pending
+            .unwrap_or(!cache_complete && preserve_manually),
+    );
     model.set_worksheet_filter_intervals(parts.sheets.iter().filter_map(|(&sheet, filter)| {
         filter
             .column
@@ -2294,11 +2305,17 @@ pub fn open_with_progress(
                 .push(format!("Tabela {} sem metadados de gravação", table.name));
         }
     }
-    if use_formula_cache {
-        report(97, "Restaurando resultados gravados pelo Excel");
+    if use_formula_cache || preserve_manually {
+        report(97, "Restaurando resultados gravados");
+        model.evaluate_conditional_formatting();
     } else {
         report(97, "Calculando as fórmulas");
         model.evaluate();
+        if parts.calculation_mode == CalculationMode::Partial
+            && parts.calculation_pending == Some(false)
+        {
+            model.restore_calculation_state(CalculationMode::Partial, false);
+        }
     }
     report(99, "Preparando a planilha para edição");
     let today = Local::now().date_naive();
@@ -2353,8 +2370,9 @@ pub fn open_with_progress(
     report(100, "Planilha aberta");
     Ok((
         Book {
+            formula_values_current: !model.calculation_pending(),
             model,
-            formula_values_current: true,
+            calculate_on_save: parts.calculate_on_save.unwrap_or(true),
             saved_filters: parts.sheets,
             saved_sorts: parts.sorts,
             print_layouts: parts.print_layouts,
@@ -2441,6 +2459,7 @@ fn filter_rgb(color: &Color, theme: &Theme) -> Option<u32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveProgress {
     Preparing,
+    Recalculating,
     Writing { completed: usize, total: usize },
     Persisting,
 }
@@ -2558,6 +2577,8 @@ pub fn save_with_revision(
         && book.sheet_positions.is_empty()
         && book.view_options.is_empty()
         && book.package_metadata.is_empty()
+        && book.calculation_mode() == CalculationMode::Automatic
+        && book.calculate_on_save
         && book.workbook.tables.is_empty()
         && active_tab == first_visible_tab
         && tab_view.ratio == DEFAULT_TAB_STRIP_RATIO
@@ -2586,7 +2607,7 @@ pub fn save_with_revision(
             &book.visible_table_totals()?,
             (first_visible_tab, active_tab),
             (tab_view.ratio, first_sheet),
-            &book.package_metadata,
+            (&book.package_metadata, book.calculate_on_save),
             sheet_written,
         )?
     };
@@ -3145,7 +3166,10 @@ pub fn deletion_with_filter(
     } else {
         FormulaEdits::default()
     };
-    if book.formula_values_current && matches!(transform, GridTransform::Delete(_)) {
+    if book.formula_values_current
+        && book.calculation_mode() == CalculationMode::Automatic
+        && matches!(transform, GridTransform::Delete(_))
+    {
         formulas.prepare_cached_row_updates(book, &deleted);
     }
     let alternate_xml = if let Some(table) = &table
