@@ -2,7 +2,7 @@ use super::{
     Book, CellReferenceRC, GridRange, Result, ValidationConfirmation, ValueEntry, WriteValue,
     get_language, get_locale, to_localized_string,
 };
-use crate::{book::CellScope, xlsx_filter::ListRule};
+use crate::{book::CellScope, xlsx_filter::ValidationRule};
 
 fn cell_count(range: GridRange) -> u64 {
     u64::from((range.bottom - range.top + 1) as u32)
@@ -113,20 +113,19 @@ impl Book {
         if !self.data_validations.contains_key(&sheet) {
             return Ok(ValueEntry::Applied(Some(edit)));
         }
-        let rejected = (|| -> Result<Option<ListRule>> {
+        let rejected = (|| -> Result<Option<ValidationRule>> {
             let mut confirmation = None;
             for cell in &edit.cells {
                 if !range.contains(cell.row, cell.column) || !includes(cell.row, cell.column) {
                     continue;
                 }
                 let Some(rule) = self
-                    .list_rule(sheet, cell.row, cell.column)
+                    .validation_rule(sheet, cell.row, cell.column)
                     .filter(|rule| rule.flag("showErrorMessage"))
                 else {
                     continue;
                 };
-                let actual = self.get_cell_value_by_index(sheet, cell.row, cell.column)?;
-                if self.list_accepts(sheet, rule, &actual) {
+                if self.validation_accepts(sheet, (cell.row, cell.column), rule)? {
                     continue;
                 }
                 if !matches!(rule.property("errorStyle"), Some("warning" | "information")) {

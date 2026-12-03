@@ -38,7 +38,7 @@ pub(crate) use scenarios::{
     MAX_INPUTS as MAX_SCENARIO_INPUTS, ScenarioSet, address as scenario_address,
 };
 pub use scenarios::{Scenario, ScenarioInput, ScenarioValue};
-pub(crate) use validation::{DataValidations, ListRule, ListSource};
+pub(crate) use validation::{DataValidations, ValidationRule, ValidationSource};
 pub(crate) use watches::WatchCells;
 
 type Result<T> = std::result::Result<T, String>;

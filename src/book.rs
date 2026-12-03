@@ -106,9 +106,11 @@ pub use text_import::{
 };
 pub(crate) use totals::TotalSetting;
 pub use totals::{TotalFunction, TotalsEdit, TotalsInfo};
+pub(crate) use validation::ValidationCriteria;
 pub use validation::{
-    DropdownList, ListAlert, ListChoices, ListOrigin, ListSettings, ListValidationEdit,
-    ValidationConfirmation, ValueEntry,
+    CriteriaSettings, DropdownList, ListAlert, ListChoices, ListOrigin, ListSettings,
+    ListValidationEdit, ValidationConfirmation, ValidationKind, ValidationOperator,
+    ValidationSettings, ValueEntry,
 };
 pub use watches::WatchEdit;
 

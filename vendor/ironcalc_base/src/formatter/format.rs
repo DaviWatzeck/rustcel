@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use chrono::{NaiveTime, Timelike};
 
 use crate::{
     locale::{get_locale, Locale},
@@ -621,9 +622,11 @@ pub(crate) fn parse_date(value: &str, locale: &Locale) -> Result<(i32, String), 
     let (day, day_format) = parse_day(day_str)?;
     let (month, month_format) = parse_month(month_str, locale)?;
     let (year, year_format) = parse_year(year_str)?;
-    let serial_number = match date_to_serial_number(day, month, year) {
-        Ok(n) => n,
-        Err(_) => return Err("Not a valid date".to_string()),
+    let serial_number = if (year, month, day) == (1900, 2, 29) {
+        60
+    } else {
+        date_to_serial_number(day, month, year).map_err(|_| "Not a valid date".to_string())?
+            - i32::from(year == 1900 && month <= 2)
     };
     if is_iso_date {
         Ok((
@@ -648,7 +651,7 @@ pub(crate) fn parse_date(value: &str, locale: &Locale) -> Result<(i32, String), 
 /// "$ 123,345.678" => (123345.678, "$#,##0.00")
 /// "30.34%" => (0.3034, "0.00%")
 /// 100€ => (100, "100€")
-pub(crate) fn parse_formatted_number(
+pub fn parse_formatted_number(
     original: &str,
     currencies: &[&str],
     locale: &Locale,
@@ -706,6 +709,23 @@ pub(crate) fn parse_formatted_number(
             }
             let currency_format = &format!("#,##0{currency}");
             return Ok((f, Some(currency_format.to_string())));
+        }
+    }
+
+    if value.contains(':') {
+        let uppercase = value.to_ascii_uppercase();
+        for (input, format) in [
+            ("%H:%M:%S", "hh:mm:ss"),
+            ("%H:%M", "hh:mm"),
+            ("%I:%M:%S %p", "h:mm:ss AM/PM"),
+            ("%I:%M %p", "h:mm AM/PM"),
+        ] {
+            let Ok(time) = NaiveTime::parse_from_str(&uppercase, input) else {
+                continue;
+            };
+            if time.nanosecond() == 0 {
+                return Ok((f64::from(time.num_seconds_from_midnight()) / 86_400., Some(format.into())));
+            }
         }
     }
 

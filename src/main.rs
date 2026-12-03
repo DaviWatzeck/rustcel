@@ -4319,8 +4319,8 @@ impl App {
             let area = self.selection();
             self.validation_setup = Some(ValidationDialog::new(
                 area,
-                book.list_settings(self.sheet, area),
-                book.has_list_in_area(self.sheet, area),
+                book.validation_settings(self.sheet, area),
+                book.has_validation_in_area(self.sheet, area),
             ));
         }
     }
@@ -4455,7 +4455,7 @@ impl App {
             return;
         };
         let (settings, description) = match action {
-            ValidationAction::Apply(settings) => (Some(settings), "Lista de validação aplicada."),
+            ValidationAction::Apply(settings) => (Some(settings), "Validação aplicada."),
             ValidationAction::Remove => (None, "Validação da seleção removida."),
             ValidationAction::Close => {
                 self.validation_setup = None;
@@ -4463,7 +4463,7 @@ impl App {
             }
         };
         let Some(book) = &mut self.model else { return };
-        match book.edit_validation_list(self.sheet, dialog.area, settings) {
+        match book.edit_validation(self.sheet, dialog.area, settings) {
             Ok(edit) => {
                 if let Some(edit) = edit {
                     self.history.record(Some(SheetEdit::Validation(edit)));
@@ -11352,6 +11352,43 @@ mod tests {
         app.history(&ctx, false);
         finish_job(&mut app, &ctx);
         assert!(app.model.as_ref().unwrap().has_list_choices(0, 2, 2));
+    }
+
+    #[test]
+    fn data_ribbon_blocks_entries_outside_a_configured_decimal_limit() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Dados;
+        app.select_cell((2, 2), false);
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Rótulo ausente: {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Validação de Dados");
+        click(&mut app, "Lista");
+        click(&mut app, "Decimal");
+        click(&mut app, "Entre");
+        click(&mut app, "Menor ou igual a");
+        click(&mut app, "Ex. 1,5");
+        frame(&mut app, &ctx, vec![egui::Event::Text("1,5".into())]);
+        click(&mut app, "Aplicar regra");
+        assert!(app.validation_setup.is_none(), "{}", app.status);
+        assert!(app.edit_cell("1,5".into()));
+        assert!(!app.edit_cell("1,6".into()));
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_cell_value_by_index(0, 2, 2)
+                .unwrap(),
+            ironcalc::base::cell::CellValue::Number(1.5)
+        );
     }
 
     #[test]

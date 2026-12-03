@@ -96,6 +96,12 @@ Copie células que abrangem as colunas de origem, selecione o destino e use **P�
 
 Em **Dados → Remover Duplicatas**, escolha as colunas que identificam cada registro e indique se a primeira linha contém cabeçalhos. O RUSTCEL compara os valores exibidos, mantém a primeira ocorrência e compacta os registros dentro do intervalo ou da tabela. Ao concluir, o diálogo mostra quantos registros foram removidos e quantos permaneceram. **Ctrl+Z** desfaz toda a operação.
 
+## Validação de dados
+
+Selecione as células e abra **Dados → Validação de Dados**. Em **Permitir**, escolha **Lista**, **Número inteiro**, **Decimal**, **Data**, **Hora** ou **Comprimento do texto**. Para restringir os valores, escolha uma condição e informe um limite fixo ou um intervalo. Você pode digitar datas como `2026-12-03` e horários como `08:30`.
+
+Escolha como tratar entradas inválidas. **Bloquear valor** mantém a célula anterior. **Mostrar aviso** e **Mostrar informação** permitem confirmar a entrada. A regra é salva no XLSX. Use **Limpar validação** para removê-la e **Ctrl+Z** para desfazer.
+
 ## Preencher uma série
 
 Insira o valor inicial, selecione o intervalo e abra **Página Inicial → Preencher → Série…**. Escolha linhas ou colunas, o tipo de série e o incremento. Para datas, escolha dias, dias úteis, meses ou anos. Para estender uma única célula, informe o limite. **Tendência** projeta valores a partir de dois ou mais dados numéricos. **Autopreencher** continua padrões como `NF-007` e `NF-008`, datas e nomes do calendário, ou repete a sequência inicial com referências relativas ajustadas. **Ctrl+Z** desfaz a operação.

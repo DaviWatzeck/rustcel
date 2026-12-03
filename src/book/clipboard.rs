@@ -581,7 +581,7 @@ impl Book {
         } else {
             Vec::new()
         };
-        if self.list_rule(sheet, row, column).is_none()
+        if self.validation_rule(sheet, row, column).is_none()
             && appends.is_empty()
             && widths.is_empty()
             && self
@@ -615,7 +615,7 @@ impl Book {
         let writes = std::iter::once((row, column, WriteValue::Input(value)));
         let mut edit = self.write_cells(sheet, writes, &appends, &widths)?;
         let Some(rule) = self
-            .list_rule(sheet, row, column)
+            .validation_rule(sheet, row, column)
             .filter(|rule| has_value && rule.flag("showErrorMessage"))
             .cloned()
         else {
@@ -627,14 +627,15 @@ impl Book {
         if formula {
             self.evaluate();
         }
-        let actual = self.get_cell_value_by_index(sheet, row, column)?;
-        if self.list_accepts(sheet, &rule, &actual) {
+        let accepted = self.validation_accepts(sheet, (row, column), &rule);
+        if matches!(accepted, Ok(true)) {
             return Ok(ValueEntry::Applied(Some(edit)));
         }
         edit.swap_states(self);
         if formula {
             self.evaluate();
         }
+        accepted?;
         ValidationConfirmation::from_rejected_rule(&rule, edit)
     }
 

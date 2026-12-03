@@ -1735,6 +1735,70 @@ fn replay_text_columns() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_validation_criteria() -> book::Result<()> {
+    use book::{
+        CriteriaSettings, GridRange, ListAlert, ValidationKind, ValidationOperator,
+        ValidationSettings, ValueEntry,
+    };
+
+    let entries: [String; 4] =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut model = book::blank();
+    let whole = GridRange::between((2, 1), (3, 1));
+    let time = GridRange::between((2, 2), (3, 2));
+    for (area, kind, first, second, alert) in [
+        (whole, ValidationKind::Whole, "1", "10", ListAlert::Stop),
+        (
+            time,
+            ValidationKind::Time,
+            "08:30",
+            "17:30",
+            ListAlert::Warning,
+        ),
+    ] {
+        model.edit_validation(
+            0,
+            area,
+            Some(ValidationSettings::Criteria(CriteriaSettings {
+                kind,
+                operator: ValidationOperator::Between,
+                first: first.into(),
+                second: second.into(),
+                allow_blank: true,
+                alert,
+            })),
+        )?;
+    }
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = dir.path().join("Validação.xlsx");
+    book::save(&model, &path)?;
+    let (mut model, limitations) = book::open(&path)?;
+    if !limitations.is_empty() {
+        return Err(limitations.join(", "));
+    }
+    let [valid_number, invalid_number, valid_time, invalid_time] = entries;
+    model.edit_value(0, 2, 1, valid_number)?;
+    let blocked = model.prepare_value_entry(0, 2, 1, invalid_number).is_err();
+    model.edit_value(0, 2, 2, valid_time)?;
+    let ValueEntry::Confirm(confirm) = model.prepare_value_entry(0, 2, 2, invalid_time)? else {
+        return Err("A regra de horário deveria pedir confirmação.".into());
+    };
+    let prior = model.get_formatted_cell_value(0, 2, 2)?;
+    let warning = confirm.warning;
+    let mut undo = confirm.accept(&mut model);
+    let accepted = model.get_formatted_cell_value(0, 2, 2)?;
+    undo.swap(&mut model);
+    let restored = model.get_formatted_cell_value(0, 2, 2)?;
+    println!(
+        "{}",
+        json!({
+            "accepted_time": accepted, "blocked": blocked, "numeric_value": cell(&model, 0, 2, 1),
+            "pending_time":prior, "restored_time":restored, "warning":warning,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2494,6 +2558,7 @@ fn run() -> book::Result<()> {
         Some("text-import") => return replay_text_import(),
         Some("text-export") => return replay_text_export(),
         Some("text-columns") => return replay_text_columns(),
+        Some("validation-criteria") => return replay_validation_criteria(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

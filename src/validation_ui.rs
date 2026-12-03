@@ -1,6 +1,9 @@
 use eframe::egui::{self, Color32, Key, Modifiers, TextEdit};
 use ironcalc::base::expressions::utils::number_to_column;
-use rustcel::book::{Book, DropdownList, GridRange, ListAlert, ListOrigin, ListSettings};
+use rustcel::book::{
+    Book, CriteriaSettings, DropdownList, GridRange, ListAlert, ListOrigin, ListSettings,
+    ValidationKind, ValidationOperator, ValidationSettings,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct ChoiceAnchor {
@@ -210,7 +213,7 @@ impl ValidationPicker {
 }
 
 pub(super) enum ValidationAction {
-    Apply(ListSettings),
+    Apply(ValidationSettings),
     Remove,
     Close,
 }
@@ -227,6 +230,10 @@ pub(super) struct ValidationDialog {
     mode: OriginMode,
     values: String,
     reference: String,
+    kind: Option<ValidationKind>,
+    operator: ValidationOperator,
+    first: String,
+    second: String,
     allow_blank: bool,
     dropdown: bool,
     alert: ListAlert,
@@ -235,30 +242,45 @@ pub(super) struct ValidationDialog {
 }
 
 impl ValidationDialog {
-    pub fn new(area: GridRange, current: Option<ListSettings>, can_remove: bool) -> Self {
+    pub fn new(area: GridRange, current: Option<ValidationSettings>, can_remove: bool) -> Self {
         let mut dialog = Self {
             area,
             error: None,
             mode: OriginMode::Values,
             values: String::new(),
             reference: String::new(),
+            kind: None,
+            operator: ValidationOperator::Between,
+            first: String::new(),
+            second: String::new(),
             allow_blank: true,
             dropdown: true,
             alert: ListAlert::Stop,
             can_remove,
             focus: true,
         };
-        if let Some(current) = current {
-            match current.origin {
-                ListOrigin::Values(values) => dialog.values = values.join("\n"),
-                ListOrigin::Reference(reference) => {
-                    dialog.mode = OriginMode::Reference;
-                    dialog.reference = reference;
+        match current {
+            Some(ValidationSettings::List(current)) => {
+                match current.origin {
+                    ListOrigin::Values(values) => dialog.values = values.join("\n"),
+                    ListOrigin::Reference(reference) => {
+                        dialog.mode = OriginMode::Reference;
+                        dialog.reference = reference;
+                    }
                 }
+                dialog.allow_blank = current.allow_blank;
+                dialog.dropdown = current.show_dropdown;
+                dialog.alert = current.alert;
             }
-            dialog.allow_blank = current.allow_blank;
-            dialog.dropdown = current.show_dropdown;
-            dialog.alert = current.alert;
+            Some(ValidationSettings::Criteria(current)) => {
+                dialog.kind = Some(current.kind);
+                dialog.operator = current.operator;
+                dialog.first = current.first;
+                dialog.second = current.second;
+                dialog.allow_blank = current.allow_blank;
+                dialog.alert = current.alert;
+            }
+            None => {}
         }
         dialog
     }
@@ -276,43 +298,37 @@ impl ValidationDialog {
             } else {
                 format!("{first}:{last}")
             };
-            ui.label(format!("Lista suspensa em {interval}"));
+            ui.label(format!("Intervalo {interval}"));
             ui.separator();
-            ui.label("Origem da lista");
             ui.horizontal(|ui| {
-                for (mode, label) in [
-                    (OriginMode::Values, "Valores digitados"),
-                    (OriginMode::Reference, "Intervalo ou nome"),
-                ] {
-                    if ui.selectable_label(self.mode == mode, label).clicked() && self.mode != mode
-                    {
-                        self.mode = mode;
-                        self.focus = true;
-                        self.error = None;
-                    }
-                }
+                ui.label("Permitir");
+                egui::ComboBox::from_id_salt("tipo_validacao")
+                    .width(170.)
+                    .selected_text(self.kind.map_or("Lista", ValidationKind::label))
+                    .show_ui(ui, |ui| {
+                        for kind in
+                            std::iter::once(None).chain(ValidationKind::ALL.into_iter().map(Some))
+                        {
+                            if ui
+                                .selectable_value(
+                                    &mut self.kind,
+                                    kind,
+                                    kind.map_or("Lista", ValidationKind::label),
+                                )
+                                .changed()
+                            {
+                                self.focus = true;
+                                self.error = None;
+                            }
+                        }
+                    });
             });
-            let input = match self.mode {
-                OriginMode::Values => ui.add(
-                    TextEdit::multiline(&mut self.values)
-                        .desired_rows(4)
-                        .desired_width(355.)
-                        .hint_text("Uma opção por linha"),
-                ),
-                OriginMode::Reference => ui.add(
-                    TextEdit::singleline(&mut self.reference)
-                        .desired_width(355.)
-                        .hint_text("A2:A10 ou 'Outra aba'!A2:A10"),
-                ),
-            };
-            if std::mem::take(&mut self.focus) {
-                input.request_focus();
-            }
-            if input.changed() {
-                self.error = None;
+            if let Some(kind) = self.kind {
+                self.show_criteria(ui, kind);
+            } else {
+                self.show_list(ui);
             }
             ui.add_space(5.);
-            ui.checkbox(&mut self.dropdown, "Mostrar lista suspensa na célula");
             ui.checkbox(&mut self.allow_blank, "Ignorar em branco");
             ui.horizontal(|ui| {
                 ui.label("Entrada inválida");
@@ -334,21 +350,13 @@ impl ValidationDialog {
             }
             ui.add_space(7.);
             ui.horizontal(|ui| {
-                if ui.button("Aplicar lista").clicked() {
-                    let origin = match self.mode {
-                        OriginMode::Values => {
-                            ListOrigin::Values(self.values.lines().map(str::to_owned).collect())
-                        }
-                        OriginMode::Reference => {
-                            ListOrigin::Reference(self.reference.trim().to_owned())
-                        }
-                    };
-                    action = Some(ValidationAction::Apply(ListSettings {
-                        origin,
-                        allow_blank: self.allow_blank,
-                        show_dropdown: self.dropdown,
-                        alert: self.alert,
-                    }));
+                let label = if self.kind.is_some() {
+                    "Aplicar regra"
+                } else {
+                    "Aplicar lista"
+                };
+                if ui.button(label).clicked() {
+                    action = Some(ValidationAction::Apply(self.settings()));
                 }
                 if ui.button("Cancelar").clicked() {
                     action = Some(ValidationAction::Close);
@@ -362,6 +370,120 @@ impl ValidationDialog {
             });
         });
         action.or_else(|| modal.should_close().then_some(ValidationAction::Close))
+    }
+
+    fn show_list(&mut self, ui: &mut egui::Ui) {
+        ui.label("Origem da lista");
+        ui.horizontal(|ui| {
+            for (mode, label) in [
+                (OriginMode::Values, "Valores digitados"),
+                (OriginMode::Reference, "Intervalo ou nome"),
+            ] {
+                if ui.selectable_label(self.mode == mode, label).clicked() && self.mode != mode {
+                    self.mode = mode;
+                    self.focus = true;
+                    self.error = None;
+                }
+            }
+        });
+        let input = match self.mode {
+            OriginMode::Values => ui.add(
+                TextEdit::multiline(&mut self.values)
+                    .desired_rows(4)
+                    .desired_width(355.)
+                    .hint_text("Uma opção por linha"),
+            ),
+            OriginMode::Reference => ui.add(
+                TextEdit::singleline(&mut self.reference)
+                    .desired_width(355.)
+                    .hint_text("A2:A10 ou 'Outra aba'!A2:A10"),
+            ),
+        };
+        if std::mem::take(&mut self.focus) {
+            input.request_focus();
+        }
+        if input.changed() {
+            self.error = None;
+        }
+        ui.checkbox(&mut self.dropdown, "Mostrar lista suspensa na célula");
+    }
+
+    fn show_criteria(&mut self, ui: &mut egui::Ui, kind: ValidationKind) {
+        ui.horizontal(|ui| {
+            ui.label("Condição");
+            egui::ComboBox::from_id_salt("condicao_validacao")
+                .width(170.)
+                .height(240.)
+                .selected_text(self.operator.label())
+                .show_ui(ui, |ui| {
+                    for operator in ValidationOperator::ALL {
+                        if ui
+                            .selectable_value(&mut self.operator, operator, operator.label())
+                            .changed()
+                        {
+                            self.error = None;
+                        }
+                    }
+                });
+        });
+        let hint = match kind {
+            ValidationKind::Date => "Ex. 2026-12-03",
+            ValidationKind::Time => "Ex. 08:30",
+            ValidationKind::Decimal => "Ex. 1,5",
+            _ => "Ex. 10",
+        };
+        ui.horizontal(|ui| {
+            let pair = self.operator.needs_second();
+            ui.label(if pair { "Mínimo" } else { "Valor" });
+            let first = ui.add(
+                TextEdit::singleline(&mut self.first)
+                    .desired_width(105.)
+                    .hint_text(hint),
+            );
+            if std::mem::take(&mut self.focus) {
+                first.request_focus();
+            }
+            let mut changed = first.changed();
+            if pair {
+                ui.label("Máximo");
+                changed |= ui
+                    .add(
+                        TextEdit::singleline(&mut self.second)
+                            .desired_width(105.)
+                            .hint_text(hint),
+                    )
+                    .changed();
+            }
+            if changed {
+                self.error = None;
+            }
+        });
+    }
+
+    fn settings(&self) -> ValidationSettings {
+        if let Some(kind) = self.kind {
+            ValidationSettings::Criteria(CriteriaSettings {
+                kind,
+                operator: self.operator,
+                first: self.first.clone(),
+                second: self.second.clone(),
+                allow_blank: self.allow_blank,
+                alert: self.alert,
+            })
+        } else {
+            let origin = match self.mode {
+                OriginMode::Values => {
+                    ListOrigin::Values(self.values.lines().map(str::to_owned).collect())
+                }
+                OriginMode::Reference => ListOrigin::Reference(self.reference.trim().to_owned()),
+            };
+            ValidationSettings::List(ListSettings {
+                origin,
+                allow_blank: self.allow_blank,
+                show_dropdown: self.dropdown,
+                alert: self.alert,
+            })
+        }
     }
 }
 
