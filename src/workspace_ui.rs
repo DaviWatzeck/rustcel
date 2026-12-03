@@ -2572,6 +2572,18 @@ impl App {
                 self.show_recent_files(ui, ctx);
             }
             if matches!(icon, Icon::Undo) {
+                if inline_action(
+                    ui,
+                    self.task.is_none() && self.model.is_some(),
+                    Icon::SaveAs,
+                    "Exportar texto/CSV…",
+                    false,
+                )
+                .clicked()
+                {
+                    self.open_text_export();
+                    ui.close();
+                }
                 ui.separator();
             }
             if inline_action(ui, enabled, icon, label, false).clicked() {

@@ -18,6 +18,12 @@ Defina o tipo padrão para a importação ou ajuste uma coluna na prévia. **Aut
 
 **Carregar em nova aba** cria uma tabela com filtros. Textos iniciados por `=` entram como valores literais. **Ctrl+Z** desfaz a importação inteira, e **Salvar** grava a tabela e os dados no XLSX.
 
+## Exportar texto ou CSV
+
+Abra **Arquivo → Exportar texto/CSV…**. Escolha a aba ativa, a seleção ou a tabela ou filtro atual. Use **Somente linhas e colunas visíveis** para levar ao arquivo apenas o que aparece na grade. Se o cursor está dentro de um filtro ativo, essa opção já vem marcada.
+
+Escolha o separador, a codificação e o destino. A exportação grava os resultados das fórmulas, com a formatação dos valores por padrão. **Números sem formatação** usa ponto decimal e números de série para datas. O CSV ou TXT é gravado como um arquivo separado.
+
 ## Colar valores
 
 Copie células no RUSTCEL, selecione o destino e use **Página Inicial → Colar → Colar valores**. O destino mantém sua formatação e recebe os resultados calculados. Com **Ctrl+Alt+V**, escolha **Valores** ou pressione **V**, depois confirme com **Enter**. Use **Ctrl+Z** para desfazer.

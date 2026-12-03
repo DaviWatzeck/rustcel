@@ -103,7 +103,7 @@ impl App {
         };
         let previous_id = book.workbook.worksheets[self.sheet as usize].sheet_id;
         let progress = Arc::new(AtomicU8::new(0));
-        self.text_import_progress = Some(Arc::clone(&progress));
+        self.text_file_progress = Some(Arc::clone(&progress));
         let repaint = ctx.clone();
         self.start(ctx.clone(), "Importando texto…", move || {
             let result = book.import_delimited_text(&source, &options, |percent| {

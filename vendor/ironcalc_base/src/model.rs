@@ -3152,12 +3152,15 @@ impl<'a> Model<'a> {
         column: i32,
     ) -> Result<String, String> {
         match self.workbook.worksheet(sheet_index)?.cell(row, column) {
-            Some(cell) => {
-                let format = self.display_number_format(cell.get_style())?;
-                Ok(self.format_cell_value(&cell, format))
-            }
+            Some(cell) => self.format_cached_cell(&cell),
             None => Ok("".to_string()),
         }
+    }
+
+    /// Formats a stored cell value without looking it up again or recalculating.
+    pub fn format_cached_cell(&self, cell: &Cell) -> Result<String, String> {
+        let format = self.display_number_format(cell.get_style())?;
+        Ok(self.format_cell_value(cell, format))
     }
 
     /// Formats a cell using an explicit number format, such as one from a conditional rule.

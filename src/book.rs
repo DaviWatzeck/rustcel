@@ -55,6 +55,7 @@ mod sheet_rows;
 mod sort;
 mod table;
 mod tabs;
+mod text_export;
 mod text_import;
 mod totals;
 mod validation;
@@ -96,6 +97,9 @@ pub use sort::{
 };
 pub use table::{CreateTableEdit, TableOutline};
 pub use tabs::{TabAction, TabEdit};
+pub use text_export::{
+    TextExportArea, TextExportOptions, TextExportReport, TextExportValues, export_text,
+};
 pub use text_import::{
     DelimitedSource, Delimiter, ImportedTextEdit, TextColumn, TextEncoding, TextImportOptions,
     TextLocale, TextPreview,

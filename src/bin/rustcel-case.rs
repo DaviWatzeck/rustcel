@@ -1599,6 +1599,84 @@ fn replay_text_import() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_text_export() -> book::Result<()> {
+    use std::io::{BufWriter, Write};
+
+    #[derive(Deserialize)]
+    struct Input {
+        rows: usize,
+        #[serde(default)]
+        measure: bool,
+    }
+    let input: Input =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    if !(2..=1_048_575).contains(&input.rows) {
+        return Err("Informe de 2 a 1048575 registros.".into());
+    }
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let source = directory.path().join("Origem.csv");
+    let file = std::fs::File::create(&source).map_err(|error| error.to_string())?;
+    let mut writer = BufWriter::new(file);
+    writeln!(writer, "Estado;Código;Valor;Data").map_err(|error| error.to_string())?;
+    for index in 1..=input.rows {
+        let state = if index % 2 == 0 { "NÃO" } else { "SIM" };
+        writeln!(writer, "{state};{index:08};12,50;2026-12-03")
+            .map_err(|error| error.to_string())?;
+    }
+    writer.flush().map_err(|error| error.to_string())?;
+    drop(writer);
+    let (source, options, _) = book::DelimitedSource::open(source)?;
+    let mut workbook = book::blank();
+    workbook.import_delimited_text(&source, &options, |_| {})?;
+    let target = workbook.filter_target(1, 1, 1)?;
+    workbook.apply_filter_values(target, vec!["NÃO".into()])?;
+    let area = workbook
+        .text_export_filter_area(1, (1, 1))
+        .ok_or("Filtro ausente.")?;
+    let options = book::TextExportOptions {
+        area: book::TextExportArea::Range(area),
+        visible_only: true,
+        ..Default::default()
+    };
+    let output = directory.path().join("Visiveis.csv");
+    let start = Instant::now();
+    let report = book::export_text(&workbook, 1, &options, &output, None, |_| {})?;
+    let elapsed = start.elapsed();
+    let mut csv = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .delimiter(b';')
+        .from_path(&output)
+        .map_err(|error| error.to_string())?;
+    let mut record = csv::StringRecord::new();
+    if !csv
+        .read_record(&mut record)
+        .map_err(|error| error.to_string())?
+    {
+        return Err("Cabeçalho ausente na exportação.".into());
+    }
+    let header = record.iter().map(str::to_owned).collect::<Vec<_>>();
+    let mut saved = 0usize;
+    let mut first = None;
+    let mut selected_only = true;
+    while csv
+        .read_record(&mut record)
+        .map_err(|error| error.to_string())?
+    {
+        saved += 1;
+        first.get_or_insert_with(|| record.get(1).unwrap_or_default().to_owned());
+        selected_only &= record.get(0) == Some("NÃO");
+    }
+    let mut info = json!({
+        "columns": report.columns, "data_rows": saved, "first_id": first,
+        "header": header, "rows": report.rows, "selected_only": selected_only
+    });
+    if input.measure {
+        info["export_ms"] = json!(elapsed.as_millis());
+    }
+    println!("{info}");
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2356,6 +2434,7 @@ fn run() -> book::Result<()> {
         Some("formula-evaluation") => return replay_formula_evaluation(),
         Some("calculation-modes") => return replay_calculation_modes(),
         Some("text-import") => return replay_text_import(),
+        Some("text-export") => return replay_text_export(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

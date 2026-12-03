@@ -1,7 +1,57 @@
 use std::path::{Path, PathBuf};
 
-#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum Kind {
+    Workbook,
+    Csv,
+    Text,
+}
+
+impl Kind {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Workbook => "xlsx",
+            Self::Csv => "csv",
+            Self::Text => "tsv",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Workbook => "Salvar como",
+            Self::Csv | Self::Text => "Exportar texto",
+        }
+    }
+
+    fn filter(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Workbook => ("Planilha do Excel", &["xlsx"]),
+            Self::Csv => ("CSV delimitado", &["csv"]),
+            Self::Text => ("Texto delimitado por tabulação", &["tsv", "txt"]),
+        }
+    }
+}
+
 pub(crate) fn select(name: &str, directory: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    select_file(name, directory, Kind::Workbook)
+}
+
+pub(crate) fn select_text(
+    name: &str,
+    directory: Option<&Path>,
+    tab_delimited: bool,
+) -> Result<Option<PathBuf>, String> {
+    let kind = if tab_delimited { Kind::Text } else { Kind::Csv };
+    let name = format!("{name}.{}", kind.extension());
+    select_file(&name, directory, kind)
+}
+
+#[cfg(windows)]
+fn select_file(
+    name: &str,
+    directory: Option<&Path>,
+    kind: Kind,
+) -> Result<Option<PathBuf>, String> {
     use std::{
         ffi::OsString,
         os::windows::ffi::{OsStrExt, OsStringExt},
@@ -19,11 +69,17 @@ pub(crate) fn select(name: &str, directory: Option<&Path>) -> Result<Option<Path
     for (dest, unit) in file[..32_767].iter_mut().zip(name.encode_utf16()) {
         *dest = unit;
     }
-    let filter: Vec<_> = "Planilha do Excel (*.xlsx)\0*.xlsx\0\0"
+    let (label, extensions) = kind.filter();
+    let patterns = extensions
+        .iter()
+        .map(|extension| format!("*.{extension}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    let filter: Vec<_> = format!("{label} ({patterns})\0{patterns}\0\0")
         .encode_utf16()
         .collect();
-    let title: Vec<_> = "Salvar como\0".encode_utf16().collect();
-    let extension: Vec<_> = "xlsx\0".encode_utf16().collect();
+    let title: Vec<_> = kind.title().encode_utf16().chain([0]).collect();
+    let extension: Vec<_> = kind.extension().encode_utf16().chain([0]).collect();
     let directory = directory.map(|directory| {
         directory
             .as_os_str()
@@ -67,9 +123,15 @@ pub(crate) fn select(name: &str, directory: Option<&Path>) -> Result<Option<Path
 }
 
 #[cfg(not(windows))]
-pub(crate) fn select(name: &str, directory: Option<&Path>) -> Result<Option<PathBuf>, String> {
+fn select_file(
+    name: &str,
+    directory: Option<&Path>,
+    kind: Kind,
+) -> Result<Option<PathBuf>, String> {
+    let (label, extensions) = kind.filter();
     let mut dialog = rfd::FileDialog::new()
-        .add_filter("Pasta de trabalho do Excel", &["xlsx"])
+        .set_title(kind.title())
+        .add_filter(label, extensions)
         .set_file_name(name);
     if let Some(directory) = directory {
         dialog = dialog.set_directory(directory);

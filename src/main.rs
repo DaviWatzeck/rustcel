@@ -26,6 +26,7 @@ mod selection_summary;
 mod series_ui;
 mod sort_ui;
 mod text_columns_ui;
+mod text_export_ui;
 mod text_import_ui;
 mod ui_preferences;
 mod validation_ui;
@@ -133,6 +134,7 @@ enum Finished {
     ),
     TextPreviewUpdated(Book, book::Result<book::TextPreview>),
     TextImported(Book, book::Result<book::ImportedTextEdit>, u32),
+    TextExported(Book, PathBuf, book::Result<book::TextExportReport>),
     ScenarioChanged(Book, book::Result<book::ScenarioEdit>, &'static str),
     ScenarioSummary(Book, book::Result<TabEdit>, u32),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
@@ -794,7 +796,8 @@ struct App {
     task: Option<Receiver<Finished>>,
     opening_workbook: Option<WorkbookProgress<book::OpenProgress>>,
     text_import_dialog: Option<text_import_ui::Dialog>,
-    text_import_progress: Option<Arc<std::sync::atomic::AtomicU8>>,
+    text_export_dialog: Option<text_export_ui::Dialog>,
+    text_file_progress: Option<Arc<std::sync::atomic::AtomicU8>>,
     saving_workbook: Option<WorkbookProgress<book::SaveProgress>>,
     status: String,
     busy: &'static str,
@@ -957,7 +960,8 @@ impl App {
             task: None,
             opening_workbook: None,
             text_import_dialog: None,
-            text_import_progress: None,
+            text_export_dialog: None,
+            text_file_progress: None,
             saving_workbook: None,
             status: "Pronto".into(),
             busy: "",
@@ -1098,7 +1102,7 @@ impl App {
         self.task = None;
         self.busy_started = None;
         self.opening_workbook = None;
-        self.text_import_progress = None;
+        self.text_file_progress = None;
         self.saving_workbook = None;
         self.selection_summary = None;
         match result {
@@ -1316,6 +1320,24 @@ impl App {
                     Err(error) => {
                         if let Some(dialog) = &mut self.text_import_dialog {
                             dialog.failed(error);
+                        }
+                    }
+                }
+            }
+            Finished::TextExported(model, path, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(report) => {
+                        self.text_export_dialog = None;
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        self.status = format!(
+                            "{} linhas × {} colunas exportadas · {name}",
+                            report.rows, report.columns
+                        );
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.text_export_dialog {
+                            dialog.error = Some(error);
                         }
                     }
                 }
@@ -2055,6 +2077,7 @@ impl App {
         self.goal_seek_dialog = None;
         self.data_table_dialog = None;
         self.text_import_dialog = None;
+        self.text_export_dialog = None;
         self.formula_audit = formula_audit_ui::AuditView::default();
         self.formula_checker = None;
         self.formula_evaluation = None;
@@ -6504,6 +6527,7 @@ impl App {
             && self.goal_seek_dialog.is_none()
             && self.data_table_dialog.is_none()
             && self.text_import_dialog.is_none()
+            && self.text_export_dialog.is_none()
             && self.scenarios_dialog.is_none()
             && self.format_dialog.is_none()
             && self.conditional_dialog.is_none()
@@ -7057,9 +7081,9 @@ impl App {
                 let busy_status = self.busy_started.map(|started| {
                     ctx.request_repaint_after(std::time::Duration::from_millis(250));
                     let seconds = started.elapsed().as_secs();
-                    if let Some(progress) = &self.text_import_progress {
+                    if let Some(progress) = &self.text_file_progress {
                         let percent = progress.load(std::sync::atomic::Ordering::Relaxed);
-                        format!("Importando texto… {percent}% · {seconds} s")
+                        format!("{} {percent}% · {seconds} s", self.busy)
                     } else if seconds > 0 {
                         format!("{} · {seconds} s", self.busy)
                     } else {
@@ -8025,6 +8049,7 @@ impl App {
         self.show_goal_seek(ctx);
         self.show_data_table(ctx);
         self.show_text_import(ctx);
+        self.show_text_export(ctx);
         self.show_scenarios(ctx);
         self.show_duplicates_dialog(ctx);
         self.show_series_dialog(ctx);
@@ -10460,6 +10485,46 @@ mod tests {
         app.history(&ctx, false);
         finish_job(&mut app, &ctx);
         assert_eq!(count_markers(&frame(&mut app, &ctx, vec![])), 1);
+    }
+
+    #[test]
+    fn text_export_menu_writes_the_current_filter_without_changing_the_workbook() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 1), "Estado\tValor\nNÃO\t7\nSIM\t8")
+            .unwrap();
+        let area = GridRange::between((1, 1), (3, 2));
+        book.create_table(0, area, "Registros", true).unwrap();
+        let target = book.filter_target(0, 1, 1).unwrap();
+        book.apply_filter_values(target, vec!["NÃO".into()])
+            .unwrap();
+        app.load(book, "Exportação".into());
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        click(&mut app, "Arquivo");
+        click(&mut app, "Exportar texto/CSV…");
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&output, "Somente linhas e colunas visíveis").is_some());
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("visiveis.csv");
+        app.start_text_export(&ctx, path.clone());
+        finish_job(&mut app, &ctx);
+        assert!(app.text_export_dialog.is_none());
+        assert!(app.status.starts_with("2 linhas × 2 colunas exportadas"));
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "\u{feff}Estado;Valor\r\nNÃO;7\r\n"
+        );
+        assert!(app.model.as_ref().unwrap().has_active_filters(0));
+        assert!(!app.history.is_dirty());
+        assert!(app.file.is_none());
     }
 
     #[test]
