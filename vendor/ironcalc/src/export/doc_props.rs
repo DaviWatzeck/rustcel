@@ -32,7 +32,13 @@ pub(crate) fn get_core_xml(workbook: &Workbook, milliseconds: i64) -> Result<Str
     let metadata = &workbook.metadata;
     let creator = escape(&metadata.creator);
     let last_modified_by = escape(IRONCALC_USER);
-    let created = escape(&metadata.created);
+    // Some workbooks omit this optional property. Excel rejects an empty W3CDTF date.
+    let created = if metadata.created.trim().is_empty() {
+        String::new()
+    } else {
+        let date = escape(&metadata.created);
+        format!("<dcterms:created xsi:type=\"dcterms:W3CDTF\">{date}</dcterms:created>")
+    };
 
     let seconds = milliseconds / 1000;
     let dt = match DateTime::from_timestamp(seconds, 0) {
@@ -53,7 +59,7 @@ pub(crate) fn get_core_xml(workbook: &Workbook, milliseconds: i64) -> Result<Str
 <dc:description></dc:description>\
 <cp:lastModifiedBy>{last_modified_by}</cp:lastModifiedBy>\
 <cp:revision></cp:revision>\
-<dcterms:created xsi:type=\"dcterms:W3CDTF\">{created}</dcterms:created>\
+{created}\
 <dcterms:modified xsi:type=\"dcterms:W3CDTF\">{last_modified}</dcterms:modified>\
 <cp:category></cp:category>\
 <cp:contentStatus></cp:contentStatus>\

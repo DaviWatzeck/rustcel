@@ -3513,7 +3513,7 @@ impl App {
     }
 
     fn show_page_commands(&mut self, ui: &mut egui::Ui, editable: bool) {
-        ribbon_group(ui, "Configuração da página", 414., Some(399.), |ui| {
+        ribbon_group(ui, "Configuração da página", 438., Some(425.), |ui| {
             ribbon_menu(ui, true, Icon::Borders, "Área de impressão", |ui| {
                 ui.set_max_width(330.);
                 let area = self

@@ -169,6 +169,8 @@ pub struct PrintRangesEdit {
     other: PrintRanges,
 }
 
+pub type PrintAreaEdit = PrintRangesEdit;
+
 impl PrintRangesEdit {
     pub fn swap(&mut self, book: &mut Book) -> Result<()> {
         book.workbook.worksheet(self.sheet)?;
@@ -493,7 +495,7 @@ impl Book {
         &mut self,
         sheet: u32,
         selection: Option<GridRange>,
-    ) -> Result<Option<PrintRangesEdit>> {
+    ) -> Result<Option<PrintAreaEdit>> {
         if selection.is_some_and(|range| {
             range.top < 1
                 || range.bottom < range.top
@@ -5229,6 +5231,39 @@ mod tests {
             Some(Default::default())
         );
         assert_eq!(reopened.print_settings(sheet), Some((true, false)));
+    }
+
+    #[test]
+    fn saved_xlsx_omits_an_absent_creation_date_from_core_properties() {
+        let mut book = blank();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("propriedades.xlsx");
+        let read_properties = || {
+            let file = File::open(&path).unwrap();
+            let mut zip = zip::ZipArchive::new(file).unwrap();
+            let mut properties = String::new();
+            zip.by_name("docProps/core.xml")
+                .unwrap()
+                .read_to_string(&mut properties)
+                .unwrap();
+            properties
+        };
+        book.workbook.metadata.created = "2026-12-03T06:00:00Z".into();
+        save(&book, &path).unwrap();
+        assert!(read_properties().contains("2026-12-03T06:00:00Z</dcterms:created>"));
+
+        book.workbook.metadata.created.clear();
+        book.edit_print_titles(0, "1", "A").unwrap().unwrap();
+        save(&book, &path).unwrap();
+        let properties = read_properties();
+        assert!(!properties.contains("dcterms:created"));
+        assert!(properties.contains("dcterms:modified"));
+        let (opened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(
+            opened.print_title_references(0),
+            Some(["$1:$1".into(), "$A:$A".into()])
+        );
     }
 
     #[test]
