@@ -55,6 +55,7 @@ mod sheet_rows;
 mod sort;
 mod table;
 mod tabs;
+mod text_import;
 mod totals;
 mod validation;
 mod watches;
@@ -95,6 +96,10 @@ pub use sort::{
 };
 pub use table::{CreateTableEdit, TableOutline};
 pub use tabs::{TabAction, TabEdit};
+pub use text_import::{
+    DelimitedSource, Delimiter, ImportedTextEdit, TextColumn, TextEncoding, TextImportOptions,
+    TextLocale, TextPreview,
+};
 pub(crate) use totals::TotalSetting;
 pub use totals::{TotalFunction, TotalsEdit, TotalsInfo};
 pub use validation::{

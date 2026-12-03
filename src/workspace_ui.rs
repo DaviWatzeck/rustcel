@@ -3815,6 +3815,14 @@ impl App {
 
     fn show_data_commands(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, editable: bool) {
         ui.add_enabled_ui(editable, |ui| {
+            let compact_import = ui.ctx().content_rect().width() < 1280.;
+            if !compact_import {
+                ribbon_group(ui, "Obter Dados", 130., Some(107.), |ui| {
+                    if ribbon_tile(ui, true, Icon::Open, "De Texto/CSV…", ACCENT).clicked() {
+                        self.pick_text_import(ctx);
+                    }
+                });
+            }
             let filter = self.filter_at_selection();
             let visible = filter
                 .as_ref()
@@ -3926,18 +3934,35 @@ impl App {
                     .model
                     .as_ref()
                     .and_then(|book| book.totals_info(self.sheet, self.active.0, self.active.1));
-                if ribbon_tile(ui, table.is_some(), Icon::Totals, "Totais…", INK).clicked()
-                    && let Some(table) = table
-                {
-                    self.totals_dialog = Some(TotalsDialog {
-                        visible: table.visible,
-                        table,
-                        anchor: self.active,
-                        choice: None,
-                    });
-                }
-                if ribbon_tile(ui, true, Icon::Grid, "Criar tabela…", ACCENT).clicked() {
-                    self.open_table_dialog(ctx);
+                let action = |ui: &mut egui::Ui, enabled, icon, label| {
+                    if compact_import {
+                        ribbon_action_row_at_height(ui, enabled, icon, label, false, 16.)
+                    } else {
+                        ribbon_tile(ui, enabled, icon, label, INK)
+                    }
+                };
+                let mut buttons = |ui: &mut egui::Ui| {
+                    if action(ui, table.is_some(), Icon::Totals, "Totais…").clicked()
+                        && let Some(table) = table
+                    {
+                        self.totals_dialog = Some(TotalsDialog {
+                            visible: table.visible,
+                            table,
+                            anchor: self.active,
+                            choice: None,
+                        });
+                    }
+                    if action(ui, true, Icon::Grid, "Criar tabela…").clicked() {
+                        self.open_table_dialog(ctx);
+                    }
+                    if compact_import && action(ui, true, Icon::Open, "De Texto/CSV…").clicked() {
+                        self.pick_text_import(ctx);
+                    }
+                };
+                if compact_import {
+                    ui.vertical(buttons);
+                } else {
+                    buttons(ui);
                 }
             });
             let has_filter = filter.is_some();

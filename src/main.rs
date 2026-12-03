@@ -26,6 +26,7 @@ mod selection_summary;
 mod series_ui;
 mod sort_ui;
 mod text_columns_ui;
+mod text_import_ui;
 mod ui_preferences;
 mod validation_ui;
 mod watch_ui;
@@ -122,6 +123,16 @@ enum Finished {
     FormulaEvaluated(Book, CellReferenceIndex, bool, book::Result<FormulaSteps>),
     CalculationChanged(Book, book::CalculationOptions),
     Calculated(Book, Option<u32>, bool, book::Result<()>),
+    TextPreview(
+        Book,
+        book::Result<(
+            book::DelimitedSource,
+            book::TextImportOptions,
+            book::TextPreview,
+        )>,
+    ),
+    TextPreviewUpdated(Book, book::Result<book::TextPreview>),
+    TextImported(Book, book::Result<book::ImportedTextEdit>, u32),
     ScenarioChanged(Book, book::Result<book::ScenarioEdit>, &'static str),
     ScenarioSummary(Book, book::Result<TabEdit>, u32),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
@@ -277,6 +288,7 @@ enum SheetEdit {
     Watches(book::WatchEdit),
     FormulaErrors(book::FormulaErrorEdit),
     CalculationOptions(book::CalculationOptions),
+    TextImported(book::ImportedTextEdit),
     Panes {
         sheet: usize,
         rows: i32,
@@ -319,6 +331,7 @@ impl SheetEdit {
                 book.swap_calculation_options(options);
                 Ok(())
             }
+            Self::TextImported(edit) => edit.swap(book),
             Self::Columns(edit) => edit.swap(book),
             Self::Sort(edit) => edit.swap(book),
             Self::Tabs(edit) => edit.swap(book),
@@ -780,6 +793,8 @@ struct App {
     history: EditHistory,
     task: Option<Receiver<Finished>>,
     opening_workbook: Option<WorkbookProgress<book::OpenProgress>>,
+    text_import_dialog: Option<text_import_ui::Dialog>,
+    text_import_progress: Option<Arc<std::sync::atomic::AtomicU8>>,
     saving_workbook: Option<WorkbookProgress<book::SaveProgress>>,
     status: String,
     busy: &'static str,
@@ -941,6 +956,8 @@ impl App {
             history: EditHistory::default(),
             task: None,
             opening_workbook: None,
+            text_import_dialog: None,
+            text_import_progress: None,
             saving_workbook: None,
             status: "Pronto".into(),
             busy: "",
@@ -1081,6 +1098,7 @@ impl App {
         self.task = None;
         self.busy_started = None;
         self.opening_workbook = None;
+        self.text_import_progress = None;
         self.saving_workbook = None;
         self.selection_summary = None;
         match result {
@@ -1261,6 +1279,46 @@ impl App {
             Finished::FormulaEvaluated(model, cell, enter, result) => {
                 self.model = Some(model);
                 self.finish_formula_evaluation(cell, enter, result);
+            }
+            Finished::TextPreview(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok((source, options, preview)) => {
+                        self.text_import_dialog =
+                            Some(text_import_ui::Dialog::new(source, options, preview));
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+            Finished::TextPreviewUpdated(model, result) => {
+                self.model = Some(model);
+                if let Some(dialog) = &mut self.text_import_dialog {
+                    dialog.set_preview(result);
+                }
+            }
+            Finished::TextImported(model, result, previous_id) => {
+                self.model = Some(model);
+                match result {
+                    Ok(edit) => {
+                        let mut status =
+                            format!("{} registros importados · Ctrl+Z para desfazer", edit.rows);
+                        if edit.retained > 0 {
+                            status.push_str(&format!(
+                                " · {} valores mantidos como texto",
+                                edit.retained
+                            ));
+                        }
+                        self.history.record(Some(SheetEdit::TextImported(edit)));
+                        self.text_import_dialog = None;
+                        self.finish_tab_change(previous_id);
+                        self.status = status;
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.text_import_dialog {
+                            dialog.failed(error);
+                        }
+                    }
+                }
             }
             Finished::CalculationChanged(model, previous) => {
                 self.model = Some(model);
@@ -1917,7 +1975,7 @@ impl App {
                 let applied = result.is_ok();
                 match result {
                     Ok(()) => {
-                        if matches!(edit, SheetEdit::Tabs(_)) {
+                        if matches!(edit, SheetEdit::Tabs(_) | SheetEdit::TextImported(_)) {
                             self.finish_tab_change(previous_id);
                         } else if matches!(edit, SheetEdit::Totals(_)) {
                             self.sync_hidden_rows();
@@ -1996,6 +2054,7 @@ impl App {
         self.consolidate_dialog = None;
         self.goal_seek_dialog = None;
         self.data_table_dialog = None;
+        self.text_import_dialog = None;
         self.formula_audit = formula_audit_ui::AuditView::default();
         self.formula_checker = None;
         self.formula_evaluation = None;
@@ -5726,7 +5785,7 @@ impl App {
         let Some(mut entry) = self.history.take(redo) else {
             return;
         };
-        if matches!(entry.edit, SheetEdit::Tabs(_)) {
+        if matches!(entry.edit, SheetEdit::Tabs(_) | SheetEdit::TextImported(_)) {
             self.remember_sheet_position();
         }
         let mut model = self.model.take().unwrap();
@@ -6444,6 +6503,7 @@ impl App {
             && self.consolidate_dialog.is_none()
             && self.goal_seek_dialog.is_none()
             && self.data_table_dialog.is_none()
+            && self.text_import_dialog.is_none()
             && self.scenarios_dialog.is_none()
             && self.format_dialog.is_none()
             && self.conditional_dialog.is_none()
@@ -6997,7 +7057,10 @@ impl App {
                 let busy_status = self.busy_started.map(|started| {
                     ctx.request_repaint_after(std::time::Duration::from_millis(250));
                     let seconds = started.elapsed().as_secs();
-                    if seconds > 0 {
+                    if let Some(progress) = &self.text_import_progress {
+                        let percent = progress.load(std::sync::atomic::Ordering::Relaxed);
+                        format!("Importando texto… {percent}% · {seconds} s")
+                    } else if seconds > 0 {
                         format!("{} · {seconds} s", self.busy)
                     } else {
                         self.busy.to_owned()
@@ -7961,6 +8024,7 @@ impl App {
         self.show_consolidation(ctx);
         self.show_goal_seek(ctx);
         self.show_data_table(ctx);
+        self.show_text_import(ctx);
         self.show_scenarios(ctx);
         self.show_duplicates_dialog(ctx);
         self.show_series_dialog(ctx);
@@ -10396,6 +10460,49 @@ mod tests {
         app.history(&ctx, false);
         finish_job(&mut app, &ctx);
         assert_eq!(count_markers(&frame(&mut app, &ctx, vec![])), 1);
+    }
+
+    #[test]
+    fn text_import_preview_creates_a_filterable_tab_and_supports_undo() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Lançamentos.csv");
+        std::fs::write(&path, "Id;Nome;Valor\n0007;Ana;12,50\n0008;Bia;20,00\n").unwrap();
+        app.commands = Commands::Dados;
+        frame(&mut app, &ctx, vec![]);
+        let ribbon = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&ribbon, "De Texto/CSV…").is_some());
+        app.start_text_import(&ctx, path);
+        finish_job(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        let preview = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&preview, "0007").is_some());
+        let load = visible_label(&preview, "Carregar em nova aba").unwrap();
+        click_position(&mut app, &ctx, load, egui::PointerButton::Primary);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet, 1);
+        assert!(app.text_import_dialog.is_none());
+        assert!(app.status.starts_with("2 registros importados"));
+        let book = app.model.as_ref().unwrap();
+        assert_eq!(book.workbook.worksheet(1).unwrap().name, "Lançamentos");
+        assert_eq!(book.get_formatted_cell_value(1, 2, 1).unwrap(), "0007");
+        assert!(book.filter_target(1, 1, 2).is_ok());
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet, 0);
+        assert_eq!(app.model.as_ref().unwrap().workbook.worksheets.len(), 1);
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet, 1);
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(1, 3, 2)
+                .unwrap(),
+            "Bia"
+        );
     }
 
     #[test]

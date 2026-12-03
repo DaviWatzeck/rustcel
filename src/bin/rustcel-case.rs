@@ -1547,6 +1547,58 @@ fn replay_calculation_modes() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_text_import() -> book::Result<()> {
+    use std::io::{BufWriter, Write};
+
+    #[derive(Deserialize)]
+    struct Input {
+        rows: usize,
+        #[serde(default)]
+        measure: bool,
+    }
+    let input: Input =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    if !(1..=1_048_575).contains(&input.rows) {
+        return Err("Informe um número de registros entre 1 e 1048575.".into());
+    }
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = dir.path().join("Movimentos.csv");
+    let file = std::fs::File::create(&path).map_err(|error| error.to_string())?;
+    let mut writer = BufWriter::new(file);
+    writeln!(writer, "Código;Nome;Valor;Data;Nota").map_err(|error| error.to_string())?;
+    for index in 1..=input.rows {
+        writeln!(
+            writer,
+            "{index:08};Pessoa {};1.234,50;2026-12-02;=1+1",
+            index % 1000
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    writer.flush().map_err(|error| error.to_string())?;
+    drop(writer);
+    let (source, options, preview) = book::DelimitedSource::open(path)?;
+    let mut book = book::blank();
+    let started = Instant::now();
+    let mut edit = book.import_delimited_text(&source, &options, |_| {})?;
+    let elapsed = started.elapsed();
+    let rows = edit.rows;
+    let last = cell(&book, 1, rows as i32 + 1, 1);
+    let amount = cell(&book, 1, 2, 3);
+    edit.swap(&mut book)?;
+    let undone = book.workbook.worksheets.len() == 1 && book.workbook.tables.is_empty();
+    edit.swap(&mut book)?;
+    let mut report = json!({
+        "active": book.active_tab(), "columns": preview.width, "first": cell(&book, 1, 2, 1),
+        "last": last, "literal": cell(&book, 1, 2, 5), "rows": rows, "table": book.workbook.tables.len(),
+        "undone": undone, "value": amount
+    });
+    if input.measure {
+        report["import_ms"] = json!(elapsed.as_millis());
+    }
+    println!("{report}");
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2303,6 +2355,7 @@ fn run() -> book::Result<()> {
         Some("formula-errors") => return replay_formula_errors(),
         Some("formula-evaluation") => return replay_formula_evaluation(),
         Some("calculation-modes") => return replay_calculation_modes(),
+        Some("text-import") => return replay_text_import(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

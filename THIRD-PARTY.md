@@ -39,6 +39,8 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | dpi 0.1.2 | Apache-2.0 AND MIT | LICENSE (6dc0e068dcf3a5bc8e05), LICENSE-LIBM-MIT (9eff396a99bafd208e71) |
 | ecolor 0.33.3 | MIT OR Apache-2.0 | Ver licença declarada |
 | eframe 0.33.3 | MIT OR Apache-2.0 | Ver licença declarada |
+| encoding_rs 0.8.35 | (Apache-2.0 OR MIT) AND BSD-3-Clause | LICENSE-APACHE (cfc7749b96f63bd31c3c), LICENSE-MIT (3fa4ca83dcc9237839b1), LICENSE-WHATWG (838118388fe5c2e7f1db) |
+| encoding_rs_io 0.1.8 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (0f96a83840e146e43c0e) |
 | egui 0.33.3 | MIT OR Apache-2.0 | Ver licença declarada |
 | egui-winit 0.33.3 | MIT OR Apache-2.0 | Ver licença declarada |
 | egui_glow 0.33.3 | MIT OR Apache-2.0 | Ver licença declarada |

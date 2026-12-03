@@ -528,6 +528,11 @@ impl<'a> Model<'a> {
     ///   * The sheet does not exists
     ///   * It is the last sheet
     pub fn delete_sheet(&mut self, sheet_index: u32) -> Result<(), String> {
+        self.detach_sheet(sheet_index).map(drop)
+    }
+
+    /// Removes a worksheet and returns its data for undo and redo.
+    pub fn detach_sheet(&mut self, sheet_index: u32) -> Result<Worksheet, String> {
         let worksheets = &self.workbook.worksheets;
         let sheet_count = worksheets.len() as u32;
         if sheet_count == 1 {
@@ -536,9 +541,9 @@ impl<'a> Model<'a> {
         if sheet_index >= sheet_count {
             return Err("Sheet index too large".to_string());
         };
-        self.workbook.worksheets.remove(sheet_index as usize);
+        let sheet = self.workbook.worksheets.remove(sheet_index as usize);
         self.reset_parsed_structures();
-        Ok(())
+        Ok(sheet)
     }
 
     /// Moves the worksheet at `sheet_index` to `new_index`, shifting the other

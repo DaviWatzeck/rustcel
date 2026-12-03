@@ -188,7 +188,7 @@ impl Book {
         })
     }
 
-    fn validate_tab_name(&self, sheet: u32, name: &str) -> Result<()> {
+    pub(super) fn validate_tab_name(&self, sheet: u32, name: &str) -> Result<()> {
         if name.is_empty() || name.encode_utf16().count() > 31 {
             return Err("O nome deve ter de 1 a 31 caracteres.".into());
         }
@@ -391,7 +391,7 @@ impl Book {
         Ok(old)
     }
 
-    fn remap_tab_parts(&mut self, map: impl Fn(u32) -> Option<u32>) {
+    pub(super) fn remap_tab_parts(&mut self, map: impl Fn(u32) -> Option<u32>) {
         fn remap<T>(parts: &mut HashMap<u32, T>, map: impl Fn(u32) -> Option<u32>) {
             *parts = mem::take(parts)
                 .into_iter()

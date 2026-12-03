@@ -10,6 +10,14 @@ Para excluir registros, aplique o filtro no cabeçalho e use **Excluir linhas vi
 
 O aplicativo sinaliza recursos de XLSX que limitam a gravação e pode abrir esses arquivos em modo de visualização.
 
+## Importar texto ou CSV
+
+Em **Dados → De Texto/CSV…**, escolha um arquivo CSV, TSV ou TXT delimitado. A prévia sugere a codificação e o separador. Você pode alterar os dois, indicar se a primeira linha contém cabeçalhos e informar se números e datas no arquivo seguem o padrão brasileiro ou americano.
+
+Defina o tipo padrão para a importação ou ajuste uma coluna na prévia. **Automático** reconhece números e datas e preserva identificadores com zeros à esquerda ou mais de 15 dígitos. **Texto** preserva o conteúdo do campo. Valores que não correspondem ao tipo escolhido ficam como texto e são contados na barra de status.
+
+**Carregar em nova aba** cria uma tabela com filtros. Textos iniciados por `=` entram como valores literais. **Ctrl+Z** desfaz a importação inteira, e **Salvar** grava a tabela e os dados no XLSX.
+
 ## Colar valores
 
 Copie células no RUSTCEL, selecione o destino e use **Página Inicial → Colar → Colar valores**. O destino mantém sua formatação e recebe os resultados calculados. Com **Ctrl+Alt+V**, escolha **Valores** ou pressione **V**, depois confirme com **Enter**. Use **Ctrl+Z** para desfazer.

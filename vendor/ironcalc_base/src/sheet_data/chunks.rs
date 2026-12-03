@@ -190,6 +190,22 @@ impl SheetData {
         true
     }
 
+    /// Resolves a detached text import's string indices and temporary date style.
+    pub fn remap_imported_text(&mut self, shared_indices: &[i32], date_style: i32) {
+        for chunk in self.chunks.iter_mut().flatten() {
+            for row in chunk.rows.iter_mut().flatten() {
+                let Row::Cells(cells) = row else { continue };
+                for (_, cell) in cells {
+                    match cell {
+                        Cell::SharedString { si, .. } => *si = shared_indices[*si as usize],
+                        Cell::NumberCell { s, .. } if *s == -1 => *s = date_style,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     /// Moves independently read rows without copying cells. Overlapping rows
     /// signal an input that must be read as one ordered stream.
     pub fn append_imported_rows(&mut self, other: Self) -> bool {

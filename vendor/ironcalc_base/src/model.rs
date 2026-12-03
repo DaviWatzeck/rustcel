@@ -2993,28 +2993,22 @@ impl<'a> Model<'a> {
         value: &str,
         style: i32,
     ) -> Result<(), String> {
+        self.workbook.worksheet(sheet)?;
+        let index = self.intern_shared_text(value);
+        self.workbook.worksheet_mut(sheet)?.set_cell_with_string(row, column, index, style)
+    }
+
+    /// Registers literal text and returns its shared string index.
+    pub fn intern_shared_text(&mut self, value: &str) -> i32 {
         match self.shared_strings.get(value) {
-            Some(string_index) => {
-                self.workbook.worksheet_mut(sheet)?.set_cell_with_string(
-                    row,
-                    column,
-                    *string_index as i32,
-                    style,
-                )?;
-            }
+            Some(&index) => index as i32,
             None => {
                 let string_index = self.workbook.shared_strings.len();
                 self.workbook.shared_strings.push(value.to_string());
                 self.shared_strings.insert(value.to_string(), string_index);
-                self.workbook.worksheet_mut(sheet)?.set_cell_with_string(
-                    row,
-                    column,
-                    string_index as i32,
-                    style,
-                )?;
+                string_index as i32
             }
         }
-        Ok(())
     }
 
     fn set_cell_with_boolean(
