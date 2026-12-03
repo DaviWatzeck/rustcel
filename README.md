@@ -16,6 +16,12 @@ Em **Layout da Página → Quebras**, escolha **Inserir quebra de página**, **R
 
 As quebras aparecem como linhas tracejadas e são conservadas no XLSX. Ao redefinir, o RUSTCEL remove as quebras manuais e mantém as automáticas já gravadas no arquivo. **Ctrl+Z** desfaz a alteração.
 
+## Títulos de impressão
+
+Abra **Layout da Página → Imprimir Títulos** para repetir linhas no topo ou colunas à esquerda de cada página. Digite um intervalo como `$1:$3` ou `$A:$B`. Para escolher na grade, use **Selecionar linhas** ou **Selecionar colunas** e confirme a seleção. Deixe o campo vazio para desativar a repetição naquele eixo.
+
+Cada aba guarda seus próprios títulos no XLSX. A área de impressão e as quebras existentes são preservadas, e **Ctrl+Z** desfaz a alteração.
+
 ## Importar texto ou CSV
 
 Em **Dados → De Texto/CSV…**, escolha um arquivo CSV, TSV ou TXT delimitado. A prévia sugere a codificação e o separador. Você pode alterar os dois, indicar se a primeira linha contém cabeçalhos e informar se números e datas no arquivo seguem o padrão brasileiro ou americano.

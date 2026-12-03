@@ -1,0 +1,4 @@
+bin.name = "rustcel-case"
+args = ["print-titles"]
+status.code = 0
+fs.sandbox = true

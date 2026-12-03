@@ -2656,6 +2656,34 @@ fn replay_page_breaks() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_print_titles() -> book::Result<()> {
+    let mut book = book::blank();
+    book.paste_text(0, (1, 1), "Item\tTotal\nA\t10\nB\t20")?;
+    book.edit_print_area(0, Some(GridRange::between((1, 1), (3, 2))))?;
+    book.edit_print_titles(0, "$2:$1", "$a:$a")?;
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = dir.path().join("titulos.xlsx");
+    book::save(&book, &path)?;
+    let (mut opened, limitations) = book::open(&path)?;
+    let reopened = opened.print_title_references(0);
+    let mut clear = opened
+        .edit_print_titles(0, "", "")?
+        .ok_or("Títulos não encontrados.")?;
+    let cleared = opened.print_title_references(0);
+    clear.swap(&mut opened)?;
+    println!(
+        "{}",
+        json!({
+            "area": opened.print_area_reference(0),
+            "cleared": cleared,
+            "limitations": limitations,
+            "reopened": reopened,
+            "restored": opened.print_title_references(0),
+        })
+    );
+    Ok(())
+}
+
 fn replay_subtotal_page_breaks() -> book::Result<()> {
     use book::{PageBreakAction, SubtotalFunction, SubtotalOptions};
     let mut sheet = book::blank();
@@ -2711,6 +2739,9 @@ fn run() -> book::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "page-breaks") {
         return replay_page_breaks();
+    }
+    if args.first().is_some_and(|arg| arg == "print-titles") {
+        return replay_print_titles();
     }
     if args.first().is_some_and(|arg| arg == "outline") {
         return replay_outline();

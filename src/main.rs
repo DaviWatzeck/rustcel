@@ -18,6 +18,7 @@ mod goal_seek_ui;
 mod grid_style;
 mod names_ui;
 mod page_break_ui;
+mod print_titles_ui;
 #[cfg(all(test, windows))]
 mod responsiveness_bench;
 mod save_dialog;
@@ -62,7 +63,7 @@ use rustcel::{
         self, BlockEdit, Book, ClipboardBlock, ColumnEdit, ConditionalEdit, CreateTableEdit,
         DefinedNameEdit, Dimension, DimensionEdit, FileRevision, FillDirection, Filter, FilterEdit,
         FilterTarget, FilterUpdate, GridRange, ListValidationEdit, MergeAction, MergeEdit,
-        MergeOutcome, PageBreakAction, PageBreakEdit, PrintAreaEdit, RowEdit, RowVisibilityEdit,
+        MergeOutcome, PageBreakAction, PageBreakEdit, PrintRangesEdit, RowEdit, RowVisibilityEdit,
         Scope, SearchAddress, SearchEdit, SheetPosition, SortAppearance, SortEdit, SortLevel,
         SortTarget, StyleEdit, TabAction, TabEdit, TextColumnsPlan, TotalFunction, TotalsEdit,
         TotalsInfo, ValidationConfirmation, ValueEntry,
@@ -297,7 +298,7 @@ enum SheetEdit {
     RowVisibility(RowVisibilityEdit),
     Dimension(DimensionEdit),
     Outline(book::OutlineEdit),
-    PrintArea(PrintAreaEdit),
+    PrintRanges(PrintRangesEdit),
     PageBreaks(PageBreakEdit),
     Names(DefinedNameEdit),
     Watches(book::WatchEdit),
@@ -331,7 +332,7 @@ impl SheetEdit {
             Self::Dimension(edit) => edit.swap(book),
             Self::Outline(edit) => edit.swap(book),
             Self::Subtotals(edit) => edit.swap(book),
-            Self::PrintArea(edit) => edit.swap(book),
+            Self::PrintRanges(edit) => edit.swap(book),
             Self::PageBreaks(edit) => edit.swap(book),
             Self::Names(edit) => {
                 edit.swap(book);
@@ -794,6 +795,7 @@ struct App {
     table_dialog: Option<TableDialog>,
     totals_dialog: Option<TotalsDialog>,
     subtotal_dialog: Option<subtotal_ui::Dialog>,
+    print_titles: Option<print_titles_ui::Dialog>,
     tab_dialog: Option<TabDialog>,
     tab_drag: Option<u32>,
     tab_divider_drag: Option<(f32, f32)>,
@@ -966,6 +968,7 @@ impl App {
             table_dialog: None,
             totals_dialog: None,
             subtotal_dialog: None,
+            print_titles: None,
             tab_dialog: None,
             tab_drag: None,
             tab_divider_drag: None,
@@ -2218,6 +2221,7 @@ impl App {
         self.table_dialog = None;
         self.totals_dialog = None;
         self.subtotal_dialog = None;
+        self.print_titles = None;
         self.tab_dialog = None;
         self.tab_drag = None;
         self.tab_divider_drag = None;
@@ -3217,7 +3221,7 @@ impl App {
         }
         match book.edit_print_area(self.sheet, area) {
             Ok(Some(edit)) => {
-                self.history.record(Some(SheetEdit::PrintArea(edit)));
+                self.history.record(Some(SheetEdit::PrintRanges(edit)));
                 self.status = if area.is_some() {
                     "Área de impressão definida."
                 } else {
@@ -3227,6 +3231,40 @@ impl App {
             }
             Ok(None) => {}
             Err(error) => self.status = error,
+        }
+    }
+
+    fn open_print_titles(&mut self) {
+        let Some(book) = &self.model else { return };
+        self.print_titles = Some(print_titles_ui::Dialog::new(
+            self.sheet,
+            book.print_title_references(self.sheet),
+        ));
+    }
+
+    fn show_print_titles(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.print_titles else {
+            return;
+        };
+        if dialog.picking() || self.pending_transition.is_some() {
+            return;
+        }
+        match dialog.show(ctx) {
+            Some(print_titles_ui::Action::Apply) => {
+                let Some(book) = &mut self.model else { return };
+                match book.edit_print_titles(dialog.sheet, &dialog.rows, &dialog.columns) {
+                    Ok(edit) => {
+                        if let Some(edit) = edit {
+                            self.history.record(Some(SheetEdit::PrintRanges(edit)));
+                            self.status = "Títulos de impressão atualizados.".into();
+                        }
+                        self.print_titles = None;
+                    }
+                    Err(error) => dialog.error = Some(error),
+                }
+            }
+            Some(print_titles_ui::Action::Cancel) => self.print_titles = None,
+            None => {}
         }
     }
 
@@ -6859,7 +6897,11 @@ impl App {
                 }));
             }
         }
-        let ready = self.task.is_none() && self.model.is_some();
+        let picking_print_titles = self
+            .print_titles
+            .as_ref()
+            .is_some_and(|dialog| dialog.picking());
+        let ready = self.task.is_none() && self.model.is_some() && !picking_print_titles;
         let editable = ready && self.limitations.is_empty();
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close
@@ -6900,6 +6942,7 @@ impl App {
             && self.table_dialog.is_none()
             && self.totals_dialog.is_none()
             && self.subtotal_dialog.is_none()
+            && self.print_titles.is_none()
             && self.tab_dialog.is_none()
             && self.structure_dialog.is_none()
             && self.pending_transition.is_none()
@@ -7433,6 +7476,13 @@ impl App {
             self.formula_drag = None;
         }
 
+        if picking_print_titles && self.pending_transition.is_none() {
+            let selection = self.selection();
+            self.print_titles
+                .as_mut()
+                .unwrap()
+                .show_picker(ctx, selection);
+        }
         let editing = self.cell_editor.is_some();
         let pointing = self.pending_transition.is_none()
             && self.formula_names.is_none()
@@ -7516,7 +7566,9 @@ impl App {
             .show(ctx, |ui| {
                 if self.model.is_some() {
                     let capture = busy_view::Capture::begin(ui);
-                    self.show_sheet_tabs(ui, ctx, editable, editing, pointing);
+                    ui.add_enabled_ui(!picking_print_titles, |ui| {
+                        self.show_sheet_tabs(ui, ctx, editable, editing, pointing);
+                    });
                     capture.finish(ui, &mut self.last_tabs);
                 } else {
                     self.last_tabs.paint(ui, true);
@@ -8524,6 +8576,9 @@ impl App {
         self.show_table_dialog(ctx);
         self.show_totals_dialog(ctx);
         self.show_subtotal_dialog(ctx);
+        if !picking_print_titles {
+            self.show_print_titles(ctx);
+        }
         self.show_structure_dialog(ctx);
         self.show_merge_confirmation(ctx);
 
@@ -9513,6 +9568,55 @@ mod tests {
         app.history(&ctx, false);
         finish_job(&mut app, &ctx);
         assert_eq!(current(&app).as_deref(), Some("$B$2:$D$4"));
+    }
+
+    #[test]
+    fn print_titles_ribbon_picks_from_the_grid_and_commits_one_history_edit() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Pagina;
+        let click = |app: &mut App, label: &str| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        let titles = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .print_title_references(0)
+                .unwrap()
+        };
+        click(&mut app, "Imprimir Títulos");
+        click(&mut app, "Selecionar linhas");
+        click(&mut app, "3");
+        click(&mut app, "Confirmar seleção");
+        assert_eq!(app.print_titles.as_ref().unwrap().rows, "$3:$3");
+        click(&mut app, "Selecionar colunas");
+        click(&mut app, "D");
+        click(&mut app, "Voltar");
+        assert!(app.print_titles.as_ref().unwrap().columns.is_empty());
+        assert_eq!(app.sheet, 0);
+        assert_eq!(titles(&app), ["", ""]);
+        app.print_titles.as_mut().unwrap().columns = "A,C".into();
+        click(&mut app, "OK");
+        assert!(app.print_titles.as_ref().unwrap().error.is_some());
+        assert_eq!(titles(&app), ["", ""]);
+        click(&mut app, "Selecionar colunas");
+        click(&mut app, "B");
+        click(&mut app, "Confirmar seleção");
+        assert_eq!(app.print_titles.as_ref().unwrap().columns, "$B:$B");
+        click(&mut app, "OK");
+        assert!(app.print_titles.is_none());
+        assert_eq!(titles(&app), ["$3:$3", "$B:$B"]);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(titles(&app), ["", ""]);
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(titles(&app), ["$3:$3", "$B:$B"]);
     }
 
     #[test]

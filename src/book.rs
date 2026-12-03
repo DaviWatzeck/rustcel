@@ -164,12 +164,12 @@ pub struct Book {
     tab_strip_view: TabStripView,
 }
 
-pub struct PrintAreaEdit {
+pub struct PrintRangesEdit {
     sheet: u32,
     other: PrintRanges,
 }
 
-impl PrintAreaEdit {
+impl PrintRangesEdit {
     pub fn swap(&mut self, book: &mut Book) -> Result<()> {
         book.workbook.worksheet(self.sheet)?;
         let layout = book.print_layouts.entry(self.sheet).or_default();
@@ -482,12 +482,18 @@ impl Book {
         self.print_layouts.get(&sheet)?.ranges.area_reference()
     }
 
+    pub fn print_title_references(&self, sheet: u32) -> Option<[String; 2]> {
+        self.print_layouts.get(&sheet).map_or_else(
+            || Some(Default::default()),
+            |layout| layout.ranges.title_references(),
+        )
+    }
+
     pub fn edit_print_area(
         &mut self,
         sheet: u32,
         selection: Option<GridRange>,
-    ) -> Result<Option<PrintAreaEdit>> {
-        self.workbook.worksheet(sheet)?;
+    ) -> Result<Option<PrintRangesEdit>> {
         if selection.is_some_and(|range| {
             range.top < 1
                 || range.bottom < range.top
@@ -498,15 +504,33 @@ impl Book {
         }) {
             return Err("A área de impressão está fora da planilha.".into());
         }
+        self.edit_print_ranges(sheet, |ranges| Ok(ranges.replace_area(selection)))
+    }
+
+    pub fn edit_print_titles(
+        &mut self,
+        sheet: u32,
+        rows: &str,
+        columns: &str,
+    ) -> Result<Option<PrintRangesEdit>> {
+        self.edit_print_ranges(sheet, |ranges| ranges.replace_titles(rows, columns))
+    }
+
+    fn edit_print_ranges(
+        &mut self,
+        sheet: u32,
+        update: impl FnOnce(&mut PrintRanges) -> Result<bool>,
+    ) -> Result<Option<PrintRangesEdit>> {
+        self.workbook.worksheet(sheet)?;
         let mut ranges = self
             .print_layouts
             .get(&sheet)
             .map(|layout| layout.ranges.clone())
             .unwrap_or_default();
-        if !ranges.replace_area(selection) {
+        if !update(&mut ranges)? {
             return Ok(None);
         }
-        let mut edit = PrintAreaEdit {
+        let mut edit = PrintRangesEdit {
             sheet,
             other: ranges,
         };
@@ -5148,6 +5172,63 @@ mod tests {
         assert_eq!(opened.print_area_reference(1).as_deref(), Some("$B$2:$D$4"));
         assert_eq!(opened.print_settings(1), Some((true, true)));
         assert_eq!(opened.print_area_reference(0), None);
+    }
+
+    #[test]
+    fn print_titles_roundtrip_for_one_sheet_and_preserve_the_area_and_breaks() {
+        let mut book = blank();
+        let sheet = 1;
+        book.add_sheet("Janeiro, d'abril").unwrap();
+        let area = GridRange::between((2, 2), (10, 5));
+        book.edit_print_area(sheet, Some(area)).unwrap();
+        book.edit_page_breaks(sheet, area, PageBreakAction::Insert)
+            .unwrap();
+        let mut edit = book
+            .edit_print_titles(sheet, "C4:D2", "c : a")
+            .unwrap()
+            .unwrap();
+        let expected = ["$2:$4".to_owned(), "$A:$C".to_owned()];
+        assert_eq!(book.print_title_references(sheet), Some(expected.clone()));
+        assert!(
+            book.edit_print_titles(sheet, "$2:$4", "$A:$C")
+                .unwrap()
+                .is_none()
+        );
+        assert!(book.edit_print_titles(sheet, "8", "A,XFD").is_err());
+        assert!(book.edit_print_titles(sheet, "0:1", "B").is_err());
+        assert_eq!(book.print_title_references(sheet), Some(expected.clone()));
+        edit.swap(&mut book).unwrap();
+        assert_eq!(book.print_title_references(sheet), Some(Default::default()));
+        edit.swap(&mut book).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("titulos.xlsx");
+        save(&book, &path).unwrap();
+        let (mut opened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(opened.print_title_references(0), Some(Default::default()));
+        assert_eq!(opened.print_title_references(sheet), Some(expected.clone()));
+        assert_eq!(
+            opened.print_area_reference(sheet).as_deref(),
+            Some("$B$2:$E$10")
+        );
+        assert_eq!(opened.page_breaks(sheet), book.page_breaks(sheet));
+        let mut clear = opened.edit_print_titles(sheet, "", "xFd").unwrap().unwrap();
+        assert_eq!(
+            opened.print_title_references(sheet),
+            Some(["".into(), "$XFD:$XFD".into()])
+        );
+        clear.swap(&mut opened).unwrap();
+        assert_eq!(opened.print_title_references(sheet), Some(expected));
+        opened.edit_print_titles(sheet, "", "").unwrap().unwrap();
+        save(&opened, &path).unwrap();
+        let (reopened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(
+            reopened.print_title_references(sheet),
+            Some(Default::default())
+        );
+        assert_eq!(reopened.print_settings(sheet), Some((true, false)));
     }
 
     #[test]

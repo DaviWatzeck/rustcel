@@ -3513,7 +3513,7 @@ impl App {
     }
 
     fn show_page_commands(&mut self, ui: &mut egui::Ui, editable: bool) {
-        ribbon_group(ui, "Configuração da página", 292., Some(246.), |ui| {
+        ribbon_group(ui, "Configuração da página", 414., Some(399.), |ui| {
             ribbon_menu(ui, true, Icon::Borders, "Área de impressão", |ui| {
                 ui.set_max_width(330.);
                 let area = self
@@ -3564,6 +3564,9 @@ impl App {
                     }
                 }
             });
+            if ribbon_tile(ui, editable, Icon::Grid, "Imprimir Títulos", ACCENT).clicked() {
+                self.open_print_titles();
+            }
             ribbon_menu(ui, true, Icon::Print, "Impressão salva", |ui| {
                 let print = self
                     .model
