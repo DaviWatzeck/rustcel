@@ -13,15 +13,15 @@ pub(super) fn read(xml: &str) -> Result<WatchCells> {
     let mut inside = false;
     loop {
         match reader.read_event().map_err(|error| error.to_string())? {
-            Event::Start(tag) if tag.local_name().as_ref() == b"cellWatches" => inside = true,
+            Event::Start(tag) if tag.local_name().as_ref() == "cellWatches" => inside = true,
             Event::Empty(tag) | Event::Start(tag)
-                if inside && tag.local_name().as_ref() == b"cellWatch" =>
+                if inside && tag.local_name().as_ref() == "cellWatch" =>
             {
                 let address = attr(&tag, "r")?.ok_or("Inspeção sem referência.")?;
                 let cell = coordinate(&address).ok_or("Referência de inspeção inválida.")?;
                 cells.insert(cell);
             }
-            Event::End(tag) if tag.local_name().as_ref() == b"cellWatches" => break,
+            Event::End(tag) if tag.local_name().as_ref() == "cellWatches" => break,
             Event::Eof => break,
             _ => {}
         }
