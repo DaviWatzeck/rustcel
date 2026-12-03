@@ -5,8 +5,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+$env:CARGO_TARGET_DIR = Join-Path (Split-Path -Parent $Report) 'rustcel-comparison-target'
 
-function Build-Test([string]$Root) {
+function Build-Test([string]$Root, [string]$Version) {
     Push-Location -LiteralPath $Root
     try {
         $compilerOutput = cargo +1.100.0 test --release --locked --bin RUSTCEL --no-run --message-format=json
@@ -20,7 +21,9 @@ function Build-Test([string]$Root) {
             $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'RUSTCEL' -and $_.profile.test -and $_.executable
         } | Select-Object -Last 1
         if (!$test) { throw 'Executável de medição ausente.' }
-        return $test.executable
+        $binary = "$Report.$Version.exe"
+        Copy-Item -LiteralPath $test.executable -Destination $binary
+        return $binary
     } finally {
         Pop-Location
     }
@@ -33,7 +36,7 @@ $baselineMain = (Resolve-Path -LiteralPath (Join-Path $Baseline 'src/main.rs')).
 $baselineText = [IO.File]::ReadAllText($baselineMain)
 $baselineText = $baselineText.Replace('#![windows_subsystem = "windows"]', '#![cfg_attr(not(test), windows_subsystem = "windows")]')
 [IO.File]::WriteAllText($baselineMain, $baselineText + "`n#[cfg(all(test, windows))]`nmod responsiveness_bench;`n")
-$binaries = @{baseline = (Build-Test $Baseline); candidate = (Build-Test $Candidate)}
+$binaries = @{baseline = (Build-Test $Baseline 'baseline'); candidate = (Build-Test $Candidate 'candidate')}
 
 function Measure-Version([string]$Version, [int]$Rows) {
     $env:RUSTCEL_BENCH_VISIBLE_ROWS = [string]$Rows

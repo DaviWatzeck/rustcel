@@ -277,6 +277,7 @@ enum CompiledCriterion {
     Values {
         allowed: HashSet<String>,
         dates: HashSet<DateGroup>,
+        common_strings: Vec<Option<bool>>,
         matched_strings: HashMap<i32, bool>,
     },
     Comparison(FilterCondition),
@@ -827,6 +828,7 @@ impl Book {
                             .map(|value| value.to_lowercase())
                             .collect(),
                         dates: selection.dates.iter().copied().collect(),
+                        common_strings: Vec::new(),
                         matched_strings: HashMap::new(),
                     },
                     Criterion::Comparison(condition) => CompiledCriterion::Comparison(*condition),
@@ -919,10 +921,18 @@ impl Book {
         styles: &[bool],
     ) -> bool {
         rules.iter_mut().all(|(column, criterion)| match criterion {
-            CompiledCriterion::Values { allowed, dates, matched_strings } => {
+            CompiledCriterion::Values { allowed, dates, common_strings, matched_strings } => {
                 if let Some((id, label)) = self.shared_filter_label(sheet, row, *column) {
                     if allowed.is_empty() {
                         return false;
+                    }
+                    let index = id as usize;
+                    if index < FILTER_TEXT_CACHE_LIMIT {
+                        if index >= common_strings.len() {
+                            common_strings.resize((index + 1).next_power_of_two(), None);
+                        }
+                        return *common_strings[index]
+                            .get_or_insert_with(|| allowed.contains(&label.to_lowercase()));
                     }
                     if let Some(&matched) = matched_strings.get(&id) {
                         return matched;
