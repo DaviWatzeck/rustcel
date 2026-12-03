@@ -220,23 +220,6 @@ fn tab_color_menu(
     request
 }
 
-pub(super) fn show_workbook_opening(
-    ui: &mut egui::Ui,
-    filename: &str,
-    progress: rustcel::book::OpenProgress,
-    elapsed_seconds: u64,
-) {
-    show_workbook_progress(
-        ui,
-        "Abrindo pasta de trabalho",
-        filename,
-        progress.stage,
-        &format!("{}%", progress.percent),
-        f32::from(progress.percent.min(100)) / 100.,
-        elapsed_seconds,
-    );
-}
-
 pub(super) fn show_workbook_saving(
     ui: &mut egui::Ui,
     filename: &str,

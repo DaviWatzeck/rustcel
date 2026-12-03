@@ -1165,13 +1165,13 @@ impl App {
         });
     }
 
-    fn receive(&mut self, ctx: &egui::Context) {
+    fn receive(&mut self, ctx: &egui::Context) -> bool {
         let Some(task) = &self.task else {
-            return;
+            return false;
         };
         let result = match task.try_recv() {
             Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => {
                 Finished::Error("A operação foi interrompida.".into())
             }
@@ -1182,6 +1182,7 @@ impl App {
         self.text_file_progress = None;
         self.saving_workbook = None;
         self.selection_summary = None;
+        let opened_workbook = matches!(result, Finished::Opened(..));
         match result {
             Finished::Opened(model, path, limits, revision) => {
                 let title = path
@@ -2278,6 +2279,7 @@ impl App {
                 };
             }
         }
+        opened_workbook
     }
 
     fn load(&mut self, model: Book, title: String) {
@@ -7834,20 +7836,6 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::WHITE))
             .show(ctx, |ui| {
-                if let Some(opening) = &self.opening_workbook {
-                    let progress = *opening
-                        .progress
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    workspace_ui::show_workbook_opening(
-                        ui,
-                        &opening.filename,
-                        progress,
-                        opening.started.elapsed().as_secs(),
-                    );
-                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
-                    return;
-                }
                 if let Some(saving) = &self.saving_workbook {
                     let progress = *saving
                         .progress
@@ -9155,10 +9143,10 @@ fn main() -> eframe::Result {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280., 760.])
+            .with_inner_size(startup::SPLASH_SIZE)
             .with_icon(application_icon().clone())
             .with_decorations(!workspace_ui::CUSTOM_WINDOW_CHROME)
-            .with_min_inner_size([620., 460.]),
+            .with_resizable(false),
         #[cfg(windows)]
         window_builder: Some(Box::new(fit_initial_window)),
         ..Default::default()
@@ -16632,47 +16620,6 @@ mod tests {
         assert!(app.history.is_dirty());
         assert_eq!(app.input, "Conferência");
         assert_eq!(app.status, "Falha de escrita.");
-    }
-
-    #[test]
-    fn opening_workbook_shows_live_progress_and_keeps_previous_book_on_failure() {
-        let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, None, None);
-        let (sender, receiver) = mpsc::channel();
-        app.task = Some(receiver);
-        let progress = Arc::new(Mutex::new(book::OpenProgress {
-            percent: 62,
-            stage: "Lendo os dados das planilhas",
-        }));
-        app.opening_workbook = Some(WorkbookProgress {
-            filename: "Registros.xlsx".into(),
-            progress: progress.clone(),
-            started: Instant::now(),
-        });
-        frame(&mut app, &ctx, vec![]);
-        let output = frame(&mut app, &ctx, vec![]);
-        for text in [
-            "Abrindo pasta de trabalho",
-            "Registros.xlsx",
-            "62%",
-            "Lendo os dados das planilhas",
-        ] {
-            assert!(visible_label(&output, text).is_some(), "{text}");
-        }
-        *progress.lock().unwrap() = book::OpenProgress {
-            percent: 97,
-            stage: "Calculando as fórmulas",
-        };
-        let output = frame(&mut app, &ctx, vec![]);
-        assert!(visible_label(&output, "97%").is_some());
-        sender
-            .send(Finished::Error("Arquivo inválido.".into()))
-            .unwrap();
-        let output = frame(&mut app, &ctx, vec![]);
-        assert!(app.opening_workbook.is_none());
-        assert!(app.model.is_some());
-        assert!(app.status.contains("Arquivo inválido."));
-        assert!(visible_label(&output, &app.status).is_some());
     }
 
     #[test]
