@@ -1,8 +1,8 @@
 use super::{
-    BlockEdit, Book, GridRange, Result, RowDataEdit, RowEdit, address, sheet_rows,
+    BlockEdit, Book, GridRange, Result, RowDataEdit, RowEdit, WholeRowsEdit, address, sheet_rows,
     sort::current_region,
 };
-use crate::formula_rows::{GridTransform, LAST_ROW};
+use crate::formula_rows::{DeletedRows, GridTransform, LAST_ROW, SummaryReferences};
 use ironcalc::base::{
     cell::CellValue,
     expressions::utils::number_to_column,
@@ -87,6 +87,7 @@ pub struct SubtotalOptions {
 }
 
 pub(super) struct SummaryRowsEdit {
+    discarded: Option<WholeRowsEdit>,
     moved: Vec<(i32, i32)>,
     inserted: Vec<i32>,
 }
@@ -100,7 +101,13 @@ impl SummaryRowsEdit {
             for &(before, after) in &self.moved {
                 data.move_row(after, before);
             }
+            if let Some(discarded) = &mut self.discarded {
+                discarded.swap(data, true);
+            }
         } else {
+            if let Some(discarded) = &mut self.discarded {
+                discarded.swap(data, false);
+            }
             for &(before, after) in self.moved.iter().rev() {
                 data.move_row(before, after);
             }
@@ -136,7 +143,6 @@ enum SubtotalChange {
 }
 
 struct SubtotalRowsEdit {
-    previous: Option<Box<RowEdit>>,
     rows: RowEdit,
     summaries: Vec<ResultRow>,
     columns: Vec<(i32, String)>,
@@ -165,26 +171,6 @@ impl SubtotalEdit {
 
 impl SubtotalRowsEdit {
     fn swap(&mut self, book: &mut Book, sheet: u32) -> Result<()> {
-        if self.previous.is_none() {
-            return self.swap_insertion(book, sheet);
-        }
-        if self.rows.applied {
-            self.swap_insertion(book, sheet)?;
-            if let Err(error) = self.previous.as_mut().unwrap().swap(book) {
-                self.swap_insertion(book, sheet)?;
-                return Err(error);
-            }
-        } else {
-            self.previous.as_mut().unwrap().swap(book)?;
-            if let Err(error) = self.swap_insertion(book, sheet) {
-                self.previous.as_mut().unwrap().swap(book)?;
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-
-    fn swap_insertion(&mut self, book: &mut Book, sheet: u32) -> Result<()> {
         let undo = self.rows.applied;
         self.rows.swap(book)?;
         if !undo && let Err(error) = self.write_summaries(book, sheet) {
@@ -289,13 +275,18 @@ impl Book {
         if !self.formula_values_current {
             self.evaluate();
         }
-        let mut edit = prepare(self, sheet, options)?;
+        let mut edit = prepare(self, sheet, options, None)?;
         edit.swap(self)?;
         Ok(edit)
     }
 }
 
-fn prepare(book: &Book, sheet: u32, options: SubtotalOptions) -> Result<SubtotalEdit> {
+fn prepare(
+    book: &Book,
+    sheet: u32,
+    options: SubtotalOptions,
+    removal: Option<&removal::Removal>,
+) -> Result<SubtotalEdit> {
     let SubtotalOptions {
         area,
         group_by,
@@ -323,7 +314,41 @@ fn prepare(book: &Book, sheet: u32, options: SubtotalOptions) -> Result<Subtotal
         );
     }
 
-    let mut summaries = find_summaries(book, sheet, area.top + 1..=area.bottom, &group_columns)?;
+    let mask = removal.map(removal::Removal::row_mask);
+    let offsets: Vec<_> = mask
+        .iter()
+        .flatten()
+        .scan(0, |count, &removed| {
+            *count += i32::from(removed);
+            Some(*count)
+        })
+        .collect();
+    let deleted = mask.as_ref().map(|removed| {
+        DeletedRows::new(
+            sheet,
+            removed,
+            &offsets,
+            *offsets.last().expect("subtotals to replace"),
+        )
+    });
+    let compact = deleted.as_ref().map(GridTransform::Delete);
+    let compact_row = |row| {
+        compact
+            .as_ref()
+            .map_or(Some(row), |edit| edit.map_index(row))
+    };
+    let mut summaries = if let Some(removal) = removal {
+        let mut summaries = find_summaries(book, sheet, removal.detail_rows(), &group_columns)?;
+        for summary in &mut summaries {
+            summary.detail_first =
+                compact_row(summary.detail_first).ok_or("Início de grupo inválido.")?;
+            summary.detail_last =
+                compact_row(summary.detail_last).ok_or("Fim de grupo inválido.")?;
+        }
+        summaries
+    } else {
+        find_summaries(book, sheet, area.top + 1..=area.bottom, &group_columns)?
+    };
     let original_position = |summary: &Summary| {
         if summary_below {
             summary.detail_last + 1
@@ -346,56 +371,79 @@ fn prepare(book: &Book, sheet: u32, options: SubtotalOptions) -> Result<Subtotal
         return Err("Os subtotais ultrapassariam a última linha da planilha.".into());
     }
     let positions: Vec<_> = summaries.iter().map(original_position).collect();
-    let first = positions[0];
+    let first = removal.map_or(positions[0], |_| area.top + 1);
     let worksheet = sheet_rows::validate_rows(book, sheet, first, first, true)?;
+    let original_bottom = removal.map_or(area.bottom, |removal| removal.last_row());
     if worksheet.merged_cells.iter().any(|merged| {
         merged.intersects(
             area.top,
             area.left,
             area.right - area.left + 1,
-            area.bottom - area.top + 1,
+            original_bottom - area.top + 1,
         )
     }) {
         return Err("Desfaça as mesclagens dentro da lista antes de inserir subtotais.".into());
     }
-    let existing_outline = &worksheet.outline;
+    let retained_outline = removal.map(|removal| removal.retained_outline(&worksheet.outline));
+    let existing_outline = retained_outline.as_ref().unwrap_or(&worksheet.outline);
     if !existing_outline.rows.groups().is_empty() && existing_outline.summary_below != summary_below
     {
         return Err(
             "Use a mesma posição de resumo dos grupos de linhas existentes nesta aba.".into(),
         );
     }
-    let transform = GridTransform::InsertAt {
+    let insert = GridTransform::InsertAt {
         sheet,
         positions: &positions,
     };
-    let relocate = |row| {
-        transform
-            .map_index(row)
+    let (references, collapsed) = removal
+        .zip(compact.as_ref())
+        .map(|(removal, compact)| {
+            removal.match_replacements(compact, &summaries, &positions, &columns)
+        })
+        .unwrap_or_else(|| (SummaryReferences::new(), Vec::new()));
+    let transform = if let Some(deleted) = &deleted {
+        GridTransform::ReplaceSummaryRows {
+            deleted,
+            positions: &positions,
+            summaries: &references,
+        }
+    } else {
+        GridTransform::InsertAt {
+            sheet,
+            positions: &positions,
+        }
+    };
+    let relocate = |edit: &GridTransform<'_>, row| {
+        edit.map_index(row)
             .ok_or_else(|| "Os subtotais deslocariam dados para além da última linha.".to_owned())
     };
     let moved = worksheet
         .sheet_data
         .row_indices()
-        .skip_while(|&row| row < first)
-        .map(|row| Ok((row, relocate(row)?)))
+        .filter_map(compact_row)
+        .skip_while(|&row| row < positions[0])
+        .map(|row| Ok((row, relocate(&insert, row)?)))
         .collect::<Result<_>>()?;
     for &(row, _) in worksheet.links.keys() {
-        relocate(row)?;
+        relocate(&transform, row)?;
     }
     for group in existing_outline.rows.groups() {
-        relocate(group.last)?;
+        relocate(&transform, group.last)?;
         let summary = group.summary(existing_outline.summary_below);
         if (1..=LAST_ROW).contains(&summary) {
-            relocate(summary)?;
+            if compact_row(summary).is_some() {
+                relocate(&transform, summary)?;
+            }
         }
     }
     let rows = worksheet
         .rows
         .iter()
+        .filter(|row| compact_row(row.r).is_some())
         .map(|row| {
             let mut copied = row.clone();
-            copied.r = relocate(row.r)?;
+            copied.r = relocate(&transform, row.r)?;
             Ok(copied)
         })
         .collect::<Result<_>>()?;
@@ -404,22 +452,34 @@ fn prepare(book: &Book, sheet: u32, options: SubtotalOptions) -> Result<Subtotal
         .get(&sheet)
         .map(|filter| -> Result<_> {
             let mut moved = filter.clone();
-            moved.set_rows(relocate(filter.top)?, relocate(filter.bottom)?);
+            let Some(top) = compact_row(filter.top) else {
+                return Ok(None);
+            };
+            let bottom = if let Some(compact) = &compact {
+                compact
+                    .map_physical_range(filter.top, filter.bottom)
+                    .map_or(top, |(_, bottom)| bottom)
+            } else {
+                filter.bottom
+            };
+            moved.set_rows(relocate(&insert, top)?, relocate(&insert, bottom)?);
             Ok(Some(moved))
         })
         .transpose()?;
     let mut ranges = book.remapped_cell_ranges(sheet, &transform)?;
-    let mut outline = ranges
-        .outline
-        .take()
-        .unwrap_or_else(|| existing_outline.clone());
+    let mut outline = if removal.is_some() {
+        super::outline::remap_outline(existing_outline, &transform)
+    } else {
+        ranges.outline.take()
+    }
+    .unwrap_or_else(|| existing_outline.clone());
     let mut groups = outline.rows.groups().to_vec();
     let mut inserted = Vec::with_capacity(summaries.len());
     let mut result_rows = Vec::with_capacity(summaries.len());
     for (index, summary) in summaries.into_iter().enumerate() {
         let row = positions[index] + index as i32;
-        let detail_first = relocate(summary.detail_first)?;
-        let detail_last = relocate(summary.detail_last)?;
+        let detail_first = relocate(&insert, summary.detail_first)?;
+        let detail_last = relocate(&insert, summary.detail_last)?;
         let (first, last) = if summary_below {
             (detail_first, row - 1)
         } else {
@@ -429,7 +489,7 @@ fn prepare(book: &Book, sheet: u32, options: SubtotalOptions) -> Result<Subtotal
             first,
             last,
             depth: summary.depth + 1,
-            collapsed: false,
+            collapsed: collapsed.get(index).copied().unwrap_or(false),
         });
         inserted.push(row);
         result_rows.push(ResultRow {
@@ -445,14 +505,35 @@ fn prepare(book: &Book, sheet: u32, options: SubtotalOptions) -> Result<Subtotal
     outline.show_symbols = true;
     ranges.outline = Some(outline);
 
+    let frozen = worksheet.frozen_rows;
+    let frozen = if let Some(compact) = &compact
+        && frozen > 0
+    {
+        compact
+            .map_physical_range(1, frozen)
+            .map_or(0, |(_, last)| last)
+    } else {
+        frozen
+    };
     let rows = RowEdit {
         sheet: sheet as usize,
-        frozen_rows: if worksheet.frozen_rows == 0 {
+        frozen_rows: if frozen == 0 {
             0
         } else {
-            relocate(worksheet.frozen_rows)?.min(LAST_ROW - 1)
+            relocate(&insert, frozen)?.min(LAST_ROW - 1)
         },
-        data: RowDataEdit::SummaryRows(SummaryRowsEdit { moved, inserted }),
+        data: RowDataEdit::SummaryRows(SummaryRowsEdit {
+            discarded: mask.as_ref().map(|removed| {
+                WholeRowsEdit::new(
+                    &worksheet.sheet_data,
+                    removed,
+                    &offsets,
+                    *offsets.last().unwrap(),
+                )
+            }),
+            moved,
+            inserted,
+        }),
         rows,
         tables: Vec::new(),
         cell_ranges: ranges,
@@ -471,7 +552,6 @@ fn prepare(book: &Book, sheet: u32, options: SubtotalOptions) -> Result<Subtotal
         sheet,
         count: result_rows.len() - 1,
         change: SubtotalChange::Rows(Box::new(SubtotalRowsEdit {
-            previous: None,
             rows,
             summaries: result_rows,
             columns: columns
@@ -554,6 +634,125 @@ mod tests {
 
     fn value(book: &Book, row: i32, column: i32) -> CellValue {
         book.get_cell_value_by_index(0, row, column).unwrap()
+    }
+
+    #[test]
+    fn moved_subtotals_retarget_formulas_and_names_through_xlsx_and_history() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Grupo\tValor\nA\t10\nA\t20\nB\t90")
+            .unwrap();
+        book.insert_subtotals(
+            0,
+            SubtotalOptions {
+                area: GridRange::between((1, 1), (4, 2)),
+                group_by: 1,
+                subgroup_by: None,
+                columns: vec![2],
+                function: SubtotalFunction::Sum,
+                summary_below: true,
+            },
+        )
+        .unwrap();
+        book.update_cell_with_formula(0, 2, 4, "=B4+B7".into())
+            .unwrap();
+        book.add_sheet("Resumo").unwrap();
+        book.new_defined_name("TotalDaLista", None, "Planilha1!$B$7")
+            .unwrap();
+        book.update_cell_with_formula(1, 1, 1, "=Planilha1!$B$7".into())
+            .unwrap();
+        book.update_cell_with_formula(1, 1, 2, "=TotalDaLista".into())
+            .unwrap();
+        book.update_cell_with_formula(1, 1, 3, "=SUM(Planilha1!$A$4:$B$4)".into())
+            .unwrap();
+        let group = book.workbook.worksheets[0]
+            .outline
+            .rows
+            .group_near(5, 2, true)
+            .unwrap();
+        book.edit_outline(0, OutlineAxis::Rows, OutlineAction::Toggle(group))
+            .unwrap();
+        book.evaluate();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("subtotais-movidos.xlsx");
+        save(&book, &path).unwrap();
+        let (mut book, limitations) = open(&path).unwrap();
+        assert!(limitations.is_empty());
+        let mut options = book.existing_subtotals(0, (4, 2)).unwrap().unwrap();
+        options.function = SubtotalFunction::Average;
+        options.summary_below = false;
+        let mut edit = book.replace_subtotals(0, (4, 2), options).unwrap();
+        assert_eq!(
+            book.get_cell_formula(0, 4, 4).unwrap().as_deref(),
+            Some("=B3+B2")
+        );
+        assert_eq!(value(&book, 4, 4), CellValue::Number(55.));
+        assert!(book.workbook.worksheets[0].outline.rows.hides(7));
+        assert_eq!(
+            book.get_cell_formula(1, 1, 1).unwrap().as_deref(),
+            Some("=Planilha1!$B$2")
+        );
+        assert_eq!(book.get_formatted_cell_value(1, 1, 2).unwrap(), "40");
+        assert_eq!(book.get_formatted_cell_value(1, 1, 3).unwrap(), "15");
+        edit.swap(&mut book).unwrap();
+        assert_eq!(book.get_formatted_cell_value(1, 1, 2).unwrap(), "120");
+        assert_eq!(
+            book.get_cell_formula(0, 2, 4).unwrap().as_deref(),
+            Some("=B4+B7")
+        );
+        assert!(book.workbook.worksheets[0].outline.rows.hides(5));
+        edit.swap(&mut book).unwrap();
+        save(&book, &path).unwrap();
+        let (reopened, limitations) = open(&path).unwrap();
+        assert!(limitations.is_empty());
+        assert_eq!(
+            reopened.get_cell_formula(1, 1, 1).unwrap().as_deref(),
+            Some("=Planilha1!$B$2")
+        );
+        assert_eq!(reopened.get_formatted_cell_value(1, 1, 2).unwrap(), "40");
+        assert_eq!(reopened.get_formatted_cell_value(1, 1, 3).unwrap(), "15");
+    }
+
+    #[test]
+    fn replacement_keeps_the_grand_total_and_breaks_only_discarded_group_references() {
+        let mut book = blank();
+        book.paste_text(
+            0,
+            (1, 1),
+            "Grupo\tProduto\tValor\nA\tP\t10\nA\tP\t20\nB\tP\t90",
+        )
+        .unwrap();
+        book.insert_subtotals(
+            0,
+            SubtotalOptions {
+                area: GridRange::between((1, 1), (4, 3)),
+                group_by: 1,
+                subgroup_by: None,
+                columns: vec![3],
+                function: SubtotalFunction::Sum,
+                summary_below: true,
+            },
+        )
+        .unwrap();
+        for (col, formula) in [(5, "=C7"), (6, "=C4"), (7, "=A7")] {
+            book.update_cell_with_formula(0, 1, col, formula.into())
+                .unwrap();
+        }
+        let mut options = book.existing_subtotals(0, (1, 1)).unwrap().unwrap();
+        options.group_by = 2;
+        let mut edit = book.replace_subtotals(0, (1, 1), options).unwrap();
+        assert_eq!(edit.subtotal_count(), 1);
+        assert_eq!(value(&book, 1, 5), CellValue::Number(120.));
+        assert_eq!(
+            book.get_cell_formula(0, 1, 5).unwrap().as_deref(),
+            Some("=C6")
+        );
+        assert_eq!(book.get_formatted_cell_value(0, 1, 6).unwrap(), "#REF!");
+        assert_eq!(
+            book.get_cell_formula(0, 1, 7).unwrap().as_deref(),
+            Some("=B6")
+        );
+        edit.swap(&mut book).unwrap();
+        assert_eq!(value(&book, 1, 6), CellValue::Number(30.));
     }
 
     #[test]

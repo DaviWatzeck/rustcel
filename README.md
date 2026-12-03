@@ -137,6 +137,8 @@ Para mudar os cálculos ou reorganizar os grupos, abra **Subtotal** na lista exi
 
 Ao trocar a função com os mesmos grupos, colunas de cálculo e posição do resumo, o RUSTCEL atualiza as fórmulas nas próprias células. As referências a essas células e o estado recolhido dos grupos são preservados.
 
+Se um resumo mudar de posição, as referências diretas acompanham o novo endereço quando a coluna calculada e as linhas de detalhe do grupo correspondem. A substituição também atualiza referências diretas ao total geral nas colunas mantidas. Referências a subtotais eliminados exibem `#REF!`.
+
 O RUSTCEL insere fórmulas `SUBTOTAL`, um total geral e grupos recolhíveis. O total geral usa os registros de detalhe. O comando opera em listas fora de tabelas e sem grupos de linhas existentes na seleção. **Ctrl+Z** desfaz toda a inserção.
 
 ## Classificar da esquerda para a direita

@@ -395,6 +395,27 @@ pub(crate) fn rewrite_validation_formulas(
         let (row_changes, column_changes, band) = match transform {
             GridTransform::Insert { first, .. } => (vec![*first], vec![], None),
             GridTransform::InsertAt { positions, .. } => (positions.to_vec(), vec![], None),
+            GridTransform::ReplaceSummaryRows {
+                deleted,
+                positions,
+                summaries,
+            } => (
+                positions
+                    .iter()
+                    .map(|&row| deleted.before_compaction(row))
+                    .chain(
+                        deleted
+                            .blocks
+                            .iter()
+                            .flat_map(|&(first, last)| [first, last + 1]),
+                    )
+                    .collect(),
+                summaries
+                    .keys()
+                    .flat_map(|&(_, column)| [column, column + 1])
+                    .collect(),
+                None,
+            ),
             GridTransform::Columns {
                 first,
                 last,

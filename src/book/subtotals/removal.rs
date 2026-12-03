@@ -1,15 +1,17 @@
+use std::collections::BTreeMap;
+
 use super::{
     Book, GridRange, Result, RowEdit, SubtotalChange, SubtotalEdit, SubtotalFunction,
-    SubtotalOptions, find_summaries, sheet_rows,
+    SubtotalOptions, Summary, find_summaries, prepare, sheet_rows,
 };
-use crate::formula_rows::LAST_COLUMN;
+use crate::formula_rows::{GridTransform, LAST_COLUMN, SummaryReferences};
 use ironcalc::base::{
     expressions::parser::Node,
-    outline::{AxisOutline, OutlineGroup},
+    outline::{AxisOutline, OutlineGroup, WorksheetOutline},
     types::{Cell, Worksheet},
 };
 
-struct Removal {
+pub(super) struct Removal {
     root: OutlineGroup,
     groups: Vec<(OutlineGroup, SummaryCells)>,
     rows: Vec<i32>,
@@ -70,40 +72,17 @@ impl Book {
         if removal.matches_layout(self, sheet, &options)? {
             return removal.change_functions(self, sheet, options.function);
         }
-        let (mut previous, _) = self.remove_subtotal_rows(sheet, removal)?;
-        match self.insert_subtotals(sheet, options) {
-            Ok(mut edit) => {
-                let SubtotalChange::Rows(rows) = &mut edit.change else {
-                    unreachable!("insertion creates new subtotal rows");
-                };
-                rows.previous = Some(Box::new(previous));
-                Ok(edit)
-            }
-            Err(error) => {
-                previous.swap(self)?;
-                Err(error)
-            }
-        }
+        let mut edit = prepare(self, sheet, options, Some(&removal))?;
+        edit.swap(self)?;
+        Ok(edit)
     }
 
     fn remove_subtotal_rows(&mut self, sheet: u32, removal: Removal) -> Result<(RowEdit, usize)> {
         let first = removal.rows[0];
         let last = *removal.rows.last().unwrap();
         let worksheet = sheet_rows::validate_rows(self, sheet, first, last, false)?;
-        let mut mask = vec![false; last as usize + 1];
-        for &row in &removal.rows {
-            mask[row as usize] = true;
-        }
-        let mut outline = worksheet.outline.clone();
-        outline.rows = AxisOutline::from_groups(
-            outline
-                .rows
-                .groups()
-                .iter()
-                .copied()
-                .filter(|group| !within(*group, removal.root))
-                .collect(),
-        );
+        let mask = removal.row_mask();
+        let outline = removal.retained_outline(&worksheet.outline);
         let (mut edit, count) =
             sheet_rows::delete_row_mask(self, sheet, worksheet, &mask, Some(&outline))?;
         edit.swap(self)?;
@@ -112,6 +91,83 @@ impl Book {
 }
 
 impl Removal {
+    pub(super) fn row_mask(&self) -> Vec<bool> {
+        let mut mask = vec![false; *self.rows.last().unwrap() as usize + 1];
+        for &row in &self.rows {
+            mask[row as usize] = true;
+        }
+        mask
+    }
+
+    pub(super) fn last_row(&self) -> i32 {
+        self.root
+            .last
+            .max(self.root.summary(self.options.summary_below))
+    }
+
+    pub(super) fn detail_rows(&self) -> impl Iterator<Item = i32> + '_ {
+        let mut summaries = self.rows.iter().copied().peekable();
+        (self.options.area.top + 1..=self.last_row())
+            .filter(move |row| summaries.next_if_eq(row).is_none())
+    }
+
+    pub(super) fn retained_outline(&self, outline: &WorksheetOutline) -> WorksheetOutline {
+        let mut retained = outline.clone();
+        retained.rows = AxisOutline::from_groups(
+            outline
+                .rows
+                .groups()
+                .iter()
+                .copied()
+                .filter(|group| !within(*group, self.root))
+                .collect(),
+        );
+        retained
+    }
+
+    pub(super) fn match_replacements(
+        &self,
+        compact: &GridTransform<'_>,
+        new: &[Summary],
+        positions: &[i32],
+        columns: &[i32],
+    ) -> (SummaryReferences, Vec<bool>) {
+        let mut old = BTreeMap::new();
+        for (group, cells) in &self.groups {
+            let Some((first, last)) = compact.map_physical_range(group.first, group.last) else {
+                continue;
+            };
+            // The grand total belongs to the list as a whole. Other totals must
+            // summarize the same category column and exact span of detail rows.
+            let key = ((group.depth != 1).then_some(cells.label), first, last);
+            old.entry(key)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some((group, cells)));
+        }
+        let mut references = SummaryReferences::new();
+        let mut collapsed = vec![false; new.len()];
+        for (index, summary) in new.iter().enumerate() {
+            let key = (
+                (summary.depth != 0).then_some(summary.label_column),
+                summary.detail_first,
+                summary.detail_last,
+            );
+            let Some(Some((group, cells))) = old.get(&key) else {
+                continue;
+            };
+            let source = group.summary(self.options.summary_below);
+            let target = positions[index] + index as i32;
+            references.insert((source, cells.label), (target, summary.label_column));
+            for &column in &cells.columns {
+                if columns.binary_search(&column).is_ok() {
+                    references.insert((source, column), (target, column));
+                }
+            }
+            collapsed[index] = group.collapsed;
+        }
+        (references, collapsed)
+    }
+
     fn matches_layout(&self, book: &Book, sheet: u32, options: &SubtotalOptions) -> Result<bool> {
         if options.group_by != self.options.group_by
             || options.subgroup_by != self.options.subgroup_by
@@ -125,13 +181,9 @@ impl Removal {
         }
         // Category values may have changed since insertion. Compare the boundaries of the
         // groups we would create today, ignoring summary rows already between the details.
-        let mut summary_rows = self.rows.iter().copied().peekable();
-        let details = (options.area.top + 1
-            ..=self.root.last.max(self.root.summary(options.summary_below)))
-            .filter(|row| summary_rows.next_if_eq(row).is_none());
         let mut categories = vec![options.group_by];
         categories.extend(options.subgroup_by);
-        let mut expected: Vec<_> = find_summaries(book, sheet, details, &categories)?
+        let mut expected: Vec<_> = find_summaries(book, sheet, self.detail_rows(), &categories)?
             .into_iter()
             .map(|group| {
                 (

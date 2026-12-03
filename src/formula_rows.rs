@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::{
     book::{Book, Result, TableLimits},
     xlsx_filter::TableFormulaKind,
@@ -62,6 +64,15 @@ impl<'a> DeletedRows<'a> {
         self
     }
 
+    fn before_compaction(&self, row: i32) -> i32 {
+        let blocks = self
+            .blocks
+            .partition_point(|&(_, end)| self.upward(end) < row);
+        self.blocks[..blocks]
+            .last()
+            .map_or(row, |&(_, end)| row + self.offsets[end as usize])
+    }
+
     pub fn keep_first_deleted_row(mut self, row: i32, columns: (i32, i32)) -> Self {
         debug_assert!(self.blocks.first().is_some_and(|&(first, _)| first == row));
         let first = &mut self.blocks[0];
@@ -121,6 +132,8 @@ impl<'a> DeletedRows<'a> {
     }
 }
 
+pub(crate) type SummaryReferences = BTreeMap<(i32, i32), (i32, i32)>;
+
 pub(crate) enum GridTransform<'a> {
     Delete(&'a DeletedRows<'a>),
     TableRows {
@@ -144,6 +157,11 @@ pub(crate) enum GridTransform<'a> {
         sheet: u32,
         /// Sorted positions in the original worksheet. Repeated keys insert consecutive rows.
         positions: &'a [i32],
+    },
+    ReplaceSummaryRows {
+        deleted: &'a DeletedRows<'a>,
+        positions: &'a [i32],
+        summaries: &'a SummaryReferences,
     },
     Columns {
         sheet: u32,
@@ -238,7 +256,9 @@ impl<'a> GridTransform<'a> {
 
     fn sheet(&self) -> u32 {
         match self {
-            Self::Delete(edit) | Self::TableRows { rows: edit, .. } => edit.sheet,
+            Self::Delete(edit)
+            | Self::TableRows { rows: edit, .. }
+            | Self::ReplaceSummaryRows { deleted: edit, .. } => edit.sheet,
             Self::Insert { sheet, .. }
             | Self::InsertAt { sheet, .. }
             | Self::TableInsert { sheet, .. }
@@ -261,6 +281,13 @@ impl<'a> GridTransform<'a> {
                 let target = index + positions.partition_point(|&first| first <= index) as i32;
                 (1..=LAST_ROW).contains(&target).then_some(target)
             }
+            Self::ReplaceSummaryRows {
+                deleted, positions, ..
+            } => Self::InsertAt {
+                sheet: deleted.sheet,
+                positions,
+            }
+            .map_index(deleted.map_row(index)?),
             Self::TableInsert { first, .. } => {
                 let target = index + i32::from(index >= *first);
                 (1..=LAST_ROW).contains(&target).then_some(target)
@@ -300,6 +327,7 @@ impl<'a> GridTransform<'a> {
             Self::Delete(_)
                 | Self::Insert { .. }
                 | Self::InsertAt { .. }
+                | Self::ReplaceSummaryRows { .. }
                 | Self::TableRows {
                     left: 1,
                     right: LAST_COLUMN,
@@ -319,6 +347,16 @@ impl<'a> GridTransform<'a> {
     pub(crate) fn map_physical_range(&self, start: i32, end: i32) -> Option<(i32, i32)> {
         match self {
             Self::Delete(edit) | Self::TableRows { rows: edit, .. } => edit.map_range(start, end),
+            Self::ReplaceSummaryRows {
+                deleted, positions, ..
+            } => {
+                let (first, last) = deleted.map_range(start, end)?;
+                Self::InsertAt {
+                    sheet: deleted.sheet,
+                    positions,
+                }
+                .map_physical_range(first, last)
+            }
             Self::InsertAt { .. } => {
                 let low = self.map_index(start.min(end))?;
                 let high = self.map_index(start.max(end)).unwrap_or(LAST_ROW);
@@ -385,7 +423,10 @@ impl<'a> GridTransform<'a> {
         let (mut first, mut last) = self.map_physical_range(start, end)?;
         if matches!(
             self,
-            Self::Delete(_) | Self::TableRows { .. } | Self::Columns { insert: false, .. }
+            Self::Delete(_)
+                | Self::ReplaceSummaryRows { .. }
+                | Self::TableRows { .. }
+                | Self::Columns { insert: false, .. }
         ) && start != end
         {
             let limit = self.limit();
@@ -451,10 +492,40 @@ impl<'a> GridTransform<'a> {
         if full_axis {
             return Some((rows, columns));
         }
+        if let Self::ReplaceSummaryRows {
+            deleted, summaries, ..
+        } = self
+            && rows.0 == rows.1
+            && deleted.is_removed(rows.0)
+        {
+            // A reference confined to a single summary can follow it as a rectangle.
+            // Wider, mixed detail/summary ranges retain the normal row-edit semantics.
+            let &(row, first) = summaries.get(&(rows.0, columns.0))?;
+            let delta = first - columns.0;
+            return (columns.0.min(columns.1)..=columns.0.max(columns.1))
+                .all(|col| summaries.get(&(rows.0, col)) == Some(&(row, col + delta)))
+                .then_some(((row, row), (first, columns.1 + delta)));
+        }
         if self.is_column_edit() {
             Some((rows, self.map_range(columns.0, columns.1)?))
         } else {
             Some((self.map_range(rows.0, rows.1)?, columns))
+        }
+    }
+
+    fn map_formula_reference(&self, sheet: u32, row: i32, col: i32) -> Option<(i32, i32)> {
+        if sheet != self.sheet() || !self.applies_to_column(col) {
+            return Some((row, col));
+        }
+        if let Self::ReplaceSummaryRows { summaries, .. } = self
+            && let Some(&target) = summaries.get(&(row, col))
+        {
+            return Some(target);
+        }
+        if self.is_column_edit() {
+            Some((row, self.map_index(col)?))
+        } else {
+            Some((self.map_index(row)?, col))
         }
     }
 
@@ -502,6 +573,7 @@ impl<'a> GridTransform<'a> {
             self,
             Self::Insert { .. }
                 | Self::InsertAt { .. }
+                | Self::ReplaceSummaryRows { .. }
                 | Self::TableInsert { .. }
                 | Self::Columns { insert: true, .. }
         ) && self.map_index(last).is_none()
@@ -1046,19 +1118,7 @@ pub(crate) fn rewrite(
         } => {
             let original_row = absolute(*row, *absolute_row, before.0);
             let original_col = absolute(*column, *absolute_column, before.1);
-            let mapped = if *sheet_index != transform.sheet()
-                || !transform.applies_to_column(original_col)
-            {
-                Some((original_row, original_col))
-            } else if transform.is_column_edit() {
-                transform
-                    .map_index(original_col)
-                    .map(|col| (original_row, col))
-            } else {
-                transform
-                    .map_index(original_row)
-                    .map(|row| (row, original_col))
-            };
+            let mapped = transform.map_formula_reference(*sheet_index, original_row, original_col);
             if let Some((mapped_row, mapped_col)) = mapped {
                 *row = relative(mapped_row, *absolute_row, after.0);
                 *column = relative(mapped_col, *absolute_column, after.1);
