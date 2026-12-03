@@ -9,6 +9,8 @@ use ironcalc::base::{
     types::SheetData,
 };
 
+mod removal;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubtotalFunction {
     Average,
@@ -502,6 +504,107 @@ mod tests {
 
     fn value(book: &Book, row: i32, column: i32) -> CellValue {
         book.get_cell_value_by_index(0, row, column).unwrap()
+    }
+
+    #[test]
+    fn removes_reopened_subtotals_with_filters_and_keeps_other_groups() {
+        for summary_below in [false, true] {
+            let mut book = blank();
+            book.paste_text(
+                0,
+                (1, 1),
+                "Grupo\tTipo\tValor\tDetalhe\nA\tF\t10\tum\nA\tF\t20\tdois\nB\tG\t90\ttrês",
+            )
+            .unwrap();
+            book.update_cell_with_formula(0, 11, 6, "=C4".into())
+                .unwrap();
+            book.update_cell_with_formula(0, 2, 4, "=SUBTOTAL(9;C2:C3)".into())
+                .unwrap();
+            let area = GridRange::between((1, 1), (4, 4));
+            book.edit_toggle_range_auto_filter(0, area).unwrap();
+            book.insert_subtotals(
+                0,
+                SubtotalOptions {
+                    area,
+                    group_by: 1,
+                    subgroup_by: Some(2),
+                    columns: vec![3],
+                    function: SubtotalFunction::Sum,
+                    summary_below,
+                },
+            )
+            .unwrap();
+            book.edit_outline(0, OutlineAxis::Rows, OutlineAction::Group(12, 13))
+                .unwrap();
+            book.edit_outline(0, OutlineAxis::Rows, OutlineAction::ShowLevel(1))
+                .unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("subtotais.xlsx");
+            save(&book, &path).unwrap();
+            let (mut reopened, limitations) = open(&path).unwrap();
+            assert!(limitations.is_empty());
+            let before = reopened.workbook.worksheets[0].outline.clone();
+            assert!(before.rows.hides(if summary_below { 2 } else { 5 }));
+            assert_eq!(reopened.subtotal_removal_count(0, (1, 4)).unwrap(), Some(5));
+            assert_eq!(reopened.subtotal_removal_count(0, (1, 6)).unwrap(), None);
+            let (mut edit, rows) = reopened.remove_subtotals(0, (1, 4)).unwrap();
+            assert_eq!(rows, 5);
+            assert_eq!(value(&reopened, 4, 3), CellValue::Number(90.));
+            assert_eq!(value(&reopened, 2, 4), CellValue::Number(30.));
+            assert_eq!(value(&reopened, 11, 6), CellValue::Number(90.));
+            assert_eq!(
+                reopened.get_cell_formula(0, 11, 6).unwrap().as_deref(),
+                Some("=C4")
+            );
+            assert_eq!(reopened.saved_filters.get(&0).unwrap().bottom, 4);
+            let groups = reopened.workbook.worksheets[0].outline.rows.groups();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(
+                (groups[0].first, groups[0].last, groups[0].collapsed),
+                (7, 8, true)
+            );
+            edit.swap(&mut reopened).unwrap();
+            assert_eq!(reopened.workbook.worksheets[0].outline, before);
+            assert_eq!(reopened.subtotal_removal_count(0, (1, 4)).unwrap(), Some(5));
+            edit.swap(&mut reopened).unwrap();
+            assert_eq!(reopened.subtotal_removal_count(0, (1, 4)).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn preserves_manual_groups_and_blocks_deletion_of_notes_in_summary_rows() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Grupo\tValor\nA\t10\nB\t90")
+            .unwrap();
+        book.edit_outline(0, OutlineAxis::Rows, OutlineAction::Group(2, 3))
+            .unwrap();
+        book.update_cell_with_formula(0, 4, 2, "=SUBTOTAL(9;B2:B3)".into())
+            .unwrap();
+        assert_eq!(book.subtotal_removal_count(0, (2, 1)).unwrap(), None);
+        assert!(book.remove_subtotals(0, (2, 1)).is_err());
+        book.edit_outline(0, OutlineAxis::Rows, OutlineAction::Clear)
+            .unwrap();
+        book.update_cell_with_text(0, 4, 2, "").unwrap();
+        book.insert_subtotals(
+            0,
+            SubtotalOptions {
+                area: GridRange::between((1, 1), (3, 2)),
+                group_by: 1,
+                subgroup_by: None,
+                columns: vec![2],
+                function: SubtotalFunction::Sum,
+                summary_below: true,
+            },
+        )
+        .unwrap();
+        book.update_cell_with_text(0, 3, 5, "Nota do usuário")
+            .unwrap();
+        assert!(book.remove_subtotals(0, (2, 1)).is_err());
+        assert_eq!(
+            value(&book, 3, 5),
+            CellValue::String("Nota do usuário".into())
+        );
+        assert_eq!(value(&book, 6, 2), CellValue::Number(100.));
     }
 
     #[test]

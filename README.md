@@ -131,6 +131,8 @@ Ao salvar pelo RUSTCEL, linhas e colunas ocultadas manualmente continuam ocultas
 
 Selecione uma lista com cabeçalhos e abra **Dados → Estrutura de Tópicos → Subtotal**. Escolha a coluna que muda a cada grupo, a função e as colunas que recebem os cálculos. Você pode indicar uma segunda categoria e colocar os resumos acima ou abaixo dos detalhes.
 
+Para remover os subtotais, selecione uma célula dentro da lista e abra **Dados → Estrutura de Tópicos → Subtotal → Remover todos**. O comando conserva as linhas de detalhe e pode ser desfeito com **Ctrl+Z**. Funciona também após salvar e reabrir o XLSX.
+
 O RUSTCEL insere fórmulas `SUBTOTAL`, um total geral e grupos recolhíveis. O total geral usa os registros de detalhe. O comando opera em listas fora de tabelas e sem grupos de linhas existentes na seleção. **Ctrl+Z** desfaz toda a inserção.
 
 ## Classificar da esquerda para a direita

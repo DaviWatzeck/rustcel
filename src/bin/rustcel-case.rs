@@ -2382,9 +2382,59 @@ fn measure_subtotal() -> book::Result<()> {
     {
         return Err("Os subtotais da lista grande não conferem.".into());
     }
+    let start = Instant::now();
+    let (_, removed) = sheet.remove_subtotals(0, (2, 1))?;
+    let remove_ms = start.elapsed().as_millis();
+    if removed != (ROWS / PER_GROUP + 1) as usize
+        || sheet.get_cell_value_by_index(0, ROWS + 1, 2)? != CellValue::Number(1.)
+        || sheet.get_cell_value_by_index(0, ROWS + 2, 2)? != CellValue::None
+        || sheet.workbook.worksheets[0].outline.rows.max_depth() != 0
+    {
+        return Err("A remoção dos subtotais da lista grande não conferiu.".into());
+    }
     println!(
         "{}",
-        json!({ "detail_rows": ROWS, "subtotals": edit.subtotal_count(), "write_ms": write_ms })
+        json!({ "detail_rows": ROWS, "subtotals": edit.subtotal_count(), "write_ms": write_ms,
+            "removed": removed, "remove_ms": remove_ms })
+    );
+    Ok(())
+}
+
+fn replay_subtotal_removal() -> book::Result<()> {
+    use book::{SubtotalFunction, SubtotalOptions};
+    let mut sheet = book::blank();
+    sheet.paste_text(0, (1, 1), "Grupo\tValor\nA\t10\nA\t20\nB\t90")?;
+    sheet.insert_subtotals(
+        0,
+        SubtotalOptions {
+            area: GridRange::between((1, 1), (4, 2)),
+            group_by: 1,
+            subgroup_by: None,
+            columns: vec![2],
+            function: SubtotalFunction::Sum,
+            summary_below: true,
+        },
+    )?;
+    let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = temp.path().join("subtotais.xlsx");
+    book::save(&sheet, &path)?;
+    let (mut reopened, limitations) = book::open(&path)?;
+    let (mut edit, removed) = reopened.remove_subtotals(0, (1, 1))?;
+    let data = reopened.get_formatted_cell_value(0, 4, 2)?;
+    let outline = reopened.workbook.worksheets[0].outline.rows.max_depth();
+    edit.swap(&mut reopened)?;
+    let undone_total = reopened.get_formatted_cell_value(0, 7, 2)?;
+    edit.swap(&mut reopened)?;
+    println!(
+        "{}",
+        json!({
+            "data": data,
+            "limitations": limitations,
+            "outline": outline,
+            "redone": reopened.get_formatted_cell_value(0, 4, 2)?,
+            "removed": removed,
+            "undone_total": undone_total,
+        })
     );
     Ok(())
 }
@@ -2411,6 +2461,9 @@ fn run() -> book::Result<()> {
             return measure_subtotal();
         }
         return replay_subtotal();
+    }
+    if args.first().is_some_and(|arg| arg == "subtotal-remove") {
+        return replay_subtotal_removal();
     }
     if args.first().is_some_and(|arg| arg == "deadline-scenario") {
         return run_deadline_scenario(&args[1..]);
