@@ -15,7 +15,6 @@ mod formula_evaluation_ui;
 mod formula_names_ui;
 mod go_to;
 mod goal_seek_ui;
-mod grid_style;
 mod header_footer_ui;
 mod names_ui;
 mod page_break_ui;
@@ -51,9 +50,6 @@ use eframe::egui::{
 use find_ui::{FindDialog, SearchAction, SearchIntent};
 use format_ui::{FormatAction, FormatDialog};
 use formula_names_ui::FormulaNames;
-use grid_style::{
-    CellAppearance, CellKind, FILTER_ARROW_SPACE, GridCell, RowHeights, VisibleMerges,
-};
 use ironcalc::base::{
     expressions::{types::CellReferenceIndex, utils::number_to_column},
     formula_steps::FormulaSteps,
@@ -61,6 +57,9 @@ use ironcalc::base::{
     worksheet::NavigationDirection,
 };
 use names_ui::NamesDialog;
+use rustcel::grid_style::{
+    self, CellAppearance, CellKind, FILTER_ARROW_SPACE, GridCell, RowHeights, VisibleMerges,
+};
 use rustcel::{
     book::{
         self, BlockEdit, Book, ClipboardBlock, ColumnEdit, ConditionalEdit, CreateTableEdit,
@@ -141,6 +140,7 @@ enum Finished {
     TextPreviewUpdated(Book, book::Result<book::TextPreview>),
     TextImported(Book, book::Result<book::ImportedTextEdit>, u32),
     TextExported(Book, PathBuf, book::Result<book::TextExportReport>),
+    PdfExported(Book, PathBuf, book::Result<usize>),
     ScenarioChanged(Book, book::Result<book::ScenarioEdit>, &'static str),
     ScenarioSummary(Book, book::Result<TabEdit>, u32),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
@@ -1379,6 +1379,23 @@ impl App {
                             dialog.error = Some(error);
                         }
                     }
+                }
+            }
+            Finished::PdfExported(model, path, result) => {
+                self.model = Some(model);
+                let notice = result.map(|count| {
+                    let file = path.file_name().unwrap_or_default().to_string_lossy();
+                    if count == 1 {
+                        format!("Uma página exportada · {file}")
+                    } else {
+                        format!("{count} páginas exportadas · {file}")
+                    }
+                });
+                if let Ok(status) = &notice {
+                    self.status = status.clone();
+                }
+                if let Some(dialog) = &mut self.print_preview {
+                    dialog.pdf_notice = Some(notice);
                 }
             }
             Finished::CalculationChanged(model, previous) => {

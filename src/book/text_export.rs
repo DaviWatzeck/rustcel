@@ -1,6 +1,7 @@
 use super::{
     Book, CellAreas, Delimiter, FileRevision, GridRange, LAST_COLUMN, LAST_ROW, Result,
-    TextEncoding, lock_workbook_replacement,
+    TextEncoding,
+    export_file::{create_export, publish_export},
 };
 use encoding_rs::WINDOWS_1252;
 use ironcalc::base::{
@@ -10,7 +11,6 @@ use ironcalc::base::{
     types::{Cell, CellType, Worksheet},
 };
 use std::{
-    fs::{self, OpenOptions},
     io::{self, Write},
     path::Path,
     sync::Arc,
@@ -181,15 +181,9 @@ pub fn export_text(
     }) {
         return Err("Escolha um destino com extensão .csv, .tsv ou .txt.".into());
     }
-    verify_destination(path, expected)?;
     let worksheet = book.workbook.worksheet(sheet)?;
     let layout = Layout::new(worksheet, options)?;
-    let parent = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temporary =
-        tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    let mut temporary = create_export(path, expected)?;
     let stream = EncodedWriter::new(temporary.as_file_mut(), options.encoding, options.utf8_bom)
         .map_err(|error| error.to_string())?;
     let mut csv = csv::WriterBuilder::new()
@@ -277,43 +271,13 @@ pub fn export_text(
         .map_err(|error| error.to_string())?
         .finish()
         .map_err(|error| error.to_string())?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|error| error.to_string())?;
     progress(98);
-    if expected.is_some() {
-        let _locked = lock_workbook_replacement(path).map_err(|error| error.to_string())?;
-        verify_destination(path, expected)?;
-        OpenOptions::new()
-            .write(true)
-            .open(path)
-            .map_err(|error| error.to_string())?;
-        temporary.persist(path).map_err(|error| error.to_string())?;
-    } else {
-        temporary
-            .persist_noclobber(path)
-            .map_err(|error| error.to_string())?;
-    }
+    publish_export(temporary, path, expected)?;
     progress(100);
     Ok(TextExportReport {
         rows,
         columns: layout.columns.len(),
     })
-}
-
-fn verify_destination(path: &Path, expected: Option<FileRevision>) -> Result<()> {
-    let valid = match expected {
-        Some(revision) => FileRevision::read(path).ok() == Some(revision),
-        None => {
-            matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
-        }
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err("O destino já existe ou mudou desde a seleção. Escolha o arquivo de exportação novamente.".into())
-    }
 }
 
 struct EncodedWriter<W> {
@@ -405,6 +369,7 @@ mod tests {
     use super::*;
     use crate::book::{CellScope, DelimitedSource, blank};
     use ironcalc::base::types::Style;
+    use std::fs;
 
     #[test]
     fn exports_filtered_records_formula_results_and_quotes_from_a_table() {

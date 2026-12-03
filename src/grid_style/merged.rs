@@ -2,7 +2,7 @@ use eframe::egui::{self, Rect};
 use ironcalc::base::types::MergedCell;
 use std::{collections::HashMap, ops::Range};
 
-pub(crate) struct MergeFragment {
+pub struct MergeFragment {
     pub merge: MergedCell,
     pub rect: Rect,
     pub show_value: bool,
@@ -10,13 +10,13 @@ pub(crate) struct MergeFragment {
 }
 
 #[derive(Default)]
-pub(crate) struct VisibleMerges {
+pub struct VisibleMerges {
     slots: HashMap<(usize, i32), usize>,
     fragments: Vec<MergeFragment>,
 }
 
 impl VisibleMerges {
-    pub(crate) fn new(
+    pub fn new(
         merges: &[MergedCell],
         columns: &[(i32, egui::Rangef)],
         rows: Range<usize>,
@@ -69,7 +69,7 @@ impl VisibleMerges {
         visible
     }
 
-    pub(crate) fn at(&self, row: usize, col: i32) -> Option<(&MergeFragment, bool)> {
+    pub fn at(&self, row: usize, col: i32) -> Option<(&MergeFragment, bool)> {
         let slot = (row, col);
         let fragment = &self.fragments[*self.slots.get(&slot)?];
         Some((fragment, fragment.first_slot == slot))

@@ -48,6 +48,7 @@ mod clipboard;
 mod conditional;
 mod dimensions;
 mod duplicates;
+pub(crate) mod export_file;
 mod format;
 mod formula_audit;
 mod formula_errors;

@@ -5,6 +5,7 @@ enum Kind {
     Workbook,
     Csv,
     Text,
+    Pdf,
 }
 
 impl Kind {
@@ -13,6 +14,7 @@ impl Kind {
             Self::Workbook => "xlsx",
             Self::Csv => "csv",
             Self::Text => "tsv",
+            Self::Pdf => "pdf",
         }
     }
 
@@ -20,6 +22,7 @@ impl Kind {
         match self {
             Self::Workbook => "Salvar como",
             Self::Csv | Self::Text => "Exportar texto",
+            Self::Pdf => "Exportar PDF",
         }
     }
 
@@ -28,6 +31,7 @@ impl Kind {
             Self::Workbook => ("Planilha do Excel", &["xlsx"]),
             Self::Csv => ("CSV delimitado", &["csv"]),
             Self::Text => ("Texto delimitado por tabulação", &["tsv", "txt"]),
+            Self::Pdf => ("Documento PDF", &["pdf"]),
         }
     }
 }
@@ -44,6 +48,10 @@ pub(crate) fn select_text(
     let kind = if tab_delimited { Kind::Text } else { Kind::Csv };
     let name = format!("{name}.{}", kind.extension());
     select_file(&name, directory, kind)
+}
+
+pub(crate) fn select_pdf(name: &str, directory: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    select_file(&format!("{name}.pdf"), directory, Kind::Pdf)
 }
 
 #[cfg(windows)]

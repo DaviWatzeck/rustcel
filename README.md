@@ -16,6 +16,8 @@ Abra **Arquivo → Visualizar impressão** ou pressione **Ctrl+P** para conferir
 
 Com o tamanho de papel definido como padrão da impressora, o RUSTCEL usa A4 na prévia. A paginação é estimada e pode variar com fontes, tamanhos personalizados e o driver da impressora.
 
+Clique em **Exportar PDF** na prévia para salvar todas as páginas da aba ativa ou um intervalo. O PDF usa a paginação mostrada no RUSTCEL e preserva o texto selecionável e a numeração original das páginas escolhidas.
+
 ## Quebras de página
 
 Em **Layout da Página → Quebras**, escolha **Inserir quebra de página**, **Remover quebra de página** ou **Redefinir todas as quebras**. Selecione a linha abaixo ou a coluna à direita do ponto de corte para atuar em um só eixo. Ao selecionar uma célula no interior da grade, o comando atua nos dois eixos.

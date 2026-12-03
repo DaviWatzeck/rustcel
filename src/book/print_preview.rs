@@ -11,6 +11,7 @@ const ROW_HEADING_WIDTH: f64 = 24.;
 const COLUMN_HEADING_HEIGHT: f64 = 15.;
 
 pub struct PrintPreview {
+    sheet: u32,
     pub settings: PageSettings,
     pub paper_name: &'static str,
     pub paper_size: [f64; 2],
@@ -106,6 +107,7 @@ impl Book {
                 *height = if row.hidden { 0. } else { row.height };
             }
         }
+        hide_outlined(&mut rows, &worksheet.outline.rows);
         let mut columns = vec![48.; column_count];
         for col in &worksheet.cols {
             let start = ((col.min - 1) as usize).min(column_count);
@@ -121,8 +123,10 @@ impl Book {
             };
             columns[start..end].fill(width);
         }
+        hide_outlined(&mut columns, &worksheet.outline.columns);
 
         let mut preview = PrintPreview {
+            sheet,
             settings,
             paper_name: paper.0,
             paper_size,
@@ -236,7 +240,19 @@ impl Book {
     }
 }
 
+fn hide_outlined(sizes: &mut [f64], outline: &ironcalc::base::outline::AxisOutline) {
+    for &(first, last) in outline.hidden_spans() {
+        let start = ((first - 1) as usize).min(sizes.len());
+        let end = (last as usize).min(sizes.len());
+        sizes[start..end].fill(0.);
+    }
+}
+
 impl PrintPreview {
+    pub fn sheet(&self) -> u32 {
+        self.sheet
+    }
+
     pub fn page_count(&self) -> usize {
         self.areas.last().map_or(0, |area| area.end)
     }

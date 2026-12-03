@@ -1,3 +1,4 @@
+use crate::book::{Book, Dimension, Result};
 use eframe::egui::{self, Color32, FontFamily, FontId, Rect, Stroke, Vec2};
 use egui::epaint::{AlphaFromCoverage, text::Fonts};
 use ironcalc::base::cf_types::ExtendedStyle;
@@ -5,7 +6,6 @@ use ironcalc::base::types::{
     Alignment, Border, BorderItem, BorderStyle, Cell, Color, Fill, Font, FormulaValue,
     HorizontalAlignment, SpillValue, Style, Theme, VerticalAlignment, Workbook, Worksheet,
 };
-use rustcel::book::{Book, Dimension, Result};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -13,14 +13,14 @@ use std::{
 
 mod conditional;
 mod merged;
-pub(crate) use conditional::draw_icon;
-pub(crate) use merged::VisibleMerges;
+pub use conditional::draw_icon;
+pub use merged::VisibleMerges;
 
 const BOLD_FAMILY: &str = "spreadsheet-bold";
 const FALLBACK_SANS: &str = "spreadsheet-sans";
 const CELL_TEXT_INSET: f32 = 5.;
-pub(crate) const FILTER_ARROW_SPACE: f32 = 19.;
-pub(crate) const WORKSHEET_FONTS: [&str; 3] = ["Segoe UI", "Calibri", "Consolas"];
+pub const FILTER_ARROW_SPACE: f32 = 19.;
+pub const WORKSHEET_FONTS: [&str; 3] = ["Segoe UI", "Calibri", "Consolas"];
 
 fn worksheet_font_family(name: &str, bold: bool) -> FontFamily {
     if bold {
@@ -30,7 +30,11 @@ fn worksheet_font_family(name: &str, bold: bool) -> FontFamily {
     }
 }
 
-pub(crate) fn configure_fonts(ctx: &egui::Context) {
+pub fn configure_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
+}
+
+pub(crate) fn font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     #[cfg(windows)]
     let font_folder = std::env::var_os("SystemRoot")
@@ -88,14 +92,14 @@ pub(crate) fn configure_fonts(ctx: &egui::Context) {
     fonts
         .families
         .insert(FontFamily::Name(BOLD_FAMILY.into()), default_bold);
-    ctx.set_fonts(fonts);
+    fonts
 }
 
-pub(crate) fn bold_font(size: f32) -> FontId {
+pub fn bold_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(BOLD_FAMILY.into()))
 }
 
-pub(crate) fn resolve_color(color: &Color, theme: &Theme, fallback: Color32) -> Color32 {
+pub fn resolve_color(color: &Color, theme: &Theme, fallback: Color32) -> Color32 {
     if color.is_none() {
         fallback
     } else {
@@ -112,7 +116,7 @@ struct DiagonalStroke {
 }
 
 #[derive(Clone)]
-pub(crate) struct CellAppearance {
+pub struct CellAppearance {
     fill: Color32,
     has_fill: bool,
     color: Color32,
@@ -126,7 +130,7 @@ pub(crate) struct CellAppearance {
 }
 
 impl CellAppearance {
-    pub(crate) fn for_monochrome_print(mut self) -> Self {
+    pub fn for_monochrome_print(mut self) -> Self {
         self.fill = Color32::WHITE;
         self.has_fill = true;
         self.color = Color32::BLACK;
@@ -139,7 +143,7 @@ impl CellAppearance {
         self
     }
 
-    pub(crate) fn from_index(workbook: &Workbook, index: i32, ink: Color32) -> Self {
+    pub fn from_index(workbook: &Workbook, index: i32, ink: Color32) -> Self {
         let xf = workbook.styles.cell_xfs.get(index as usize);
         let font = xf.and_then(|xf| workbook.styles.fonts.get(xf.font_id as usize));
         let default_font = Font::default();
@@ -150,7 +154,7 @@ impl CellAppearance {
         Self::from_parts(&workbook.theme, font, fill, border, alignment, ink)
     }
 
-    pub(crate) fn from_style(style: &Style, theme: &Theme, ink: Color32) -> Self {
+    pub fn from_style(style: &Style, theme: &Theme, ink: Color32) -> Self {
         Self::from_parts(
             theme,
             &style.font,
@@ -226,14 +230,14 @@ impl CellAppearance {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CellKind {
+pub enum CellKind {
     Text,
     Number,
     Center,
 }
 
 impl CellKind {
-    pub(crate) fn of(cell: Option<&Cell>) -> Self {
+    pub fn of(cell: Option<&Cell>) -> Self {
         match cell {
             Some(
                 Cell::NumberCell { .. }
@@ -271,7 +275,7 @@ impl CellKind {
     }
 }
 
-pub(crate) fn formatted_cell_text(
+pub fn formatted_cell_text(
     book: &Book,
     sheet: u32,
     row: i32,
@@ -297,11 +301,11 @@ pub(crate) fn formatted_cell_text(
     .unwrap_or_default()
 }
 
-pub(crate) fn formula_column_scale(show_formulas: bool) -> f32 {
+pub fn formula_column_scale(show_formulas: bool) -> f32 {
     if show_formulas { 2. } else { 1. }
 }
 
-pub(crate) fn fit_column(
+pub fn fit_column(
     book: &Book,
     sheet: u32,
     column: i32,
@@ -403,7 +407,7 @@ pub(crate) fn fit_column(
     Ok((width > 0.).then(|| dimension.clamp_pixels((width / column_scale).ceil())))
 }
 
-pub(crate) struct GridCell<'a> {
+pub struct GridCell<'a> {
     pub zoom: f32,
     pub value: String,
     pub kind: CellKind,
@@ -418,7 +422,7 @@ pub(crate) struct GridCell<'a> {
 }
 
 impl GridCell<'_> {
-    pub(crate) fn paint(self, ui: &egui::Ui, rect: Rect, grid_color: Color32, accent: Color32) {
+    pub fn paint(self, ui: &egui::Ui, rect: Rect, grid_color: Color32, accent: Color32) {
         if !ui.is_rect_visible(rect) {
             return;
         }
@@ -597,13 +601,13 @@ impl GridCell<'_> {
 }
 
 #[derive(Default)]
-pub(crate) struct RowHeights {
+pub struct RowHeights {
     /// Visible index, height, and cumulative change from the default through that row.
     rows: Vec<(usize, f32, f32)>,
 }
 
 impl RowHeights {
-    pub(crate) fn new(sheet: &Worksheet, hidden_rows: &[i32], default: f32) -> Self {
+    pub fn new(sheet: &Worksheet, hidden_rows: &[i32], default: f32) -> Self {
         let mut rows: Vec<_> = sheet
             .rows
             .iter()
@@ -631,20 +635,20 @@ impl RowHeights {
         Self { rows }
     }
 
-    pub(crate) fn top(&self, index: usize, default: f32) -> f32 {
+    pub fn top(&self, index: usize, default: f32) -> f32 {
         let before = self.rows.partition_point(|entry| entry.0 < index);
         let delta = before.checked_sub(1).map_or(0., |i| self.rows[i].2);
         index as f32 * default + delta
     }
 
-    pub(crate) fn height(&self, index: usize, default: f32) -> f32 {
+    pub fn height(&self, index: usize, default: f32) -> f32 {
         self.rows
             .binary_search_by_key(&index, |entry| entry.0)
             .ok()
             .map_or(default, |i| self.rows[i].1)
     }
 
-    pub(crate) fn index_at(&self, offset: f32, total: usize, default: f32) -> usize {
+    pub fn index_at(&self, offset: f32, total: usize, default: f32) -> usize {
         let (mut low, mut high) = (0, total);
         while low < high {
             let mid = low + (high - low) / 2;

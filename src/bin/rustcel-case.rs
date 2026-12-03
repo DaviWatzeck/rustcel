@@ -2807,6 +2807,84 @@ fn replay_print_preview(path: Option<&String>) -> book::Result<()> {
     report(&opened)
 }
 
+fn replay_pdf_export(args: &[String]) -> book::Result<()> {
+    use book::{HeaderFooterSettings, PageBreakAction, PagePaper, PageSettings};
+    use rustcel::pdf_export::{PdfOptions, export};
+    let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let (book, input, output, first, last) = if let [input, output, first, last] = args {
+        let input = Path::new(input);
+        let (book, _) = book::open(input)?;
+        let parse = |value: &str| value.parse::<usize>().map_err(|error| error.to_string());
+        (
+            book,
+            Some(input),
+            Path::new(output).to_owned(),
+            parse(first)?,
+            parse(last)?,
+        )
+    } else if args.is_empty() {
+        let mut book = book::blank();
+        book.paste_text(
+            0,
+            (1, 1),
+            "Relatório\tValor\nOculta\t200\nSão Paulo\t=5*3\nParaná\t50",
+        )?;
+        book.edit_rows_hidden(0, 2, 2, true)?;
+        book.edit_print_titles(0, "$1:$1", "")?;
+        book.edit_page_breaks(
+            0,
+            GridRange::between((4, 1), (4, 1)),
+            PageBreakAction::Insert,
+        )?;
+        let mut header = HeaderFooterSettings::default();
+        header.regular.footer.center = "Página &P de &N".into();
+        book.edit_print_configuration(
+            0,
+            PageSettings {
+                paper: PagePaper::Standard(9),
+                print_grid_lines: true,
+                first_page_number: Some(3),
+                ..Default::default()
+            },
+            Some(&header),
+        )?;
+        (book, None, temp.path().join("Exportação.pdf"), 2, 2)
+    } else {
+        return Err("Use pdf-export <xlsx> <pdf> <primeira> <última>.".into());
+    };
+    let mut progress = Vec::new();
+    let preview = book.print_preview(0)?;
+    let name = input
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or("Planilha.xlsx");
+    let saved = export(
+        &book,
+        &preview,
+        PdfOptions {
+            pages: first..=last,
+            workbook_name: name,
+            workbook_path: input,
+        },
+        &output,
+        None,
+        |value| progress.push(value),
+    )?;
+    let bytes = std::fs::read(output).map_err(|error| error.to_string())?;
+    println!(
+        "{}",
+        json!({
+            "exported_pages": saved,
+            "pdf": bytes.starts_with(b"%PDF-"),
+            "pdf_text_map": bytes.windows(10).any(|bytes| bytes == b"/ToUnicode"),
+            "preview_pages": preview.page_count(),
+            "progress_complete": progress.first() == Some(&0) && progress.last() == Some(&100)
+                && progress.windows(2).all(|steps| steps[0] <= steps[1]),
+        })
+    );
+    Ok(())
+}
+
 fn replay_print_header_footer() -> book::Result<()> {
     let mut book = book::blank();
     let mut header_footer = book.print_header_footer(0)?;
@@ -2970,6 +3048,9 @@ fn replay_subtotal_page_breaks() -> book::Result<()> {
 
 fn run() -> book::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "pdf-export") {
+        return replay_pdf_export(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "print-preview") {
         return replay_print_preview(args.get(1));
     }
