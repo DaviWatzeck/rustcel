@@ -330,6 +330,10 @@ enum SheetEdit {
         sheet: u32,
         show: bool,
     },
+    PageBreakView {
+        sheet: u32,
+        enabled: bool,
+    },
 }
 
 impl SheetEdit {
@@ -432,6 +436,10 @@ impl SheetEdit {
             }
             Self::ShowFormulas { sheet, show } => {
                 *show = book.set_sheet_show_formulas(*sheet, *show)?;
+                Ok(())
+            }
+            Self::PageBreakView { sheet, enabled } => {
+                *enabled = book.set_sheet_page_break_preview(*sheet, *enabled)?;
                 Ok(())
             }
         }
@@ -806,6 +814,7 @@ struct App {
     print_titles: Option<print_titles_ui::Dialog>,
     page_setup: Option<page_setup_ui::Dialog>,
     print_preview: Option<print_preview_ui::Dialog>,
+    page_break_view: page_break_ui::View,
     tab_dialog: Option<TabDialog>,
     tab_drag: Option<u32>,
     tab_divider_drag: Option<(f32, f32)>,
@@ -981,6 +990,7 @@ impl App {
             print_titles: None,
             page_setup: None,
             print_preview: None,
+            page_break_view: page_break_ui::View::default(),
             tab_dialog: None,
             tab_drag: None,
             tab_divider_drag: None,
@@ -2236,6 +2246,7 @@ impl App {
         self.last_grid = busy_view::PanelView::default();
         self.last_tabs = busy_view::PanelView::default();
         self.last_grid_zoom = book::DEFAULT_ZOOM;
+        self.page_break_view = page_break_ui::View::default();
         self.grid_viewport = GridViewport::default();
         self.selection_summary = None;
         self.header_resize = None;
@@ -3359,6 +3370,64 @@ impl App {
             }
             Some(print_titles_ui::Action::Cancel) => self.print_titles = None,
             None => {}
+        }
+    }
+
+    fn page_break_view_enabled(&self) -> bool {
+        self.model
+            .as_ref()
+            .is_some_and(|model| model.sheet_in_page_break_preview(self.sheet))
+    }
+
+    fn set_page_break_view(&mut self, enabled: bool) {
+        if self.cell_editor.is_some() || self.page_break_view_enabled() == enabled {
+            return;
+        }
+        let Some(book) = &mut self.model else { return };
+        let mut edit = SheetEdit::PageBreakView {
+            sheet: self.sheet,
+            enabled,
+        };
+        match edit.swap(book) {
+            Ok(()) => {
+                if self.limitations.is_empty() {
+                    self.history.record(Some(edit));
+                }
+                self.status = if enabled {
+                    "Visualização da Quebra de Página."
+                } else {
+                    "Modo Normal."
+                }
+                .into();
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn move_page_break(&mut self, action: page_break_ui::Move) {
+        if !self.limitations.is_empty() {
+            return;
+        }
+        let Some(book) = &mut self.model else { return };
+        match book.move_page_break(
+            self.sheet,
+            action.direction,
+            action.area,
+            action.before,
+            action.manual_at,
+            action.destination,
+        ) {
+            Ok(Some(edit)) => {
+                self.history.record(Some(SheetEdit::PageBreaks(edit)));
+                self.status = if action.destination.is_some() {
+                    "Quebra de página movida."
+                } else {
+                    "Quebra de página removida."
+                }
+                .into();
+            }
+            Err(error) => self.status = error,
+            Ok(None) => {}
         }
     }
 
@@ -7598,6 +7667,8 @@ impl App {
             .show(ctx, |ui| {
                 let (zoom, grid_lines) = self.sheet_view();
                 let mut requested_zoom = None;
+                let mut requested_view = None;
+                let page_break_view = self.page_break_view_enabled();
                 let range = self
                     .selection_areas
                     .as_ref()
@@ -7645,10 +7716,15 @@ impl App {
                     &mut self.preferences.status_metrics,
                     dimensions,
                     |ui| {
+                        requested_view =
+                            workspace_ui::status_sheet_view(ui, page_break_view, ready && !editing);
                         requested_zoom =
                             workspace_ui::status_zoom_controls(ui, zoom, editable && !editing);
                     },
                 );
+                if let Some(enabled) = requested_view {
+                    self.set_page_break_view(enabled);
+                }
                 match requested_zoom {
                     Some(workspace_ui::ZoomAction::Level(zoom)) => {
                         self.change_sheet_view(zoom, grid_lines)
@@ -7718,6 +7794,12 @@ impl App {
                     }
                     return;
                 };
+                if let Some(error) =
+                    self.page_break_view
+                        .prepare(model, self.sheet, self.history.current)
+                {
+                    self.status = error;
+                }
                 let capture = busy_view::Capture::begin(ui);
                 let mut clicked = None;
                 let mut table_filter = None;
@@ -7931,7 +8013,8 @@ impl App {
                 let draw_audit = self.formula_audit.visible_at(self.history.current) && !editing;
                 let breaks = model.page_breaks(sheet);
                 let show_manual_breaks = !model.print_fits_to_pages(sheet);
-                let draw_breaks = !breaks.0.is_empty() || !breaks.1.is_empty();
+                let page_break_view = self.page_break_view.active(sheet);
+                let draw_breaks = page_break_view || !breaks.0.is_empty() || !breaks.1.is_empty();
                 let mut visible_rows = Vec::new();
                 let formula_reference = self
                     .cell_editor
@@ -8431,13 +8514,29 @@ impl App {
                         Stroke::new(1.5_f32, ACCENT),
                     );
                 }
+                let mut page_drag = (false, None);
                 if draw_audit || draw_breaks {
                     let clip = egui::Rect::from_min_max(
                         grid_origin
                             + Vec2::new(row_header_width, header_size.y + column_outline.size()),
                         body.inner_rect.right_bottom(),
                     );
-                    if draw_breaks {
+                    if page_break_view {
+                        page_drag = self.page_break_view.paint(
+                            ui,
+                            clip,
+                            &visible_rows,
+                            &column_bounds,
+                            page_break_ui::Pointer {
+                                position: pointer,
+                                press: mouse_press
+                                    .filter(|&p| ctx.layer_id_at(p) == Some(ui.layer_id())),
+                                down,
+                                released,
+                                can_edit: editable && !editing,
+                            },
+                        );
+                    } else if draw_breaks {
                         page_break_ui::draw(
                             ui,
                             clip,
@@ -8508,7 +8607,13 @@ impl App {
                 if !down {
                     self.dragging_selection = false;
                 }
-                if let Some(command) = editor_command.take() {
+                if page_drag.0 {
+                    self.dragging_selection = false;
+                    if let Some(action) = page_drag.1 {
+                        self.move_page_break(action);
+                        ctx.request_repaint();
+                    }
+                } else if let Some(command) = editor_command.take() {
                     self.finish_cell_editor(ctx, command);
                 } else if editing {
                     if self.formula_names.is_some() {
@@ -8933,6 +9038,89 @@ mod tests {
             },
             |ctx| app.update_view(ctx),
         )
+    }
+
+    #[test]
+    fn page_break_view_ribbon_drag_updates_the_print_plan_and_preserves_selection() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .set_user_input(0, 2, 2, "Relatório de compras".into())
+            .unwrap();
+        model
+            .edit_print_area(0, Some(GridRange::between((2, 2), (30, 6))))
+            .unwrap();
+        model
+            .edit_page_breaks(
+                0,
+                GridRange::between((4, 4), (4, 4)),
+                PageBreakAction::Insert,
+            )
+            .unwrap();
+        app.load(model, "Paginação".into());
+        app.commands = Commands::Exibicao;
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let toggle = visible_label(&output, "Quebra de Página").unwrap();
+        click_position(&mut app, &ctx, toggle, egui::PointerButton::Primary);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(app.page_break_view_enabled());
+        assert!(visible_label(&output, "Página 1").is_some());
+        assert!(visible_label(&output, "Relatório de compras").is_some());
+
+        let x = visible_label(&output, "C").unwrap().x;
+        let cell_top = |row| visible_label(&output, row).unwrap().y - ROW / 2.;
+        let row_from = egui::pos2(x, cell_top("4"));
+        let row_to = egui::pos2(x, cell_top("7"));
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let drag = |app: &mut App, from, to| {
+            frame(app, &ctx, vec![egui::Event::PointerMoved(from)]);
+            frame(app, &ctx, vec![press(from, true)]);
+            frame(app, &ctx, vec![egui::Event::PointerMoved(to)]);
+            frame(app, &ctx, vec![press(to, false)]);
+        };
+        drag(&mut app, row_from, row_to);
+        let cut = |app: &App| app.model.as_ref().unwrap().page_breaks(0).0[0].before;
+        assert_eq!(cut(&app), 7);
+        assert_eq!(app.active, (1, 1));
+        let plan = app.model.as_ref().unwrap().print_preview(0).unwrap();
+        assert_eq!(plan.page(0).unwrap().body.bottom, 6);
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(cut(&app), 4);
+        let heading = |label| visible_label(&output, label).unwrap().x;
+        let y = visible_label(&output, "3").unwrap().y;
+        let col_from = egui::pos2((heading("C") + heading("D")) / 2., y);
+        let col_to = egui::pos2((heading("D") + heading("E")) / 2., y);
+        drag(&mut app, col_from, col_to);
+        let column = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .page_breaks(0)
+                .1
+                .first()
+                .map(|entry| entry.before)
+        };
+        assert_eq!(column(&app), Some(5));
+        frame(&mut app, &ctx, vec![]);
+        drag(&mut app, col_to, egui::pos2(11., y));
+        assert_eq!(column(&app), None);
+        assert_eq!(app.active, (1, 1));
+        let output = frame(&mut app, &ctx, vec![]);
+        let normal = visible_label(&output, "Normal").unwrap();
+        click_position(&mut app, &ctx, normal, egui::PointerButton::Primary);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(!app.page_break_view_enabled());
+        assert!(visible_label(&output, "Página 1").is_none());
+        assert_eq!(cut(&app), 4);
     }
 
     #[test]

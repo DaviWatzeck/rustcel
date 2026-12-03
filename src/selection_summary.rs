@@ -236,7 +236,8 @@ pub(super) fn show(
             .sum()
     };
     let available = ui.available_width();
-    let fixed = 190. + dimensions_width;
+    let controls_width = 236.;
+    let fixed = controls_width + 16. + dimensions_width;
     let compact = summary_width > (available - fixed - 140.).max(92.);
     let summary_width = if compact { 86. } else { summary_width };
 
@@ -257,7 +258,7 @@ pub(super) fn show(
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.allocate_ui_with_layout(
-                egui::vec2(174., 20.),
+                egui::vec2(controls_width, 20.),
                 egui::Layout::left_to_right(egui::Align::Center),
                 zoom,
             );

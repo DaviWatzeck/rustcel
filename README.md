@@ -28,6 +28,12 @@ Em **Layout da Página → Quebras**, escolha **Inserir quebra de página**, **R
 
 As quebras aparecem como linhas tracejadas e são conservadas no XLSX. Ao redefinir, o RUSTCEL remove as quebras manuais e mantém as automáticas já gravadas no arquivo. **Ctrl+Z** desfaz a alteração.
 
+## Visualização da Quebra de Página
+
+Em **Exibir → Quebra de Página** ou pelo atalho na barra de status, confira a área que será impressa e a numeração das páginas na grade. Os cortes automáticos aparecem tracejados e os manuais aparecem em linha contínua. Use **Normal** para voltar à planilha sem a visualização.
+
+Arraste uma linha interna para ajustar um corte. Mover um corte automático cria uma quebra manual na nova posição. Arraste um corte manual para além dos cabeçalhos para removê-lo. Ao usar **Ajustar a páginas**, mude o dimensionamento para percentual para editar os cortes. **Ctrl+Z** desfaz o ajuste. O XLSX grava o modo de exibição por aba e as quebras manuais.
+
 ## Títulos de impressão
 
 Abra **Layout da Página → Imprimir Títulos** para repetir linhas no topo ou colunas à esquerda de cada página. Digite um intervalo como `$1:$3` ou `$A:$B`. Para escolher na grade, use **Selecionar linhas** ou **Selecionar colunas** e confirme a seleção. Deixe o campo vazio para desativar a repetição naquele eixo.

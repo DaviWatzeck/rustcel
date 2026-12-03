@@ -415,6 +415,7 @@ pub(super) enum Icon {
     Clipboard,
     Copy,
     Grid,
+    PageBreakView,
     Sort,
     Delete,
     Function,
@@ -1092,6 +1093,13 @@ fn paint_icon_sized(
             line(&[(-6., -5.), (6., -5.), (6., 5.), (-6., 5.), (-6., -5.)]);
             line(&[(-6., -1.), (6., -1.)]);
             line(&[(0., -1.), (0., 5.)]);
+        }
+        Icon::PageBreakView => {
+            line(&[(-6., -6.), (6., -6.), (6., 6.), (-6., 6.), (-6., -6.)]);
+            line(&[(-6., -2.), (6., -2.)]);
+            line(&[(-3.6, 2.), (-1.8, 2.)]);
+            line(&[(-0.9, 2.), (0.9, 2.)]);
+            line(&[(1.8, 2.), (3.6, 2.)]);
         }
         Icon::Sort => {
             for (label, y) in [("A", -3.4), ("Z", 4.0)] {
@@ -1956,6 +1964,44 @@ impl ZoomDialog {
             percent: zoom.to_string(),
             focus: true,
         }
+    }
+}
+
+pub(super) fn status_sheet_view(ui: &mut egui::Ui, preview: bool, enabled: bool) -> Option<bool> {
+    fn button(ui: &mut egui::Ui, icon: Icon, text: &str, selected: bool, enabled: bool) -> bool {
+        let response = ui.add_enabled(
+            enabled,
+            egui::Button::new("")
+                .selected(selected)
+                .min_size(Vec2::new(25., 18.)),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, text)
+        });
+        paint_icon(
+            ui.painter(),
+            response.rect.center(),
+            icon,
+            if selected { ACCENT } else { MUTED },
+        );
+        let response = response.on_hover_text(text);
+        response.clicked() && !selected
+    }
+
+    let normal = button(ui, Icon::Grid, "Normal", !preview, enabled);
+    let breaks = button(
+        ui,
+        Icon::PageBreakView,
+        "Visualização da Quebra de Página",
+        preview,
+        enabled,
+    );
+    if normal {
+        Some(false)
+    } else if breaks {
+        Some(true)
+    } else {
+        None
     }
 }
 
@@ -4570,6 +4616,29 @@ impl App {
     }
 
     fn show_view_commands(&mut self, ui: &mut egui::Ui, editable: bool) {
+        ribbon_group(ui, "Modos de Exibição", 200., Some(155.), |ui| {
+            let preview = self.page_break_view_enabled();
+            let enabled = self.model.is_some() && self.task.is_none() && self.cell_editor.is_none();
+            for (icon, label, mode) in [
+                (Icon::Grid, "Normal", false),
+                (Icon::PageBreakView, "Quebra de Página", true),
+            ] {
+                let color = if mode == preview { ACCENT } else { INK };
+                let response = ribbon_tile(ui, enabled, icon, label, color);
+                if mode == preview {
+                    ui.painter().line_segment(
+                        [
+                            response.rect.left_bottom() + Vec2::new(10., -4.),
+                            response.rect.right_bottom() + Vec2::new(-10., -4.),
+                        ],
+                        Stroke::new(2_f32, ACCENT),
+                    );
+                }
+                if response.clicked() {
+                    self.set_page_break_view(mode);
+                }
+            }
+        });
         ribbon_group(ui, "Mostrar", 184., Some(145.), |ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().interact_size.y = 17.;

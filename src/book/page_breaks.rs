@@ -11,6 +11,12 @@ pub enum PageBreakAction {
     Reset,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageBreakDirection {
+    Horizontal,
+    Vertical,
+}
+
 pub struct PageBreakEdit {
     sheet: u32,
     other: PageBreaks,
@@ -87,6 +93,47 @@ impl Book {
             PageBreakAction::Remove => updated.change(selection, false)?,
             PageBreakAction::Reset => updated.clear_manual(),
         }
+        self.apply_page_breaks(sheet, updated)
+    }
+
+    pub fn move_page_break(
+        &mut self,
+        sheet: u32,
+        direction: PageBreakDirection,
+        area: GridRange,
+        before: i32,
+        manual_at: Option<i32>,
+        destination: Option<i32>,
+    ) -> Result<Option<PageBreakEdit>> {
+        self.workbook.worksheet(sheet)?;
+        area.validate()?;
+        if self.print_fits_to_pages(sheet) || destination == Some(before) {
+            return Ok(None);
+        }
+        let interior = match direction {
+            PageBreakDirection::Horizontal => area.top + 1..=area.bottom,
+            PageBreakDirection::Vertical => area.left + 1..=area.right,
+        };
+        if !interior.contains(&before)
+            || destination.is_some_and(|target| !interior.contains(&target))
+        {
+            return Ok(None);
+        }
+        let mut updated = self
+            .print_layouts
+            .get(&sheet)
+            .map(|layout| layout.breaks.clone())
+            .unwrap_or_default();
+        updated.reposition(direction, area, manual_at, destination)?;
+        self.apply_page_breaks(sheet, updated)
+    }
+
+    fn apply_page_breaks(
+        &mut self,
+        sheet: u32,
+        updated: PageBreaks,
+    ) -> Result<Option<PageBreakEdit>> {
+        let original = self.print_layouts.get(&sheet).map(|layout| &layout.breaks);
         if original.map_or_else(|| updated.is_empty(), |old| *old == updated) {
             return Ok(None);
         }

@@ -100,9 +100,10 @@ pub use navigation::{
     CellAreas, CellKinds, CellScope, DifferenceAxis, SpecialCriteria, SpecialSelection,
 };
 pub use outline::{OutlineAction, OutlineAxis, OutlineEdit};
-pub use page_breaks::{PageBreakAction, PageBreakEdit};
+pub use page_breaks::{PageBreakAction, PageBreakDirection, PageBreakEdit};
 pub use print_preview::{
-    DocumentPage, PreviewPage, PrintDocument, PrintPreview, PrintScope, PrintedLine,
+    DocumentPage, GridPageEdge, GridPrintPage, PreviewPage, PrintDocument, PrintPreview,
+    PrintScope, PrintedLine,
 };
 pub use search::{SearchAddress, SearchEdit, SearchIn, SearchOrder, SearchQuery, SearchScope};
 pub use sheet_columns::{ColumnEdit, column_edit};
@@ -418,6 +419,18 @@ impl Book {
     pub fn set_sheet_show_formulas(&mut self, sheet: u32, show: bool) -> Result<bool> {
         self.modify_view_options(sheet, |view| {
             std::mem::replace(&mut view.show_formulas, show)
+        })
+    }
+
+    pub fn sheet_in_page_break_preview(&self, sheet: u32) -> bool {
+        self.view_options
+            .get(&sheet)
+            .is_some_and(|view| view.page_break_preview)
+    }
+
+    pub fn set_sheet_page_break_preview(&mut self, sheet: u32, enabled: bool) -> Result<bool> {
+        self.modify_view_options(sheet, |view| {
+            std::mem::replace(&mut view.page_break_preview, enabled)
         })
     }
 

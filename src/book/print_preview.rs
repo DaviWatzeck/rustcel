@@ -132,12 +132,33 @@ struct AxisRun {
 struct AxisPage {
     body: Range<i32>,
     titles: Range<i32>,
+    manual_start: Option<i32>,
 }
 
 struct AreaPages {
+    range: GridRange,
     rows: Vec<AxisPage>,
     columns: Vec<AxisPage>,
     end: usize,
+}
+
+/// A page boundary drawn above a row or to the left of a column in the worksheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridPageEdge {
+    Outline,
+    Automatic,
+    Manual { before: i32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridPrintPage {
+    pub area: GridRange,
+    pub body: GridRange,
+    pub number: i64,
+    pub top: GridPageEdge,
+    pub left: GridPageEdge,
+    pub last_row_page: bool,
+    pub last_column_page: bool,
 }
 
 impl Book {
@@ -330,7 +351,12 @@ impl Book {
                     return None;
                 }
                 end += rows.len() * columns.len();
-                Some(AreaPages { rows, columns, end })
+                Some(AreaPages {
+                    range: area,
+                    rows,
+                    columns,
+                    end,
+                })
             })
             .collect();
         preview.scale = scale;
@@ -420,6 +446,70 @@ impl PrintPreview {
 
     pub fn page_count(&self) -> usize {
         self.areas.last().map_or(0, |area| area.end)
+    }
+
+    /// Only visit pages with at least one displayed row and column. Frozen panes can
+    /// cause large gaps in these lists, so a bounding rectangle can be misleading.
+    pub fn grid_pages(&self, rows: &[i32], columns: &[i32]) -> Vec<GridPrintPage> {
+        fn displayed_pages(axis: &[AxisPage], indices: &[i32]) -> Vec<usize> {
+            let mut pages = Vec::new();
+            for &index in indices {
+                let page = axis.partition_point(|page| page.body.end <= index);
+                if pages.last() != Some(&page)
+                    && axis
+                        .get(page)
+                        .is_some_and(|page| page.body.contains(&index))
+                {
+                    pages.push(page);
+                }
+            }
+            pages
+        }
+        fn leading_edge(index: usize, page: &AxisPage) -> GridPageEdge {
+            if index == 0 {
+                GridPageEdge::Outline
+            } else {
+                page.manual_start
+                    .map_or(GridPageEdge::Automatic, |before| GridPageEdge::Manual {
+                        before,
+                    })
+            }
+        }
+
+        let mut pages = Vec::new();
+        let mut first = i64::from(self.settings.first_page_number.unwrap_or(1));
+        let mut previous_end = 0;
+        for area in &self.areas {
+            let selected_rows = displayed_pages(&area.rows, rows);
+            let selected_columns = displayed_pages(&area.columns, columns);
+            for row in selected_rows {
+                let row_page = &area.rows[row];
+                for &column in &selected_columns {
+                    let col_page = &area.columns[column];
+                    let offset = match self.settings.page_order {
+                        PrintPageOrder::DownThenOver => column * area.rows.len() + row,
+                        PrintPageOrder::OverThenDown => row * area.columns.len() + column,
+                    };
+                    pages.push(GridPrintPage {
+                        area: area.range,
+                        body: GridRange {
+                            top: row_page.body.start,
+                            bottom: self.rows.last_visible(&row_page.body),
+                            left: col_page.body.start,
+                            right: self.columns.last_visible(&col_page.body),
+                        },
+                        number: first + offset as i64,
+                        top: leading_edge(row, row_page),
+                        left: leading_edge(column, col_page),
+                        last_row_page: row + 1 == area.rows.len(),
+                        last_column_page: column + 1 == area.columns.len(),
+                    });
+                }
+            }
+            first += (area.end - previous_end) as i64;
+            previous_end = area.end;
+        }
+        pages
     }
 
     pub fn heading_size(&self) -> [f64; 2] {
@@ -592,6 +682,13 @@ impl Axis {
         self.first_past(span, origin) - 1
     }
 
+    fn last_visible(&self, span: &Range<i32>) -> i32 {
+        self.first_past(
+            span.start + 1..span.end + 1,
+            self.offset(span.end).next_down(),
+        ) - 1
+    }
+
     fn first_past(&self, span: Range<i32>, target: f64) -> i32 {
         if let Self::Dense(offsets) = self {
             let limits = (span.start - 1) as usize..(span.end - 1) as usize;
@@ -619,6 +716,7 @@ impl Axis {
     ) -> Vec<AxisPage> {
         let mut pages = Vec::new();
         let mut start = self.visible_from(area.clone());
+        let mut manual_start = None;
         let mut breaks = breaks
             .iter()
             .filter(|entry| entry.manual && entry.intersects(across.start, across.end - 1))
@@ -644,7 +742,9 @@ impl Axis {
             pages.push(AxisPage {
                 body: start..end,
                 titles,
+                manual_start,
             });
+            manual_start = (limit < area.end && limit <= end).then_some(limit);
             start = end;
         }
         pages
@@ -669,7 +769,106 @@ impl Axis {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::{PageBreakAction, PrintScale, blank};
+    use crate::book::{PageBreakAction, PageBreakDirection, PrintScale, blank};
+
+    #[test]
+    fn page_break_grid_retains_manual_cuts_after_hidden_lines_and_skips_undisplayed_pages() {
+        let mut book = blank();
+        book.set_user_input(0, 250, 20, "Fim".into()).unwrap();
+        let area = GridRange::between((1, 1), (250, 20));
+        book.edit_print_area(0, Some(area)).unwrap();
+        book.edit_page_breaks(
+            0,
+            GridRange::between((4, 1), (4, 16_384)),
+            PageBreakAction::Insert,
+        )
+        .unwrap();
+        let sheet = book.workbook.worksheet_mut(0).unwrap();
+        for row in 4..=6 {
+            sheet.set_row_hidden(row, true).unwrap();
+        }
+        let preview = book.print_preview(0).unwrap();
+        let display = preview.grid_pages(&[1, 7, 249], &[2]);
+        assert_eq!(display.len(), 3);
+        assert_eq!(display[0].body.bottom, 3);
+        assert_eq!(display[1].top, GridPageEdge::Manual { before: 4 });
+        assert_eq!(display[1].body.top, 7);
+        assert_eq!(display[2].top, GridPageEdge::Automatic);
+        assert!(display[2].number > display[1].number + 1);
+        let first = preview.page((display[1].number - 1) as usize).unwrap();
+        assert_eq!(first.body.top, display[1].body.top);
+
+        let mut moved = book
+            .move_page_break(
+                0,
+                PageBreakDirection::Horizontal,
+                area,
+                7,
+                Some(4),
+                Some(10),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(book.page_breaks(0).0[0].before, 10);
+        moved.swap(&mut book).unwrap();
+        assert_eq!(book.page_breaks(0).0[0].before, 4);
+    }
+
+    #[test]
+    fn moving_an_automatic_cut_creates_a_manual_cut_and_fit_preserves_it() {
+        let mut book = blank();
+        let area = GridRange::between((1, 1), (120, 4));
+        book.edit_print_area(0, Some(area)).unwrap();
+        let rows: Vec<_> = (1..=120).collect();
+        let pages = book.print_preview(0).unwrap().grid_pages(&rows, &[1]);
+        let cut = pages
+            .iter()
+            .find(|page| page.top == GridPageEdge::Automatic)
+            .unwrap()
+            .body
+            .top;
+        let shifted = cut - 3;
+        assert!(
+            book.move_page_break(0, PageBreakDirection::Horizontal, area, cut, None, None,)
+                .unwrap()
+                .is_none()
+        );
+        let mut moved = book
+            .move_page_break(
+                0,
+                PageBreakDirection::Horizontal,
+                area,
+                cut,
+                None,
+                Some(shifted),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(book.page_breaks(0).0[0].before, shifted);
+        assert_eq!(
+            book.print_preview(0).unwrap().page(0).unwrap().body.bottom,
+            shifted - 1
+        );
+
+        let mut settings = book.page_settings(0);
+        settings.scale.mode = PrintScaleMode::FitPages;
+        book.edit_print_configuration(0, settings, None).unwrap();
+        assert!(
+            book.move_page_break(
+                0,
+                PageBreakDirection::Horizontal,
+                area,
+                shifted,
+                Some(shifted),
+                None,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(book.page_breaks(0).0[0].manual);
+        moved.swap(&mut book).unwrap();
+        assert!(book.page_breaks(0).0.is_empty());
+    }
 
     #[test]
     fn workbook_keeps_sheet_order_paper_and_continuous_numbering_with_explicit_resets() {

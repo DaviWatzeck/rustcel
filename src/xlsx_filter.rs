@@ -881,6 +881,7 @@ struct WorksheetView {
 pub(crate) struct SheetViewOptions {
     pub hide_headings: bool,
     pub show_formulas: bool,
+    pub page_break_preview: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -916,6 +917,8 @@ fn worksheet_view(xml: &str) -> Result<WorksheetView> {
                 );
                 view.options.show_formulas =
                     matches!(attr(&tag, "showFormulas")?.as_deref(), Some("1" | "true"));
+                view.options.page_break_preview =
+                    attr(&tag, "view")?.as_deref() == Some("pageBreakPreview");
                 top_left = attr(&tag, "topLeftCell")?.as_deref().and_then(coordinate);
             }
             Event::Start(tag) if tag.local_name().as_ref() == "pane" => {
@@ -2422,6 +2425,9 @@ pub(crate) fn write_workbook_with_parts(
             }
             if options.show_formulas {
                 header.insert_str(attrs, r#" showFormulas="1""#);
+            }
+            if options.page_break_preview {
+                header.insert_str(attrs, r#" view="pageBreakPreview""#);
             }
         }
         let filter = names.get(name);

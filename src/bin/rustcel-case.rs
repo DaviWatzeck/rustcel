@@ -2739,6 +2739,50 @@ fn replay_print_output_options() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_page_break_view(destination: Option<&String>) -> book::Result<()> {
+    use book::{GridPageEdge, GridRange, PageBreakAction};
+    let mut model = book::blank();
+    model.set_user_input(0, 1, 1, "Referência".into())?;
+    model.set_user_input(0, 120, 8, "Fim".into())?;
+    model.add_sheet("Resumo")?;
+    let area = GridRange::between((1, 1), (120, 8));
+    model.edit_print_area(0, Some(area))?;
+    model.edit_page_breaks(
+        0,
+        GridRange::between((12, 4), (12, 4)),
+        PageBreakAction::Insert,
+    )?;
+    model.set_sheet_page_break_preview(0, true)?;
+
+    let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let default_path = temp.path().join("visualizacao.xlsx");
+    let path = destination.map_or(default_path.as_path(), Path::new);
+    book::save(&model, path)?;
+    let (mut reopened, limitations) = book::open(path)?;
+    if !limitations.is_empty() {
+        return Err(format!("Limitações ao reabrir a planilha: {limitations:?}"));
+    }
+    let preview = reopened.print_preview(0)?;
+    let rows: Vec<_> = (1..=120).collect();
+    let columns: Vec<_> = (1..=8).collect();
+    let pages = preview.grid_pages(&rows, &columns);
+    let enabled = reopened.sheet_in_page_break_preview(0);
+    let other_sheet_normal = !reopened.sheet_in_page_break_preview(1);
+    reopened.set_sheet_page_break_preview(0, false)?;
+    println!(
+        "{}",
+        json!({
+            "automatic_row": pages.iter().any(|page| page.top == GridPageEdge::Automatic),
+            "manual_column": pages.iter().any(|page| page.left == GridPageEdge::Manual { before: 4 }),
+            "manual_row": pages.iter().any(|page| page.top == GridPageEdge::Manual { before: 12 }),
+            "normal_view": !reopened.sheet_in_page_break_preview(0),
+            "other_sheet_normal": other_sheet_normal,
+            "page_break_view": enabled,
+        }),
+    );
+    Ok(())
+}
+
 fn replay_print_preview(path: Option<&String>) -> book::Result<()> {
     use book::{PageBreakAction, PagePaper, PageSettings, PrintCellErrors};
 
@@ -3309,6 +3353,9 @@ fn run() -> book::Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "print-preview") {
         return replay_print_preview(args.get(1));
+    }
+    if args.first().is_some_and(|arg| arg == "page-break-view") {
+        return replay_page_break_view(args.get(1));
     }
     if args.first().is_some_and(|arg| arg == "page-breaks") {
         return replay_page_breaks();

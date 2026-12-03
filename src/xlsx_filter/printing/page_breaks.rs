@@ -7,7 +7,7 @@ use quick_xml::{Reader, events::Event};
 
 use super::{Result, attr};
 use crate::{
-    book::GridRange,
+    book::{GridRange, PageBreakDirection},
     formula_rows::{GridTransform, LAST_COLUMN, LAST_ROW},
 };
 
@@ -175,6 +175,45 @@ impl PageBreaks {
         }
         if selection.left > 1 && !whole_rows {
             change_axis(&mut self.columns, selection.left, LAST_ROW, insert, None)?;
+        }
+        Ok(())
+    }
+
+    pub fn reposition(
+        &mut self,
+        direction: PageBreakDirection,
+        area: GridRange,
+        manual_at: Option<i32>,
+        destination: Option<i32>,
+    ) -> Result<()> {
+        let (axis, across_first, across_last, span) = match direction {
+            PageBreakDirection::Horizontal => {
+                (&mut self.rows.entries, area.left, area.right, LAST_COLUMN)
+            }
+            PageBreakDirection::Vertical => (&mut self.columns, area.top, area.bottom, LAST_ROW),
+        };
+        if let Some(before) = manual_at {
+            if destination.is_some_and(|target| {
+                axis.iter().any(|b| {
+                    b.before == target && b.manual && b.intersects(across_first, across_last)
+                })
+            }) {
+                return Ok(());
+            }
+            let Some(index) = axis.iter().position(|b| {
+                b.before == before && b.manual && b.intersects(across_first, across_last)
+            }) else {
+                return Ok(());
+            };
+            let mut entry = axis.remove(index);
+            if let Some(target) = destination {
+                entry.before = target;
+                entry.owner = None;
+                let index = axis.partition_point(|b| b.before < target);
+                axis.insert(index, entry);
+            }
+        } else if let Some(target) = destination {
+            change_axis(axis, target, span, true, None)?;
         }
         Ok(())
     }
