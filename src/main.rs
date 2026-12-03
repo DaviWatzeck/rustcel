@@ -26,6 +26,7 @@ mod sort_ui;
 mod text_columns_ui;
 mod ui_preferences;
 mod validation_ui;
+mod watch_ui;
 mod workspace_ui;
 
 use cell_editor::{
@@ -266,6 +267,7 @@ enum SheetEdit {
     Dimension(DimensionEdit),
     PrintArea(PrintAreaEdit),
     Names(DefinedNameEdit),
+    Watches(book::WatchEdit),
     Panes {
         sheet: usize,
         rows: i32,
@@ -293,6 +295,10 @@ impl SheetEdit {
             Self::Dimension(edit) => edit.swap(book),
             Self::PrintArea(edit) => edit.swap(book),
             Self::Names(edit) => {
+                edit.swap(book);
+                Ok(())
+            }
+            Self::Watches(edit) => {
                 edit.swap(book);
                 Ok(())
             }
@@ -719,6 +725,7 @@ struct App {
     goal_seek_dialog: Option<goal_seek_ui::Dialog>,
     data_table_dialog: Option<data_table_ui::Dialog>,
     formula_audit: formula_audit_ui::AuditView,
+    watch_window: watch_ui::WatchWindow,
     scenarios_dialog: Option<scenarios_ui::Dialog>,
     duplicates_dialog: Option<DuplicatesDialog>,
     series_dialog: Option<SeriesDialog>,
@@ -877,6 +884,7 @@ impl App {
             goal_seek_dialog: None,
             data_table_dialog: None,
             formula_audit: formula_audit_ui::AuditView::default(),
+            watch_window: watch_ui::WatchWindow::default(),
             scenarios_dialog: None,
             duplicates_dialog: None,
             series_dialog: None,
@@ -1937,6 +1945,7 @@ impl App {
         self.goal_seek_dialog = None;
         self.data_table_dialog = None;
         self.formula_audit = formula_audit_ui::AuditView::default();
+        self.watch_window = watch_ui::WatchWindow::default();
         self.scenarios_dialog = None;
         self.duplicates_dialog = None;
         self.series_dialog = None;
@@ -6309,6 +6318,7 @@ impl App {
             && self.go_to_dialog.is_none()
             && self.names_dialog.is_none()
             && self.formula_names.is_none()
+            && !self.adding_watch()
             && self.selection_names_dialog.is_none()
             && self.delete_dialog.is_none()
             && self.merge_confirmation.is_none()
@@ -6925,6 +6935,7 @@ impl App {
                 }
             });
 
+        self.show_watch_panel(ctx, true);
         let picker_header = self.picker.as_ref().and_then(|pane| pane.header);
         let mut filter_menu_anchor = None;
         let mut validation_anchor = None;
@@ -7813,6 +7824,8 @@ impl App {
         self.show_names(ctx);
         self.show_formula_names(ctx);
         self.show_formula_audit(ctx);
+        self.show_watch_panel(ctx, false);
+        self.show_add_watch(ctx);
         self.show_selection_names(ctx);
         self.show_go_to_dialog(ctx);
         self.show_table_dialog(ctx);
@@ -10187,6 +10200,71 @@ mod tests {
             egui::PointerButton::Primary,
         );
         assert!(app.format_dialog.is_some());
+    }
+
+    #[test]
+    fn watch_window_follows_other_tabs_and_recalculates_without_leaving_the_grid() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.add_sheet("Resumo").unwrap();
+        book.paste_text(0, (1, 1), "7\t=A1*6").unwrap();
+        book.paste_text(1, (2, 3), "=Planilha1!B1+1").unwrap();
+        book.edit_defined_name(
+            book::NameChange::Create {
+                name: "Resultado".into(),
+                scope: None,
+            },
+            Some((1, GridRange::between((2, 3), (2, 3)))),
+        )
+        .unwrap();
+        app.load(book, "Modelo".into());
+        app.commands = Commands::Formulas;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let pos = visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, pos, egui::PointerButton::Primary);
+        };
+        click(&mut app, "Janela de Inspeção");
+        click(&mut app, "Adicionar inspeção…");
+        frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("watch_address")));
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                shortcut(Key::A, egui::Modifiers::COMMAND),
+                egui::Event::Text("Resultado".into()),
+            ],
+        );
+        click(&mut app, "Adicionar");
+        assert_eq!(
+            app.model.as_ref().unwrap().watch_addresses(),
+            [SearchAddress {
+                sheet: 1,
+                row: 2,
+                column: 3
+            }]
+        );
+        let watched = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&watched, "43").is_some());
+        assert!(visible_label(&watched, "Resultado").is_some());
+        assert_eq!(app.sheet, 0);
+        assert!(app.edit_cell("9".into()));
+        let updated = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&updated, "55").is_some());
+        click(&mut app, "Fixar no rodapé");
+        let docked = frame(&mut app, &ctx, vec![]);
+        let row = visible_label(&docked, "$C$2").unwrap();
+        click_position(&mut app, &ctx, row, egui::PointerButton::Primary);
+        click_position(&mut app, &ctx, row, egui::PointerButton::Primary);
+        assert_eq!((app.sheet, app.active), (1, (2, 3)));
+        click(&mut app, "Excluir inspeção");
+        assert!(app.model.as_ref().unwrap().watch_addresses().is_empty());
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.model.as_ref().unwrap().watch_addresses().len(), 1);
     }
 
     #[test]

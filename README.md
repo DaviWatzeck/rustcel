@@ -136,6 +136,12 @@ Em **Fórmulas → Auditoria de fórmulas**, marque **Mostrar fórmulas** ou pre
 
 A configuração é individual por aba e é gravada no XLSX. Os cálculos e as larguras salvas das colunas são preservados ao alternar.
 
+## Janela de Inspeção
+
+Abra **Fórmulas → Auditoria de fórmulas → Janela de Inspeção**. Escolha **Adicionar inspeção…** para acompanhar uma célula, um intervalo ou um nome definido. A janela mostra o valor atualizado e a fórmula, inclusive de outras abas da pasta.
+
+Clique duas vezes em uma entrada para ir à célula. Use **Fixar no rodapé** para deixar a inspeção abaixo da grade. **Excluir inspeção** remove as entradas selecionadas. A lista é gravada no XLSX.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

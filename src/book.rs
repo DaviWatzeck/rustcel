@@ -9,7 +9,7 @@ use crate::{
     },
     xlsx_filter::{
         self, DataValidations, PackageMetadata, PrintRanges, SavedFilter, SavedPrintLayout,
-        SavedSort, SavedTable, ScenarioSet, SheetViewOptions, is_print_name,
+        SavedSort, SavedTable, ScenarioSet, SheetViewOptions, WatchCells, is_print_name,
     },
 };
 use chrono::{Local, NaiveDate};
@@ -54,6 +54,7 @@ mod table;
 mod tabs;
 mod totals;
 mod validation;
+mod watches;
 pub use crate::xlsx_filter::SheetPosition;
 pub use crate::xlsx_filter::{Scenario, ScenarioInput, ScenarioValue};
 pub use advanced_filter::{AdvancedFilterOptions, AdvancedFilterPlan};
@@ -95,6 +96,7 @@ pub use validation::{
     DropdownList, ListAlert, ListChoices, ListOrigin, ListSettings, ListValidationEdit,
     ValidationConfirmation, ValueEntry,
 };
+pub use watches::WatchEdit;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const MIN_ZOOM: u16 = 10;
@@ -126,6 +128,7 @@ pub struct Book {
     print_layouts: HashMap<u32, SavedPrintLayout>,
     data_validations: HashMap<u32, DataValidations>,
     scenarios: HashMap<u32, ScenarioSet>,
+    watched_cells: HashMap<u32, WatchCells>,
     table_parts: HashMap<String, SavedTable>,
     zoom_scales: HashMap<u32, u16>,
     sheet_positions: HashMap<u32, SheetPosition>,
@@ -315,6 +318,7 @@ struct CellRangeEdit {
     links: Option<HashMap<(i32, i32), Link>>,
     merges: Option<Vec<MergedCell>>,
     scenarios: Option<ScenarioSet>,
+    watches: Option<WatchCells>,
 }
 
 impl Book {
@@ -528,6 +532,13 @@ impl Book {
                 .scenarios
                 .get(&sheet)
                 .and_then(|set| set.remap(sheet, transform)),
+            watches: self.watched_cells.get(&sheet).and_then(|cells| {
+                let updated: WatchCells = cells
+                    .iter()
+                    .filter_map(|&(row, column)| transform.map_cell(sheet, row, column))
+                    .collect();
+                (updated != *cells).then_some(updated)
+            }),
         })
     }
 
@@ -561,6 +572,9 @@ impl Book {
         }
         if let Some(scenarios) = &mut edit.scenarios {
             std::mem::swap(self.scenarios.entry(sheet).or_default(), scenarios);
+        }
+        if let Some(cells) = &mut edit.watches {
+            self.swap_watches(sheet, cells);
         }
     }
 
@@ -2105,6 +2119,7 @@ pub fn blank() -> Book {
         print_layouts: HashMap::new(),
         data_validations: HashMap::new(),
         scenarios: HashMap::new(),
+        watched_cells: HashMap::new(),
         table_parts: HashMap::new(),
         zoom_scales: HashMap::new(),
         sheet_positions: HashMap::new(),
@@ -2332,6 +2347,7 @@ pub fn open_with_progress(
             print_layouts: parts.print_layouts,
             data_validations: parts.data_validations,
             scenarios: parts.scenarios,
+            watched_cells: parts.watches,
             table_parts: parts.tables,
             zoom_scales: parts.zoom_scales,
             sheet_positions: parts.sheet_positions,
@@ -2522,6 +2538,7 @@ pub fn save_with_revision(
         && book.print_layouts.is_empty()
         && book.data_validations.is_empty()
         && book.scenarios.values().all(|set| set.entries.is_empty())
+        && book.watched_cells.is_empty()
         && book.zoom_scales.is_empty()
         && book.sheet_positions.is_empty()
         && book.view_options.is_empty()
@@ -2545,7 +2562,7 @@ pub fn save_with_revision(
             &book.saved_sorts,
             &book.print_layouts,
             &book.data_validations,
-            &book.scenarios,
+            (&book.scenarios, &book.watched_cells),
             (&book.zoom_scales, &book.sheet_positions),
             &book.view_options,
             &book.table_parts,

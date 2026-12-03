@@ -3500,13 +3500,26 @@ impl App {
                     Layout::top_down(Align::Min),
                     |ui| self.show_formula_trace_commands(ui, ctx, enabled, height),
                 );
-                let mut show = self
-                    .model
-                    .as_ref()
-                    .is_some_and(|book| book.sheet_shows_formulas(self.sheet));
-                if workspace_check(ui, enabled, &mut show, "Mostrar fórmulas") {
-                    self.toggle_sheet_formulas();
-                }
+                ui.vertical(|ui| {
+                    let mut show = self
+                        .model
+                        .as_ref()
+                        .is_some_and(|book| book.sheet_shows_formulas(self.sheet));
+                    if workspace_check(ui, enabled, &mut show, "Mostrar fórmulas") {
+                        self.toggle_sheet_formulas();
+                    }
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new("Janela de Inspeção")
+                                .selected(self.watch_window.open),
+                        )
+                        .on_hover_text("Acompanhar valores e fórmulas de outras abas")
+                        .clicked()
+                    {
+                        self.watch_window.open = !self.watch_window.open;
+                    }
+                });
             });
         });
         let (edit_width, centering) = if compact {

@@ -1420,6 +1420,27 @@ fn replay_show_formulas() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_watches() -> book::Result<()> {
+    let input: i32 =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.add_sheet("Resumo")?;
+    book.paste_text(0, (1, 1), &format!("{input}\t=A1*6"))?;
+    book.paste_text(1, (2, 3), "=Planilha1!B1+1")?;
+    let (added, _) = book.add_watches(1, [(2, 3), (2, 3)])?;
+    let mut insert = book::insertion(&book, 1, 2, 2)?;
+    insert.swap(&mut book)?;
+    let watch = book.watch_addresses()[0];
+    let before = cell(&book, watch.sheet, watch.row, watch.column);
+    book.paste_text(0, (1, 1), &(input + 2).to_string())?;
+    let after = cell(&book, watch.sheet, watch.row, watch.column);
+    println!(
+        "{}",
+        json!({"added":added,"after":after,"before":before,"watch":watch})
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2172,6 +2193,7 @@ fn run() -> book::Result<()> {
         Some("data-table") => return replay_data_table(),
         Some("formula-audit") => return replay_formula_audit(),
         Some("show-formulas") => return replay_show_formulas(),
+        Some("watch-window") => return replay_watches(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {
