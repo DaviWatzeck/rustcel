@@ -3501,6 +3501,9 @@ impl App {
                     |ui| self.show_formula_trace_commands(ui, ctx, enabled, height),
                 );
                 ui.vertical(|ui| {
+                    ui.spacing_mut().interact_size.y = height;
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    ui.spacing_mut().button_padding.y = 1.;
                     let mut show = self
                         .model
                         .as_ref()
@@ -3522,10 +3525,10 @@ impl App {
                     if ui
                         .add_enabled(
                             enabled,
-                            egui::Button::new(
-                                egui::RichText::new("Verificação de Erros…").size(12.),
-                            ),
+                            egui::Button::new("Verificar erros…")
+                                .wrap_mode(egui::TextWrapMode::Extend),
                         )
+                        .on_hover_text("Abrir Verificação de Erros na aba atual")
                         .clicked()
                     {
                         self.start_formula_check(ctx, self.sheet);

@@ -10259,7 +10259,7 @@ mod tests {
         }).count()
         };
         assert_eq!(count_markers(&frame(&mut app, &ctx, vec![])), 2);
-        click(&mut app, "Verificação de Erros…");
+        click(&mut app, "Verificar erros…");
         finish_job(&mut app, &ctx);
         assert_eq!(app.active, (1, 2));
         assert!(visible_label(&frame(&mut app, &ctx, vec![]), "Planilha1!B1").is_some());
