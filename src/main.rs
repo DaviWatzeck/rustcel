@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod advanced_filter_ui;
+mod busy_view;
 mod cell_editor;
 mod conditional_ui;
 mod consolidate_ui;
@@ -14,6 +15,8 @@ mod go_to;
 mod goal_seek_ui;
 mod grid_style;
 mod names_ui;
+#[cfg(all(test, windows))]
+mod responsiveness_bench;
 mod save_dialog;
 mod scenarios_ui;
 mod selection_names_ui;
@@ -763,6 +766,10 @@ struct App {
     pending_transition: Option<WorkbookTransition>,
     allow_close: bool,
     measure_delete: Option<(PathBuf, bool)>,
+    busy_started: Option<Instant>,
+    last_grid: busy_view::PanelView,
+    last_tabs: busy_view::PanelView,
+    last_grid_zoom: u16,
     measurement: Option<serde_json::Value>,
 }
 
@@ -917,6 +924,10 @@ impl App {
             pending_transition: None,
             allow_close: false,
             measure_delete: measurement.map(|path| (path, false)),
+            busy_started: None,
+            last_grid: busy_view::PanelView::default(),
+            last_tabs: busy_view::PanelView::default(),
+            last_grid_zoom: book::DEFAULT_ZOOM,
             measurement: None,
         };
         if let Some(path) = path {
@@ -984,8 +995,12 @@ impl App {
         let (send, recv) = mpsc::channel();
         self.task = Some(recv);
         self.busy = label;
+        self.busy_started = Some(Instant::now());
         std::thread::spawn(move || {
-            let _ = send.send(job());
+            if let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                let _ = send.send(result);
+            }
+            drop(send);
             ctx.request_repaint();
         });
     }
@@ -1032,6 +1047,7 @@ impl App {
             }
         };
         self.task = None;
+        self.busy_started = None;
         self.opening_workbook = None;
         self.saving_workbook = None;
         self.selection_summary = None;
@@ -1882,7 +1898,15 @@ impl App {
                 }
                 self.load_active();
             }
-            Finished::Error(e) => self.status = format!("Falha na operação · {e}"),
+            Finished::Error(e) => {
+                self.status = if self.can_recover_view() {
+                    format!(
+                        "Falha na operação · {e} Última visualização · Abra o arquivo novamente em Arquivo."
+                    )
+                } else {
+                    format!("Falha na operação · {e}")
+                };
+            }
         }
     }
 
@@ -1891,6 +1915,9 @@ impl App {
         self.tab_strip_view = model.tab_strip_view();
         self.restore_tab_strip = true;
         self.model = Some(model);
+        self.last_grid = busy_view::PanelView::default();
+        self.last_tabs = busy_view::PanelView::default();
+        self.last_grid_zoom = book::DEFAULT_ZOOM;
         self.grid_viewport = GridViewport::default();
         self.selection_summary = None;
         self.header_resize = None;
@@ -2579,13 +2606,17 @@ impl App {
     fn sheet_view(&self) -> (u16, bool) {
         self.model
             .as_ref()
-            .map_or((book::DEFAULT_ZOOM, true), |book| {
+            .map_or((self.last_grid_zoom, true), |book| {
                 let grid_lines = book
                     .workbook
                     .worksheet(self.sheet)
                     .is_ok_and(|sheet| sheet.show_grid_lines);
                 (book.sheet_zoom(self.sheet), grid_lines)
             })
+    }
+
+    fn can_recover_view(&self) -> bool {
+        self.model.is_none() && self.task.is_none() && self.last_grid.available()
     }
 
     fn change_sheet_view(&mut self, zoom: u16, grid_lines: bool) {
@@ -6830,7 +6861,18 @@ impl App {
                     .as_ref()
                     .map_or_else(|| self.selection(), |areas| areas.bounds());
                 let (metrics, pending) = self.selection_metrics(ctx, range);
-                let status = if pointing
+                let busy_status = self.busy_started.map(|started| {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                    let seconds = started.elapsed().as_secs();
+                    if seconds > 0 {
+                        format!("{} · {seconds} s", self.busy)
+                    } else {
+                        self.busy.to_owned()
+                    }
+                });
+                let status = if let Some(status) = &busy_status {
+                    status
+                } else if pointing
                     && self
                         .cell_editor
                         .as_ref()
@@ -6873,7 +6915,13 @@ impl App {
                 bottom: 3,
             }))
             .show(ctx, |ui| {
-                self.show_sheet_tabs(ui, ctx, editable, editing, pointing)
+                if self.model.is_some() {
+                    let capture = busy_view::Capture::begin(ui);
+                    self.show_sheet_tabs(ui, ctx, editable, editing, pointing);
+                    capture.finish(ui, &mut self.last_tabs);
+                } else {
+                    self.last_tabs.paint(ui, true);
+                }
             });
 
         let picker_header = self.picker.as_ref().and_then(|pane| pane.header);
@@ -6911,11 +6959,12 @@ impl App {
                     return;
                 }
                 let Some(model) = &self.model else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(self.busy);
-                    });
+                    if !self.last_grid.paint(ui, false) {
+                        ui.centered_and_justified(|ui| ui.label(self.busy));
+                    }
                     return;
                 };
+                let capture = busy_view::Capture::begin(ui);
                 let mut clicked = None;
                 let mut table_filter = None;
                 let mut copy_visible_from_menu = None;
@@ -7608,6 +7657,8 @@ impl App {
                     ),
                 };
                 let mut validation_arrow_clicked = false;
+                capture.finish(ui, &mut self.last_grid);
+                self.last_grid_zoom = model.sheet_zoom(sheet);
                 if let Some(anchor) = validation_anchor {
                     let response = anchor.arrow(ui, self.validation_choices.is_some());
                     validation_arrow_clicked = response.clicked();
@@ -10135,6 +10186,87 @@ mod tests {
             egui::PointerButton::Primary,
         );
         assert!(app.format_dialog.is_some());
+    }
+
+    #[test]
+    fn busy_filter_keeps_the_sheet_visible_through_redraws_and_resize() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.add_sheet("Resumo do teste").unwrap();
+        book.paste_text(
+            0,
+            (1, 1),
+            "Status\tRegistro\nSIM\tRegistro anterior\nNÃO\tRegistro filtrado",
+        )
+        .unwrap();
+        book.set_sheet_zoom(0, 125).unwrap();
+        app.load(book, "Teste".into());
+        app.select_cell((1, 1), false);
+        let normal = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&normal, "Registro anterior").is_some());
+        let mut book = app.model.take().unwrap();
+        let (release, wait) = mpsc::channel();
+        app.start(ctx.clone(), "Aplicando filtro…", move || {
+            wait.recv().unwrap();
+            let result = book
+                .filter_target(0, 1, 1)
+                .and_then(|target| book.edit_filter_values(target, vec!["NÃO".into()]));
+            Finished::Filtered(book, result)
+        });
+        for width in [1120., 950., 1300.] {
+            let running = frame_at(&mut app, &ctx, Vec2::new(width, 740.), vec![]);
+            for label in [
+                "Registro anterior",
+                "Resumo do teste",
+                "Aplicando filtro…",
+                "125%",
+            ] {
+                assert!(
+                    visible_label(&running, label).is_some(),
+                    "{label} at {width}"
+                );
+            }
+            assert!(app.task.is_some());
+        }
+        release.send(()).unwrap();
+        finish_job(&mut app, &ctx);
+        let done = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&done, "Registro anterior").is_none());
+        assert!(visible_label(&done, "Registro filtrado").is_some());
+        assert!(visible_label(&done, "Aplicando filtro…").is_none());
+        assert_eq!(app.filter.as_ref().unwrap().1, vec![3]);
+    }
+
+    #[test]
+    fn failed_work_uses_the_returned_book_or_preserves_a_recoverable_preview() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 1), "Antes da edição").unwrap();
+        app.load(book, "Teste".into());
+        frame(&mut app, &ctx, vec![]);
+        let book = app.model.take().unwrap();
+        app.start(ctx.clone(), "Formatando células…", move || {
+            Finished::Styled(book, Err("Ajuste indisponível".into()))
+        });
+        finish_job(&mut app, &ctx);
+        assert!(app.model.is_some());
+        assert_eq!(app.active, (1, 1));
+        assert!(app.status.contains("Ajuste indisponível"));
+
+        let (send, recv) = mpsc::channel();
+        app.model = None;
+        app.task = Some(recv);
+        drop(send);
+        let after = frame(&mut app, &ctx, vec![]);
+        assert!(app.can_recover_view());
+        assert!(app.status.contains("Última visualização"));
+        assert!(visible_label(&after, "Antes da edição").is_some());
+        app.load(book::blank(), "Outra pasta".into());
+        let replacement = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&replacement, "Antes da edição").is_none());
+        assert!(!app.can_recover_view());
     }
 
     #[test]

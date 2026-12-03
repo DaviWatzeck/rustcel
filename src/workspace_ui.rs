@@ -2347,7 +2347,10 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.;
                     ui.spacing_mut().button_padding.x = 10.;
-                    let file = ui.add_enabled(enabled, tab_button(ui, "Arquivo", false));
+                    let file = ui.add_enabled(
+                        enabled || self.can_recover_view(),
+                        tab_button(ui, "Arquivo", false),
+                    );
                     egui::Popup::menu(&file)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| self.show_file_actions(ui, ctx, editable));
