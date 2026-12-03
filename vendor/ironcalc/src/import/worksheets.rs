@@ -30,6 +30,9 @@ use ironcalc_base::{
 use thiserror::Error;
 
 use crate::error::XlsxError;
+use crate::outline_visibility::{
+    matches_native_visibility, read_axis, HiddenRanges, NAMESPACE as OUTLINE_VISIBILITY_NS,
+};
 
 use super::{
     conditional_formatting::load_conditional_formatting,
@@ -263,7 +266,12 @@ fn load_columns(ws: &XmlNode, default_width: f64) -> Result<Vec<Col>, XlsxError>
     Ok(cols)
 }
 
-fn load_outline(ws: &XmlNode, rows: &[(i32, i32, u8, bool)]) -> WorksheetOutline {
+fn load_outline(
+    ws: &XmlNode,
+    rows: &[(i32, i32, u8, bool)],
+    row_properties: &[ironcalc_base::types::Row],
+    column_properties: &[Col],
+) -> (WorksheetOutline, Option<HiddenRanges>, Option<HiddenRanges>) {
     let property = ws.children().find(|node| node.has_tag_name("sheetPr"))
         .and_then(|node| node.children().find(|node| node.has_tag_name("outlinePr")));
     let view = ws.children().find(|node| node.has_tag_name("sheetViews"))
@@ -285,14 +293,41 @@ fn load_outline(ws: &XmlNode, rows: &[(i32, i32, u8, bool)]) -> WorksheetOutline
             Some((node.attribute("min")?.parse().ok()?, node.attribute("max")?.parse().ok()?, level, collapsed))
         })
         .collect::<Vec<_>>();
-    WorksheetOutline {
+    let mut outline = WorksheetOutline {
         rows: AxisOutline::from_native(rows, summary_below, 1_048_576),
         columns: AxisOutline::from_native(&columns, summary_right, 16_384),
         summary_below,
         summary_right,
         show_symbols,
         apply_styles,
-    }
+    };
+    let extension = ws.children().find(|node| node.has_tag_name("extLst"))
+        .into_iter().flat_map(|node| node.children())
+        .find(|node| node.has_tag_name("ext") && node.attribute("uri") == Some(OUTLINE_VISIBILITY_NS))
+        .and_then(|node| node.children().find(|node| node.has_tag_name("outline")));
+    let read_extension = |tag, native: &AxisOutline, records: &[(i32, i32, u8, bool)], after, limit| {
+        let node = extension?.children().find(|node| node.has_tag_name(tag))?;
+        read_axis(
+            native, records, after, limit,
+            node.attribute_ns(OUTLINE_VISIBILITY_NS, "groups")?,
+            node.attribute_ns(OUTLINE_VISIBILITY_NS, "alsoHidden")?,
+        )
+    };
+    let rows_hidden = read_extension("rows", &outline.rows, rows, summary_below, 1_048_576)
+        .filter(|(axis, _)| matches_native_visibility(axis,
+            row_properties.iter().filter(|row| row.hidden).map(|row| (row.r, row.r))))
+        .map(|(axis, hidden)| {
+            outline.rows = axis;
+            hidden
+        });
+    let columns_hidden = read_extension("columns", &outline.columns, &columns, summary_right, 16_384)
+        .filter(|(axis, _)| matches_native_visibility(axis,
+            column_properties.iter().filter(|col| col.hidden).map(|col| (col.min, col.max))))
+        .map(|(axis, hidden)| {
+            outline.columns = axis;
+            hidden
+        });
+    (outline, rows_hidden, columns_hidden)
 }
 
 /// Sheet default column width in Excel character units, from
@@ -1039,20 +1074,21 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
     let dimension = load_dimension(ws);
 
     let sheet_view = get_sheet_view(ws);
-    let outline = load_outline(ws, &outline_rows);
+    let default_column_width = get_default_column_width(ws);
+    let mut cols = load_columns(ws, default_column_width)?;
+    let (outline, rows_hidden, columns_hidden) = load_outline(ws, &outline_rows, &rows, &cols);
+    let needs_outline_filter_recovery = rows_hidden.is_none() && !outline.rows.hidden_spans().is_empty();
     for row in &mut rows {
         if outline.rows.hides(row.r) {
-            row.hidden = false;
+            row.hidden &= rows_hidden.as_ref().is_some_and(|hidden| hidden.contains(row.r, row.r));
         }
     }
 
-    let default_column_width = get_default_column_width(ws);
-    let mut cols = load_columns(ws, default_column_width)?;
     for col in &mut cols {
         if outline.columns.hides(col.min)
             && outline.columns.hidden_spans().iter().any(|&(left, right)| left <= col.min && col.max <= right)
         {
-            col.hidden = false;
+            col.hidden &= columns_hidden.as_ref().is_some_and(|hidden| hidden.contains(col.min, col.max));
         }
     }
     let color = load_sheet_color(ws, theme)?;
@@ -1087,6 +1123,7 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
         Worksheet {
             dimension,
             outline,
+            needs_outline_filter_recovery,
             cols,
             rows,
             shared_formulas,

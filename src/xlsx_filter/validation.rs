@@ -11,7 +11,7 @@ use ironcalc::base::expressions::{
     types::CellReferenceRC,
     utils::number_to_column,
 };
-use ironcalc::{export::escape_xml, import::decode_xlsx_escapes};
+use ironcalc::{WORKSHEET_OUTLINE_EXTENSION, export::escape_xml, import::decode_xlsx_escapes};
 use quick_xml::{
     Reader,
     events::{BytesStart, Event},
@@ -208,6 +208,12 @@ impl DataValidations {
         let mut reader = Reader::from_str(xml);
         loop {
             match reader.read_event().map_err(|e| e.to_string())? {
+                Event::Start(tag)
+                    if tag.local_name().as_ref() == "ext"
+                        && attr(&tag, "uri")?.as_deref() == Some(WORKSHEET_OUTLINE_EXTENSION) =>
+                {
+                    reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
+                }
                 Event::Start(tag)
                     if tag.local_name().as_ref() == "ext"
                         && attr(&tag, "uri")?

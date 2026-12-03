@@ -125,6 +125,8 @@ Selecione um intervalo e, na guia **Dados**, abra o menu **Estrutura de Tópicos
 
 Para classificar um intervalo com linhas agrupadas, desagrupe essas linhas primeiro.
 
+Ao salvar pelo RUSTCEL, linhas e colunas ocultadas manualmente continuam ocultas quando o grupo é expandido após reabrir o XLSX. O arquivo também preserva o estado de grupos aninhados que usam a mesma linha ou coluna de resumo. Esses detalhes adicionais podem ser descartados por outros programas que regravem a pasta de trabalho.
+
 ## Classificar por cor ou ícone
 
 Em **Dados → Classificar**, escolha uma coluna e classifique por valor, cor da célula, cor da fonte ou ícone. Para cor e ícone, escolha o destaque e indique se os registros devem ficar no topo ou no final. Use **Adicionar nível** para combinar critérios, inclusive cores diferentes da mesma coluna. Os níveis mais altos têm prioridade.

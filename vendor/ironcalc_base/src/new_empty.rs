@@ -43,6 +43,7 @@ impl<'a> Model<'a> {
             cols: vec![],
             rows: vec![],
             outline: Default::default(),
+            needs_outline_filter_recovery: false,
             comments: vec![],
             dimension: "A1".to_string(),
             merged_cells: vec![],

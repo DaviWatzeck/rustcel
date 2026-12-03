@@ -352,7 +352,7 @@ impl Book {
         let AdvancedFilterPlan {
             sheet,
             options,
-            rows,
+            mut rows,
         } = plan;
         let source = options.source;
         let state = SavedFilter::for_advanced(
@@ -389,6 +389,10 @@ impl Book {
                 hidden,
             );
             book.recalculate_filter_dependents(sheet);
+            let outline = &book.workbook.worksheets[sheet as usize].outline.rows;
+            if !outline.hidden_spans().is_empty() {
+                rows.retain(|&row| !outline.hides(row));
+            }
             Ok(Some((filter, rows)))
         })
     }

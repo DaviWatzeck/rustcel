@@ -26,6 +26,7 @@ use ironcalc_base::{
 
 use crate::export::conditional_formatting::get_conditional_formatting_xml;
 use crate::export::styles_util::get_color_xml;
+use crate::outline_visibility::{render_axis, NAMESPACE as OUTLINE_VISIBILITY_NS};
 
 use super::{escape::escape_xml, xml_constants::XML_DECLARATION};
 
@@ -828,8 +829,32 @@ pub(crate) fn get_worksheet_xml<'a>(
         format!(r#"<selection activeCell="{active_cell}" sqref="{sqref}"/>"#)
     };
 
-    let (cf_sections, cf_ext_lst) =
+    let (cf_sections, mut extensions) =
         get_conditional_formatting_xml(&worksheet.conditional_formatting);
+
+    let rows = render_axis(
+        "rows",
+        &worksheet.outline.rows,
+        1_048_576,
+        worksheet.rows.iter().filter(|row| row.hidden).map(|row| (row.r, row.r)),
+    );
+    let columns = render_axis(
+        "columns",
+        &worksheet.outline.columns,
+        16_384,
+        worksheet.cols.iter().filter(|column| column.hidden).map(|column| (column.min, column.max)),
+    );
+    if !rows.is_empty() || !columns.is_empty() {
+        let extension = format!(
+            r#"<ext uri="{OUTLINE_VISIBILITY_NS}"><rc:outline xmlns:rc="{OUTLINE_VISIBILITY_NS}">{rows}{columns}</rc:outline></ext>"#
+        );
+        if let Some(end) = extensions.strip_suffix("</extLst>") {
+            let offset = end.len();
+            extensions.insert_str(offset, &extension);
+        } else {
+            extensions = format!("<extLst>{extension}</extLst>");
+        }
+    }
 
     let hyperlinks_section = get_hyperlinks_section(worksheet);
 
@@ -849,7 +874,7 @@ pub(crate) fn get_worksheet_xml<'a>(
         "{merge_cells_section}\
   {cf_sections}\
   {hyperlinks_section}\
-  {cf_ext_lst}\
+  {extensions}\
 </worksheet>"
     );
     WorksheetXml {

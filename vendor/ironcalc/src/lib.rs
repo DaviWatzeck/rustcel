@@ -48,6 +48,9 @@ pub mod error;
 pub mod export;
 pub mod import;
 pub mod util;
+
+mod outline_visibility;
+pub use outline_visibility::NAMESPACE as WORKSHEET_OUTLINE_EXTENSION;
 pub use ironcalc_base as base;
 
 #[cfg(feature = "mock_time")]

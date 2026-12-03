@@ -2113,10 +2113,52 @@ fn replay_outline() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_outline_visibility() -> book::Result<()> {
+    use book::{OutlineAction as Action, OutlineAxis as Axis};
+    let mut sheet = book::blank();
+    sheet.edit_rows_hidden(0, 5, 5, true)?;
+    sheet.edit_columns_hidden(0, 3, 3, true)?;
+    sheet.edit_outline(0, Axis::Rows, Action::Group(2, 6))?;
+    sheet.edit_outline(0, Axis::Rows, Action::Group(4, 6))?;
+    sheet.edit_outline(0, Axis::Rows, Action::ShowLevel(2))?;
+    sheet.edit_outline(0, Axis::Columns, Action::Group(2, 4))?;
+    sheet.edit_outline(0, Axis::Columns, Action::ShowLevel(1))?;
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = directory.path().join("outline-visibility.xlsx");
+    book::save(&sheet, &path)?;
+    let (mut reopened, limitations) = book::open(&path)?;
+    let visible_rows = |book: &book::Book| -> book::Result<Vec<i32>> {
+        (1..=7)
+            .map(|row| {
+                book.is_row_hidden(0, row)
+                    .map(|hidden| (!hidden).then_some(row))
+            })
+            .collect::<book::Result<Vec<_>>>()
+            .map(|rows| rows.into_iter().flatten().collect())
+    };
+    let collapsed_rows = visible_rows(&reopened)?;
+    reopened.edit_outline(0, Axis::Rows, Action::ShowLevel(3))?;
+    reopened.edit_outline(0, Axis::Columns, Action::ShowLevel(2))?;
+    println!(
+        "{}",
+        json!({
+            "collapsed_visible_rows": collapsed_rows,
+            "expanded_visible_rows": visible_rows(&reopened)?,
+            "manual_column_hidden": reopened.is_column_hidden(0, 3)?,
+            "outline_column_visible": !reopened.is_column_hidden(0, 2)?,
+            "limitations": limitations,
+        })
+    );
+    Ok(())
+}
+
 fn run() -> book::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "outline") {
         return replay_outline();
+    }
+    if args.first().is_some_and(|arg| arg == "outline-visibility") {
+        return replay_outline_visibility();
     }
     if args.first().is_some_and(|arg| arg == "deadline-scenario") {
         return run_deadline_scenario(&args[1..]);

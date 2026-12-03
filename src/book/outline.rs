@@ -167,6 +167,11 @@ impl Book {
 
     pub(super) fn restore_outline_filter_rows(&mut self) {
         for sheet in 0..self.workbook.worksheets.len() as u32 {
+            if !std::mem::take(
+                &mut self.workbook.worksheets[sheet as usize].needs_outline_filter_recovery,
+            ) {
+                continue;
+            }
             let spans = self.workbook.worksheets[sheet as usize]
                 .outline
                 .rows
@@ -261,8 +266,10 @@ pub(super) fn remap_outline(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::{GridRange, blank, insertion, open, save};
+    use crate::book::{AdvancedFilterOptions, GridRange, blank, insertion, open, save};
+    use crate::xlsx_filter::DataValidations;
     use ironcalc::base::cell::CellValue;
+    use std::{fs::File, io::Read};
 
     fn apply(book: &mut Book, axis: OutlineAxis, action: OutlineAction) -> OutlineEdit {
         book.edit_outline(0, axis, action).unwrap().unwrap()
@@ -353,6 +360,129 @@ mod tests {
         );
         edit.swap(&mut book).unwrap();
         assert_eq!(book.workbook.worksheets[0].outline, original);
+    }
+
+    #[test]
+    fn shared_summary_and_manual_visibility_survive_xlsx_with_validation_and_table() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Valor\n10\n20\n30\n40\n50")
+            .unwrap();
+        book.create_table(0, GridRange::between((1, 1), (6, 1)), "Registros", true)
+            .unwrap();
+        let validation = r#"<worksheet><extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}"><x14:dataValidations count="1"><x14:dataValidation type="whole" operator="greaterThan"><x14:formula1><xm:f>0</xm:f></x14:formula1><xm:sqref>A2:A6</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst></worksheet>"#;
+        book.data_validations
+            .insert(0, DataValidations::read(validation).unwrap().unwrap());
+        book.edit_rows_hidden(0, 5, 5, true).unwrap();
+        book.edit_columns_hidden(0, 5, 7, true).unwrap();
+        apply(&mut book, OutlineAxis::Rows, OutlineAction::Group(2, 6));
+        apply(&mut book, OutlineAxis::Rows, OutlineAction::Group(4, 6));
+        apply(&mut book, OutlineAxis::Rows, OutlineAction::ShowLevel(2));
+        apply(&mut book, OutlineAxis::Columns, OutlineAction::Group(4, 8));
+        apply(&mut book, OutlineAxis::Columns, OutlineAction::ShowLevel(1));
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("outline-with-validation.xlsx");
+        save(&book, &path).unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let mut xml = String::new();
+        zip.by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        assert_eq!(xml.matches("<extLst>").count(), 1);
+        assert!(xml.find("<tableParts").unwrap() < xml.find("<extLst>").unwrap());
+        assert!(xml.contains("<x14:dataValidations"));
+        assert!(xml.contains(r#"<row r="4" hidden="1" outlineLevel="2""#));
+        assert!(xml.contains(r#"<row r="7" collapsed="1""#));
+
+        let (mut reopened, limitations) = open(&path).unwrap();
+        assert!(limitations.is_empty(), "{limitations:?}");
+        assert!(reopened.has_validation(0));
+        assert!(reopened.workbook.tables.contains_key("Registros"));
+        assert_eq!(
+            reopened.workbook.worksheets[0].outline,
+            book.workbook.worksheets[0].outline
+        );
+        assert!(!reopened.is_row_hidden(0, 2).unwrap());
+        let mut expand = apply(
+            &mut reopened,
+            OutlineAxis::Rows,
+            OutlineAction::ShowLevel(3),
+        );
+        assert!(!reopened.is_row_hidden(0, 4).unwrap());
+        assert!(reopened.is_row_hidden(0, 5).unwrap());
+        expand.swap(&mut reopened).unwrap();
+        assert!(reopened.is_row_hidden(0, 4).unwrap());
+        apply(
+            &mut reopened,
+            OutlineAxis::Columns,
+            OutlineAction::ShowLevel(2),
+        );
+        assert!(!reopened.is_column_hidden(0, 4).unwrap());
+        assert!((5..=7).all(|column| reopened.is_column_hidden(0, column).unwrap()));
+        assert!(!reopened.is_column_hidden(0, 8).unwrap());
+    }
+
+    #[test]
+    fn advanced_filter_and_collapsed_outline_keep_independent_visibility() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Nome\nAna\nAna\nBia\nCaio")
+            .unwrap();
+        apply(&mut book, OutlineAxis::Rows, OutlineAction::Group(3, 4));
+        apply(&mut book, OutlineAxis::Rows, OutlineAction::ShowLevel(1));
+        let plan = book
+            .plan_advanced_filter(
+                0,
+                AdvancedFilterOptions {
+                    source: GridRange::between((1, 1), (5, 1)),
+                    criteria: None,
+                    unique: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            book.apply_advanced_filter(plan).unwrap().0.unwrap().1,
+            [2, 5]
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("outline-advanced.xlsx");
+        save(&book, &path).unwrap();
+        let (mut reopened, _) = open(&path).unwrap();
+        assert_eq!(reopened.saved_view(0).unwrap().1, [2, 5]);
+        apply(
+            &mut reopened,
+            OutlineAxis::Rows,
+            OutlineAction::ShowLevel(2),
+        );
+        assert_eq!(reopened.saved_view(0).unwrap().1, [2, 4, 5]);
+        assert!(reopened.is_row_hidden(0, 3).unwrap());
+    }
+
+    #[test]
+    fn opening_preserves_filter_results_until_the_user_reapplies_the_filter() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Estado\nSIM\nNÃO\nSIM").unwrap();
+        book.edit_toggle_range_auto_filter(0, GridRange::between((1, 1), (4, 1)))
+            .unwrap();
+        let target = book.filter_target(0, 1, 1).unwrap();
+        book.edit_filter_values(target, vec!["SIM".into()]).unwrap();
+        apply(&mut book, OutlineAxis::Rows, OutlineAction::Group(2, 3));
+        apply(&mut book, OutlineAxis::Rows, OutlineAction::ShowLevel(1));
+        book.update_cell_with_text(0, 3, 1, "SIM").unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pending-filter.xlsx");
+        save(&book, &path).unwrap();
+        let (mut reopened, _) = open(&path).unwrap();
+        apply(
+            &mut reopened,
+            OutlineAxis::Rows,
+            OutlineAction::ShowLevel(2),
+        );
+        assert_eq!(reopened.saved_view(0).unwrap().1, [2, 4]);
+        let (updated, _) = reopened.edit_reapply_filter(0, 1, 1).unwrap();
+        assert_eq!(updated.unwrap().1, [2, 3, 4]);
     }
 
     #[test]

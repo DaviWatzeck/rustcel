@@ -2405,6 +2405,7 @@ pub(crate) fn write_workbook_with_parts(
         if let Some(list) = validations {
             let offset = xml
                 .find("<hyperlinks")
+                .or_else(|| xml.rfind("<extLst>"))
                 .or_else(|| xml.rfind("</worksheet>"))
                 .ok_or("Planilha sem fechamento.")?;
             xml.insert_str(offset, &list.render(false));
@@ -2432,7 +2433,8 @@ pub(crate) fn write_workbook_with_parts(
         }
         if let Some(parts) = parts {
             let offset = xml
-                .rfind("</worksheet>")
+                .rfind("<extLst>")
+                .or_else(|| xml.rfind("</worksheet>"))
                 .ok_or("Planilha sem fechamento.")?;
             let payload = parts
                 .iter()
@@ -2447,10 +2449,19 @@ pub(crate) fn write_workbook_with_parts(
             );
         }
         if let Some(list) = validations {
-            let offset = xml
-                .rfind("</worksheet>")
-                .ok_or("Planilha sem fechamento.")?;
-            xml.insert_str(offset, &list.render(true));
+            let extension = list.render(true);
+            if let Some(content) = extension
+                .strip_prefix("<extLst>")
+                .and_then(|content| content.strip_suffix("</extLst>"))
+                && let Some(end) = xml.rfind("</extLst>")
+            {
+                xml.insert_str(end, content);
+            } else if !extension.is_empty() {
+                let offset = xml
+                    .rfind("</worksheet>")
+                    .ok_or("Planilha sem fechamento.")?;
+                xml.insert_str(offset, &extension);
+            }
         }
         if let Some(sort) = sort {
             xml.insert_str(0, &sort.0);

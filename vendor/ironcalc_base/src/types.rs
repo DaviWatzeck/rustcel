@@ -228,6 +228,8 @@ impl MergedCell {
 pub struct Worksheet {
     pub dimension: String,
     pub outline: crate::outline::WorksheetOutline,
+    /// An XLSX without visibility metadata can require restoring filter-hidden rows.
+    pub needs_outline_filter_recovery: bool,
     pub cols: Vec<Col>,
     pub rows: Vec<Row>,
     pub name: String,
