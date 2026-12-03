@@ -2656,6 +2656,48 @@ fn replay_page_breaks() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_page_settings() -> book::Result<()> {
+    use book::{PageMargins, PageOrientation, PagePaper, PageSettings};
+    let mut book = book::blank();
+    let requested = PageSettings {
+        orientation: PageOrientation::Landscape,
+        paper: PagePaper::Standard(9),
+        margins: PageMargins {
+            left: 0.5,
+            ..PageMargins::default()
+        },
+        center_horizontally: true,
+        print_grid_lines: true,
+        ..PageSettings::default()
+    };
+    let mut edit = book
+        .edit_page_settings(0, requested)?
+        .ok_or("Configuração não aplicada.")?;
+    edit.swap(&mut book)?;
+    let undone = book.page_settings(0) == PageSettings::default();
+    edit.swap(&mut book)?;
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = dir.path().join("configurar-pagina.xlsx");
+    book::save(&book, &path)?;
+    let (opened, limitations) = book::open(&path)?;
+    let settings = opened.page_settings(0);
+    println!(
+        "{}",
+        json!({
+            "area_automatica": opened.print_area_reference(0).is_none(),
+            "centralizado": settings.center_horizontally,
+            "grade_impressa": settings.print_grid_lines,
+            "limitations": limitations,
+            "margem_esquerda": settings.margins.left,
+            "paisagem": settings.orientation == PageOrientation::Landscape,
+            "papel_a4": settings.paper == PagePaper::Standard(9),
+            "roundtrip": settings == requested,
+            "undone": undone,
+        })
+    );
+    Ok(())
+}
+
 fn replay_print_titles() -> book::Result<()> {
     let mut book = book::blank();
     book.paste_text(0, (1, 1), "Item\tTotal\nA\t10\nB\t20")?;
@@ -2742,6 +2784,9 @@ fn run() -> book::Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "print-titles") {
         return replay_print_titles();
+    }
+    if args.first().is_some_and(|arg| arg == "page-settings") {
+        return replay_page_settings();
     }
     if args.first().is_some_and(|arg| arg == "outline") {
         return replay_outline();

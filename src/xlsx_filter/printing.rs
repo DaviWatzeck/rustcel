@@ -8,10 +8,13 @@ use zip::ZipArchive;
 
 mod page_breaks;
 mod ranges;
+mod settings;
 pub use page_breaks::PageBreak;
 pub(super) use page_breaks::SUBTOTAL_BREAKS_NS;
 pub(crate) use page_breaks::{PageBreakAxisEdit, PageBreaks};
 pub(crate) use ranges::{PrintRanges, is_print_name};
+pub(crate) use settings::PrintElements;
+pub use settings::{PageMargins, PageOrientation, PagePaper, PageSettings};
 
 pub(crate) const PRINTER_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings";
@@ -22,7 +25,7 @@ const PRINTER_ID: &str = "rIdRustcelPrinter";
 #[derive(Clone, Default)]
 pub(crate) struct SavedPrintLayout {
     pub sheet_properties: String,
-    pub elements: String,
+    pub elements: PrintElements,
     pub printer: Option<Vec<u8>>,
     pub ranges: PrintRanges,
     pub breaks: PageBreaks,
@@ -114,7 +117,7 @@ impl SavedPrintLayout {
                     if inside_sheet_properties {
                         layout.sheet_properties.push_str(&element);
                     } else {
-                        layout.elements.push_str(&element);
+                        layout.elements.read(tag.local_name().as_ref(), element)?;
                     }
                 }
                 Event::Start(tag) => {

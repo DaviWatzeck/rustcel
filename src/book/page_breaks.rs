@@ -174,7 +174,7 @@ mod tests {
         book.edit_print_area(0, Some(GridRange::between((1, 1), (20, 7))))
             .unwrap();
         let layout = book.print_layouts.get_mut(&0).unwrap();
-        layout.elements = r#"<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>"#.into();
+        layout.elements.read("pageMargins", r#"<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>"#.into()).unwrap();
         layout.breaks.read("rowBreaks", r#"<s:rowBreaks count="2" manualBreakCount="1"><s:brk id="3" max="16383" man="true"/><s:brk id="12" max="16383"/></s:rowBreaks>"#).unwrap();
         layout.breaks.read("colBreaks", r#"<colBreaks count="1" manualBreakCount="1"><brk id="2" min="0" max="1048575" man="1"/></colBreaks>"#).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -212,7 +212,12 @@ mod tests {
             reopened.print_area_reference(0).as_deref(),
             Some("$A$1:$G$20")
         );
-        assert!(reopened.print_layouts[&0].elements.contains("pageMargins"));
+        assert!(
+            reopened.print_layouts[&0]
+                .elements
+                .render()
+                .contains("pageMargins")
+        );
         assert_eq!(reopened.get_formatted_cell_value(0, 2, 2).unwrap(), "10");
         reset.swap(&mut book).unwrap();
         assert_eq!(book.page_breaks(0).0.len(), 2);

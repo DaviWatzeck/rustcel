@@ -35,10 +35,10 @@ mod scenarios;
 mod validation;
 mod watches;
 pub(crate) use ignored_errors::IgnoredErrors;
-pub use printing::PageBreak;
 use printing::{PRINTER_CONTENT_TYPE, printer_part, printer_relationship};
+pub use printing::{PageBreak, PageMargins, PageOrientation, PagePaper, PageSettings};
 pub(crate) use printing::{
-    PageBreakAxisEdit, PageBreaks, PrintRanges, SavedPrintLayout, is_print_name,
+    PageBreakAxisEdit, PageBreaks, PrintElements, PrintRanges, SavedPrintLayout, is_print_name,
 };
 pub(crate) use scenarios::{
     MAX_INPUTS as MAX_SCENARIO_INPUTS, ScenarioSet, address as scenario_address,
@@ -2452,8 +2452,9 @@ pub(crate) fn write_workbook_with_parts(
                 .rfind("<extLst>")
                 .or_else(|| xml.rfind("</worksheet>"))
                 .ok_or("Planilha sem fechamento.")?;
-            xml.insert_str(offset, &layout.elements);
-            xml.insert_str(offset + layout.elements.len(), &layout.breaks.render());
+            let settings = layout.elements.render();
+            xml.insert_str(offset, &settings);
+            xml.insert_str(offset + settings.len(), &layout.breaks.render());
         }
         if let Some(cells) = watch_paths.get(name) {
             let offset = xml

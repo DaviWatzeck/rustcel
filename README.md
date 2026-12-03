@@ -22,6 +22,12 @@ Abra **Layout da Página → Imprimir Títulos** para repetir linhas no topo ou 
 
 Cada aba guarda seus próprios títulos no XLSX. A área de impressão e as quebras existentes são preservadas, e **Ctrl+Z** desfaz a alteração.
 
+## Configurar página
+
+Em **Layout da Página → Configurar Página**, escolha orientação e tamanho do papel, ajuste as margens em centímetros e defina se deseja centralizar a planilha na página. O mesmo diálogo permite incluir linhas de grade, letras das colunas e números das linhas na impressão.
+
+As escolhas são gravadas por aba no XLSX e podem ser desfeitas com **Ctrl+Z**. A configuração de impressão é independente da exibição das linhas de grade e dos cabeçalhos na tela.
+
 ## Importar texto ou CSV
 
 Em **Dados → De Texto/CSV…**, escolha um arquivo CSV, TSV ou TXT delimitado. A prévia sugere a codificação e o separador. Você pode alterar os dois, indicar se a primeira linha contém cabeçalhos e informar se números e datas no arquivo seguem o padrão brasileiro ou americano.

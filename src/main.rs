@@ -18,6 +18,7 @@ mod goal_seek_ui;
 mod grid_style;
 mod names_ui;
 mod page_break_ui;
+mod page_setup_ui;
 mod print_titles_ui;
 #[cfg(all(test, windows))]
 mod responsiveness_bench;
@@ -63,10 +64,10 @@ use rustcel::{
         self, BlockEdit, Book, ClipboardBlock, ColumnEdit, ConditionalEdit, CreateTableEdit,
         DefinedNameEdit, Dimension, DimensionEdit, FileRevision, FillDirection, Filter, FilterEdit,
         FilterTarget, FilterUpdate, GridRange, ListValidationEdit, MergeAction, MergeEdit,
-        MergeOutcome, PageBreakAction, PageBreakEdit, PrintRangesEdit, RowEdit, RowVisibilityEdit,
-        Scope, SearchAddress, SearchEdit, SheetPosition, SortAppearance, SortEdit, SortLevel,
-        SortTarget, StyleEdit, TabAction, TabEdit, TextColumnsPlan, TotalFunction, TotalsEdit,
-        TotalsInfo, ValidationConfirmation, ValueEntry,
+        MergeOutcome, PageBreakAction, PageBreakEdit, PageSettingsEdit, PrintRangesEdit, RowEdit,
+        RowVisibilityEdit, Scope, SearchAddress, SearchEdit, SheetPosition, SortAppearance,
+        SortEdit, SortLevel, SortTarget, StyleEdit, TabAction, TabEdit, TextColumnsPlan,
+        TotalFunction, TotalsEdit, TotalsInfo, ValidationConfirmation, ValueEntry,
     },
     filter::{
         DynamicFilter, FilterCondition, FilterData, FilterOperator, FilterSelection, RankFilter,
@@ -299,6 +300,7 @@ enum SheetEdit {
     Dimension(DimensionEdit),
     Outline(book::OutlineEdit),
     PrintRanges(PrintRangesEdit),
+    PageSettings(PageSettingsEdit),
     PageBreaks(PageBreakEdit),
     Names(DefinedNameEdit),
     Watches(book::WatchEdit),
@@ -333,6 +335,7 @@ impl SheetEdit {
             Self::Outline(edit) => edit.swap(book),
             Self::Subtotals(edit) => edit.swap(book),
             Self::PrintRanges(edit) => edit.swap(book),
+            Self::PageSettings(edit) => edit.swap(book),
             Self::PageBreaks(edit) => edit.swap(book),
             Self::Names(edit) => {
                 edit.swap(book);
@@ -796,6 +799,7 @@ struct App {
     totals_dialog: Option<TotalsDialog>,
     subtotal_dialog: Option<subtotal_ui::Dialog>,
     print_titles: Option<print_titles_ui::Dialog>,
+    page_setup: Option<page_setup_ui::Dialog>,
     tab_dialog: Option<TabDialog>,
     tab_drag: Option<u32>,
     tab_divider_drag: Option<(f32, f32)>,
@@ -969,6 +973,7 @@ impl App {
             totals_dialog: None,
             subtotal_dialog: None,
             print_titles: None,
+            page_setup: None,
             tab_dialog: None,
             tab_drag: None,
             tab_divider_drag: None,
@@ -2222,6 +2227,7 @@ impl App {
         self.totals_dialog = None;
         self.subtotal_dialog = None;
         self.print_titles = None;
+        self.page_setup = None;
         self.tab_dialog = None;
         self.tab_drag = None;
         self.tab_divider_drag = None;
@@ -3231,6 +3237,40 @@ impl App {
             }
             Ok(None) => {}
             Err(error) => self.status = error,
+        }
+    }
+
+    fn open_page_setup(&mut self) {
+        let Some(book) = &self.model else { return };
+        self.page_setup = Some(page_setup_ui::Dialog::new(
+            self.sheet,
+            book.page_settings(self.sheet),
+        ));
+    }
+
+    fn show_page_setup(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.page_setup else {
+            return;
+        };
+        if self.pending_transition.is_some() {
+            return;
+        }
+        match dialog.show(ctx) {
+            Some(page_setup_ui::Action::Apply(settings)) => {
+                let Some(book) = &mut self.model else { return };
+                match book.edit_page_settings(dialog.sheet, settings) {
+                    Ok(edit) => {
+                        if let Some(edit) = edit {
+                            self.history.record(Some(SheetEdit::PageSettings(edit)));
+                            self.status = "Configuração de página atualizada.".into();
+                        }
+                        self.page_setup = None;
+                    }
+                    Err(error) => dialog.error = Some(error),
+                }
+            }
+            Some(page_setup_ui::Action::Cancel) => self.page_setup = None,
+            None => {}
         }
     }
 
@@ -6943,6 +6983,7 @@ impl App {
             && self.totals_dialog.is_none()
             && self.subtotal_dialog.is_none()
             && self.print_titles.is_none()
+            && self.page_setup.is_none()
             && self.tab_dialog.is_none()
             && self.structure_dialog.is_none()
             && self.pending_transition.is_none()
@@ -8579,6 +8620,7 @@ impl App {
         if !picking_print_titles {
             self.show_print_titles(ctx);
         }
+        self.show_page_setup(ctx);
         self.show_structure_dialog(ctx);
         self.show_merge_confirmation(ctx);
 
@@ -9568,6 +9610,43 @@ mod tests {
         app.history(&ctx, false);
         finish_job(&mut app, &ctx);
         assert_eq!(current(&app).as_deref(), Some("$B$2:$D$4"));
+    }
+
+    #[test]
+    fn page_setup_ribbon_edits_printing_without_hiding_lines_on_screen() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Pagina;
+        let click = |app: &mut App, label: &str| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        let print_lines = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .page_settings(0)
+                .print_grid_lines
+        };
+        click(&mut app, "Configurar Página");
+        click(&mut app, "Imprimir linhas de grade");
+        click(&mut app, "Cancelar");
+        assert!(!print_lines(&app));
+        click(&mut app, "Configurar Página");
+        click(&mut app, "Imprimir linhas de grade");
+        click(&mut app, "OK");
+        assert!(app.page_setup.is_none());
+        assert!(print_lines(&app));
+        assert!(app.model.as_ref().unwrap().workbook.worksheets[0].show_grid_lines);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(!print_lines(&app));
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert!(print_lines(&app));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+pub use crate::xlsx_filter::{PageMargins, PageOrientation, PagePaper, PageSettings};
 use crate::{
     filter::{
         ColorFilterKind, Criterion, DateGroup, DynamicBounds, DynamicFilter, FilterCondition,
@@ -8,9 +9,9 @@ use crate::{
         DeletedRows, FormulaEdits, GridTransform, LAST_COLUMN, LAST_ROW, rewrite_table_templates,
     },
     xlsx_filter::{
-        self, DataValidations, IgnoredErrors, PackageMetadata, PageBreakAxisEdit, PrintRanges,
-        SavedFilter, SavedPrintLayout, SavedSort, SavedTable, ScenarioSet, SheetViewOptions,
-        WatchCells, is_print_name,
+        self, DataValidations, IgnoredErrors, PackageMetadata, PageBreakAxisEdit, PrintElements,
+        PrintRanges, SavedFilter, SavedPrintLayout, SavedSort, SavedTable, ScenarioSet,
+        SheetViewOptions, WatchCells, is_print_name,
     },
 };
 use chrono::{Local, NaiveDate};
@@ -176,6 +177,23 @@ impl PrintRangesEdit {
         book.workbook.worksheet(self.sheet)?;
         let layout = book.print_layouts.entry(self.sheet).or_default();
         std::mem::swap(&mut layout.ranges, &mut self.other);
+        if layout.is_empty() {
+            book.print_layouts.remove(&self.sheet);
+        }
+        Ok(())
+    }
+}
+
+pub struct PageSettingsEdit {
+    sheet: u32,
+    other: PrintElements,
+}
+
+impl PageSettingsEdit {
+    pub fn swap(&mut self, book: &mut Book) -> Result<()> {
+        book.workbook.worksheet(self.sheet)?;
+        let layout = book.print_layouts.entry(self.sheet).or_default();
+        std::mem::swap(&mut layout.elements, &mut self.other);
         if layout.is_empty() {
             book.print_layouts.remove(&self.sheet);
         }
@@ -478,6 +496,31 @@ impl Book {
                 layout.ranges.has("_xlnm.Print_Titles"),
             )
         })
+    }
+
+    pub fn page_settings(&self, sheet: u32) -> PageSettings {
+        self.print_layouts
+            .get(&sheet)
+            .map_or_else(PageSettings::default, |layout| layout.elements.settings())
+    }
+
+    pub fn edit_page_settings(
+        &mut self,
+        sheet: u32,
+        settings: PageSettings,
+    ) -> Result<Option<PageSettingsEdit>> {
+        self.workbook.worksheet(sheet)?;
+        let empty = PrintElements::default();
+        let original = self
+            .print_layouts
+            .get(&sheet)
+            .map_or(&empty, |layout| &layout.elements);
+        let Some(other) = original.with_settings(settings)? else {
+            return Ok(None);
+        };
+        let mut edit = PageSettingsEdit { sheet, other };
+        edit.swap(self)?;
+        Ok(Some(edit))
     }
 
     pub fn print_area_reference(&self, sheet: u32) -> Option<String> {
@@ -5234,6 +5277,110 @@ mod tests {
     }
 
     #[test]
+    fn page_setup_keeps_printer_settings_and_other_print_controls_through_history_and_save() {
+        let mut book = blank();
+        book.workbook.worksheets[0].show_grid_lines = false;
+        book.add_sheet("Resumo").unwrap();
+        book.edit_print_area(0, Some(GridRange::between((1, 1), (35, 12))))
+            .unwrap();
+        book.edit_print_titles(0, "1", "B").unwrap();
+        book.edit_page_breaks(
+            0,
+            GridRange::between((20, 2), (20, 2)),
+            PageBreakAction::Insert,
+        )
+        .unwrap();
+        let layout = book.print_layouts.get_mut(&0).unwrap();
+        layout.elements.read("pageSetup", r#"<pageSetup paperWidth="9in" paperHeight="12in" orientation="portrait" scale="85" r:id="rIdRustcelPrinter"/>"#.into()).unwrap();
+        layout
+            .elements
+            .read(
+                "headerFooter",
+                r#"<headerFooter><oddHeader>&amp;LConferência</oddHeader></headerFooter>"#.into(),
+            )
+            .unwrap();
+        layout.printer = Some(vec![1, 2, 3]);
+        let original = book.page_settings(0);
+        assert_eq!(original.paper, PagePaper::Custom);
+        let orientation_only = PageSettings {
+            orientation: PageOrientation::Landscape,
+            ..original
+        };
+        let mut orientation = book
+            .edit_page_settings(0, orientation_only)
+            .unwrap()
+            .unwrap();
+        assert!(
+            book.print_layouts[&0]
+                .elements
+                .render()
+                .contains("paperWidth=\"9in\"")
+        );
+        orientation.swap(&mut book).unwrap();
+
+        let settings = PageSettings {
+            orientation: PageOrientation::Landscape,
+            paper: PagePaper::Standard(9),
+            margins: PageMargins {
+                left: 0.5,
+                right: 0.4,
+                top: 0.6,
+                bottom: 0.7,
+                header: 0.2,
+                footer: 0.25,
+            },
+            center_horizontally: true,
+            center_vertically: true,
+            print_grid_lines: true,
+            print_headings: true,
+        };
+        let mut edit = book.edit_page_settings(0, settings).unwrap().unwrap();
+        assert!(book.edit_page_settings(0, settings).unwrap().is_none());
+        let invalid = PageSettings {
+            margins: PageMargins {
+                left: f64::NAN,
+                ..settings.margins
+            },
+            ..settings
+        };
+        assert!(book.edit_page_settings(0, invalid).is_err());
+        assert_eq!(book.page_settings(0), settings);
+        edit.swap(&mut book).unwrap();
+        assert_eq!(book.page_settings(0), original);
+        edit.swap(&mut book).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("configurar-pagina.xlsx");
+        save(&book, &path).unwrap();
+        let (mut reopened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(reopened.page_settings(0), settings);
+        assert_eq!(reopened.page_settings(1), PageSettings::default());
+        assert!(!reopened.workbook.worksheets[0].show_grid_lines);
+        assert_eq!(
+            reopened.print_area_reference(0).as_deref(),
+            Some("$A$1:$L$35")
+        );
+        assert_eq!(
+            reopened.print_title_references(0),
+            Some(["$1:$1".into(), "$B:$B".into()])
+        );
+        assert_eq!(reopened.page_breaks(0), book.page_breaks(0));
+        let layout = &reopened.print_layouts[&0];
+        assert_eq!(layout.printer.as_deref(), Some(&[1, 2, 3][..]));
+        let xml = layout.elements.render();
+        assert!(xml.contains("scale=\"85\""));
+        assert!(!xml.contains("paperWidth"));
+        assert!(xml.contains("<oddHeader>&amp;LConferência</oddHeader>"));
+        let next = PageSettings {
+            print_grid_lines: false,
+            ..settings
+        };
+        reopened.edit_page_settings(0, next).unwrap().unwrap();
+        assert_eq!(reopened.page_settings(0), next);
+    }
+
+    #[test]
     fn saved_xlsx_omits_an_absent_creation_date_from_core_properties() {
         let mut book = blank();
         let dir = tempfile::tempdir().unwrap();
@@ -5605,6 +5752,7 @@ mod tests {
             assert!(
                 book.print_layouts[&0]
                     .elements
+                    .render()
                     .contains("Texto </s:sheetData>")
             );
             book

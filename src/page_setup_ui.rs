@@ -1,0 +1,217 @@
+use eframe::egui;
+use rustcel::book::{PageMargins, PageOrientation, PagePaper, PageSettings};
+
+const CENTIMETERS_PER_INCH: f64 = 2.54;
+const MARGIN_LABELS: [&str; 6] = [
+    "Superior",
+    "Inferior",
+    "Esquerda",
+    "Direita",
+    "Cabeçalho",
+    "Rodapé",
+];
+const PAPER_SIZES: [(PagePaper, &str); 7] = [
+    (PagePaper::PrinterDefault, "Padrão da impressora"),
+    (PagePaper::Standard(9), "A4"),
+    (PagePaper::Standard(8), "A3"),
+    (PagePaper::Standard(11), "A5"),
+    (PagePaper::Standard(1), "Carta"),
+    (PagePaper::Standard(5), "Legal"),
+    (PagePaper::Standard(3), "Tabloide"),
+];
+
+pub(super) struct Dialog {
+    pub(super) sheet: u32,
+    pub(super) settings: PageSettings,
+    pub(super) error: Option<String>,
+    margin_fields: [String; 6],
+}
+
+pub(super) enum Action {
+    Apply(PageSettings),
+    Cancel,
+}
+
+impl Dialog {
+    pub(super) fn new(sheet: u32, settings: PageSettings) -> Self {
+        Self {
+            sheet,
+            settings,
+            error: None,
+            margin_fields: margin_values(settings.margins).map(centimeters_label),
+        }
+    }
+
+    fn margins(&self) -> Result<PageMargins, String> {
+        let mut values = margin_values(self.settings.margins);
+        for (index, (original, field)) in values.iter_mut().zip(&self.margin_fields).enumerate() {
+            if *field == centimeters_label(*original) {
+                continue;
+            }
+            let cm = field.trim().replace(',', ".").parse::<f64>().ok();
+            *original = cm
+                .filter(|value| value.is_finite() && *value >= 0.)
+                .ok_or_else(|| format!("Informe uma medida válida em {}.", MARGIN_LABELS[index]))?
+                / CENTIMETERS_PER_INCH;
+        }
+        let [top, bottom, left, right, header, footer] = values;
+        Ok(PageMargins {
+            top,
+            bottom,
+            left,
+            right,
+            header,
+            footer,
+        })
+    }
+
+    pub(super) fn show(&mut self, ctx: &egui::Context) -> Option<Action> {
+        let mut action = None;
+        let modal = egui::Modal::new(egui::Id::new("page_setup")).show(ctx, |ui| {
+            ui.set_width(410.);
+            ui.heading("Configurar página");
+            ui.horizontal(|ui| {
+                ui.label("Orientação");
+                let label = match self.settings.orientation {
+                    PageOrientation::PrinterDefault => "Padrão da impressora",
+                    PageOrientation::Portrait => "Retrato",
+                    PageOrientation::Landscape => "Paisagem",
+                };
+                egui::ComboBox::from_id_salt("page_orientation")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        for (orientation, label) in [
+                            (PageOrientation::PrinterDefault, "Padrão da impressora"),
+                            (PageOrientation::Portrait, "Retrato"),
+                            (PageOrientation::Landscape, "Paisagem"),
+                        ] {
+                            ui.selectable_value(&mut self.settings.orientation, orientation, label);
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Tamanho do papel");
+                let label = PAPER_SIZES
+                    .iter()
+                    .find(|(paper, _)| *paper == self.settings.paper)
+                    .map_or_else(
+                        || match self.settings.paper {
+                            PagePaper::Standard(code) => format!("Papel do arquivo ({code})"),
+                            _ => "Personalizado no arquivo".into(),
+                        },
+                        |(_, label)| (*label).to_owned(),
+                    );
+                egui::ComboBox::from_id_salt("page_paper")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        for (paper, label) in PAPER_SIZES {
+                            ui.selectable_value(&mut self.settings.paper, paper, label);
+                        }
+                    });
+            });
+            ui.separator();
+            ui.strong("Margens em cm");
+            egui::Grid::new("page_margins")
+                .spacing(egui::vec2(11., 4.))
+                .show(ui, |ui| {
+                    for (index, (label, field)) in MARGIN_LABELS
+                        .iter()
+                        .zip(&mut self.margin_fields)
+                        .enumerate()
+                    {
+                        let label = ui.label(*label);
+                        let input = ui
+                            .add(egui::TextEdit::singleline(field).desired_width(65.))
+                            .labelled_by(label.id);
+                        if input.changed() {
+                            self.error = None;
+                        }
+                        if index % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            ui.separator();
+            ui.strong("Centralizar na página");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings.center_horizontally, "Horizontalmente");
+                ui.checkbox(&mut self.settings.center_vertically, "Verticalmente");
+            });
+            ui.checkbox(
+                &mut self.settings.print_grid_lines,
+                "Imprimir linhas de grade",
+            );
+            ui.checkbox(
+                &mut self.settings.print_headings,
+                "Imprimir letras das colunas e números das linhas",
+            );
+            if let Some(error) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("OK").clicked() {
+                    match self.margins() {
+                        Ok(margins) => {
+                            action = Some(Action::Apply(PageSettings {
+                                margins,
+                                ..self.settings
+                            }))
+                        }
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                if ui.button("Cancelar").clicked() {
+                    action = Some(Action::Cancel);
+                }
+            });
+        });
+        if modal.should_close() {
+            Some(Action::Cancel)
+        } else {
+            action
+        }
+    }
+}
+
+fn margin_values(margins: PageMargins) -> [f64; 6] {
+    [
+        margins.top,
+        margins.bottom,
+        margins.left,
+        margins.right,
+        margins.header,
+        margins.footer,
+    ]
+}
+
+fn centimeters_label(inches: f64) -> String {
+    format!("{:.3}", inches * CENTIMETERS_PER_INCH)
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .replace('.', ",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn margins_accept_decimal_commas_and_preserve_untouched_precision() {
+        let settings = PageSettings {
+            margins: PageMargins {
+                right: 0.511811024,
+                ..PageMargins::default()
+            },
+            ..PageSettings::default()
+        };
+        let mut dialog = Dialog::new(0, settings);
+        assert_eq!(dialog.margins().unwrap(), settings.margins);
+        dialog.margin_fields[0] = "1,27".into();
+        assert_eq!(dialog.margins().unwrap().top, 0.5);
+        dialog.margin_fields[0] = "NaN".into();
+        assert!(dialog.margins().is_err());
+        dialog.margin_fields[0] = "-0,01".into();
+        assert!(dialog.margins().is_err());
+    }
+}
