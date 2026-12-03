@@ -10,6 +10,7 @@ mod filter_ui;
 mod find_ui;
 mod format_ui;
 mod formula_audit_ui;
+mod formula_errors_ui;
 mod formula_names_ui;
 mod go_to;
 mod goal_seek_ui;
@@ -115,6 +116,7 @@ enum Finished {
     DataTablePrepared(Book, book::Result<book::DataTablePlan>),
     DataTableChanged(Book, book::Result<(BlockEdit, GridRange)>, &'static str),
     FormulaAudited(Book, book::FormulaAudit, book::AuditStep),
+    FormulaChecked(Book, u32, book::Result<Vec<SearchAddress>>),
     ScenarioChanged(Book, book::Result<book::ScenarioEdit>, &'static str),
     ScenarioSummary(Book, book::Result<TabEdit>, u32),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
@@ -268,6 +270,7 @@ enum SheetEdit {
     PrintArea(PrintAreaEdit),
     Names(DefinedNameEdit),
     Watches(book::WatchEdit),
+    FormulaErrors(book::FormulaErrorEdit),
     Panes {
         sheet: usize,
         rows: i32,
@@ -299,6 +302,10 @@ impl SheetEdit {
                 Ok(())
             }
             Self::Watches(edit) => {
+                edit.swap(book);
+                Ok(())
+            }
+            Self::FormulaErrors(edit) => {
                 edit.swap(book);
                 Ok(())
             }
@@ -725,6 +732,7 @@ struct App {
     goal_seek_dialog: Option<goal_seek_ui::Dialog>,
     data_table_dialog: Option<data_table_ui::Dialog>,
     formula_audit: formula_audit_ui::AuditView,
+    formula_checker: Option<formula_errors_ui::Checker>,
     watch_window: watch_ui::WatchWindow,
     scenarios_dialog: Option<scenarios_ui::Dialog>,
     duplicates_dialog: Option<DuplicatesDialog>,
@@ -884,6 +892,7 @@ impl App {
             goal_seek_dialog: None,
             data_table_dialog: None,
             formula_audit: formula_audit_ui::AuditView::default(),
+            formula_checker: None,
             watch_window: watch_ui::WatchWindow::default(),
             scenarios_dialog: None,
             duplicates_dialog: None,
@@ -1230,6 +1239,10 @@ impl App {
             Finished::FormulaAudited(model, trace, step) => {
                 self.model = Some(model);
                 self.finish_formula_audit(trace, step);
+            }
+            Finished::FormulaChecked(model, sheet, result) => {
+                self.model = Some(model);
+                self.finish_formula_check(sheet, result);
             }
             Finished::ScenarioChanged(model, result, status) => {
                 let selected = model.selected_scenario(self.sheet);
@@ -1945,6 +1958,7 @@ impl App {
         self.goal_seek_dialog = None;
         self.data_table_dialog = None;
         self.formula_audit = formula_audit_ui::AuditView::default();
+        self.formula_checker = None;
         self.watch_window = watch_ui::WatchWindow::default();
         self.scenarios_dialog = None;
         self.duplicates_dialog = None;
@@ -6981,6 +6995,7 @@ impl App {
                 let mut table_filter = None;
                 let mut copy_visible_from_menu = None;
                 let mut delete_from_menu = None;
+                let mut check_error_from_menu = None;
                 let mut filter_from_menu = None;
                 let mut header_command = None;
                 let mut drag_start = None;
@@ -7277,6 +7292,7 @@ impl App {
                                     Vec2::new(width, height),
                                     Sense::click_and_drag(),
                                 );
+                                let mut formula_error = false;
                                 if fragment.is_none_or(|(_, first)| first) {
                                     let rect = fragment.map_or(slot, |(part, _)| part.rect);
                                     let (value_row, value_col) = anchor;
@@ -7330,6 +7346,13 @@ impl App {
                                     });
                                     let show_value =
                                         fragment.is_none_or(|(part, _)| part.show_value);
+                                    formula_error = show_value
+                                        && cell
+                                            .as_deref()
+                                            .and_then(book::evaluated_formula_error)
+                                            .is_some()
+                                        && !model
+                                            .formula_error_is_ignored(sheet, value_row, value_col);
                                     let formula = (show_formulas
                                         && show_value
                                         && cell.as_deref().is_some_and(|cell| cell.has_formula()))
@@ -7421,6 +7444,9 @@ impl App {
                                         trailing_space: filter_inset + validation_inset,
                                     }
                                     .paint(ui, rect, LINE, ACCENT);
+                                    if formula_error {
+                                        formula_errors_ui::mark(ui, rect, zoom);
+                                    }
                                     if is_active
                                         && editing
                                         && !editing_in_bar
@@ -7492,6 +7518,12 @@ impl App {
                                 }
                                 if editable && !editing {
                                     response.context_menu(|ui| {
+                                        if formula_error
+                                            && ui.button("Verificar erro de fórmula").clicked()
+                                        {
+                                            check_error_from_menu = Some(anchor);
+                                            ui.close();
+                                        }
                                         let can_copy =
                                             in_selection || self.selection_areas.is_none();
                                         if ui
@@ -7745,6 +7777,10 @@ impl App {
                     self.resize_dimension(dimension, pixels);
                 } else if let Some(column) = fit_column {
                     self.fit_column(ctx, column);
+                } else if let Some(anchor) = check_error_from_menu {
+                    self.select_cell(anchor, false);
+                    self.load_active();
+                    self.start_formula_check(ctx, self.sheet);
                 } else if let Some(range) = copy_visible_from_menu {
                     self.copy_cells(ctx, range, true);
                 } else if let Some((row, column)) = filter_from_menu {
@@ -7824,6 +7860,7 @@ impl App {
         self.show_names(ctx);
         self.show_formula_names(ctx);
         self.show_formula_audit(ctx);
+        self.show_formula_checker(ctx);
         self.show_watch_panel(ctx, false);
         self.show_add_watch(ctx);
         self.show_selection_names(ctx);
@@ -10200,6 +10237,51 @@ mod tests {
             egui::PointerButton::Primary,
         );
         assert!(app.format_dialog.is_some());
+    }
+
+    #[test]
+    fn error_checking_ribbon_marks_formulas_and_can_ignore_and_restore_them() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 1), "0\t=1/A1\t9\t=B1*2").unwrap();
+        app.load(book, "Verificação".into());
+        app.commands = Commands::Formulas;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let pos = visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, pos, egui::PointerButton::Primary);
+        };
+        let count_markers = |output: &egui::FullOutput| {
+            output.shapes.iter().filter(|shape| {
+            matches!(&shape.shape, egui::Shape::Path(path) if path.fill == formula_errors_ui::MARKER)
+        }).count()
+        };
+        assert_eq!(count_markers(&frame(&mut app, &ctx, vec![])), 2);
+        click(&mut app, "Verificação de Erros…");
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.active, (1, 2));
+        assert!(visible_label(&frame(&mut app, &ctx, vec![]), "Planilha1!B1").is_some());
+        click(&mut app, "Próximo");
+        assert_eq!(app.active, (1, 4));
+        click(&mut app, "Anterior");
+        click(&mut app, "Ignorar erro");
+        assert_eq!(app.active, (1, 4));
+        assert_eq!(count_markers(&frame(&mut app, &ctx, vec![])), 1);
+        assert!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .formula_error_at(0, 1, 2)
+                .is_some()
+        );
+        click(&mut app, "Restaurar erros de fórmula ignorados");
+        finish_job(&mut app, &ctx);
+        assert_eq!(count_markers(&frame(&mut app, &ctx, vec![])), 2);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(count_markers(&frame(&mut app, &ctx, vec![])), 1);
     }
 
     #[test]

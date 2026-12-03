@@ -3519,6 +3519,17 @@ impl App {
                     {
                         self.watch_window.open = !self.watch_window.open;
                     }
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(
+                                egui::RichText::new("Verificação de Erros…").size(12.),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.start_formula_check(ctx, self.sheet);
+                    }
                 });
             });
         });

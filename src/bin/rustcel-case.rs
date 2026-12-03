@@ -1441,6 +1441,35 @@ fn replay_watches() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_formula_errors() -> book::Result<()> {
+    let input: i32 =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.paste_text(0, (1, 1), "0\t=1/A1\t=B1*2")?;
+    let scan = |book: &book::Book| -> book::Result<Vec<i32>> {
+        Ok(book
+            .scan_formula_errors(0)?
+            .into_iter()
+            .map(|at| at.column)
+            .collect())
+    };
+    let before = scan(&book)?;
+    book.ignore_formula_error(SearchAddress {
+        sheet: 0,
+        row: 1,
+        column: 2,
+    })?;
+    let ignored = scan(&book)?;
+    book.reset_ignored_formula_errors();
+    let restored = scan(&book)?;
+    book.paste_text(0, (1, 1), &input.to_string())?;
+    println!(
+        "{}",
+        json!({"before":before,"ignored":ignored,"restored":restored,"corrected":scan(&book)?})
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2194,6 +2223,7 @@ fn run() -> book::Result<()> {
         Some("formula-audit") => return replay_formula_audit(),
         Some("show-formulas") => return replay_show_formulas(),
         Some("watch-window") => return replay_watches(),
+        Some("formula-errors") => return replay_formula_errors(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

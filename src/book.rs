@@ -8,8 +8,9 @@ use crate::{
         DeletedRows, FormulaEdits, GridTransform, LAST_COLUMN, LAST_ROW, rewrite_table_templates,
     },
     xlsx_filter::{
-        self, DataValidations, PackageMetadata, PrintRanges, SavedFilter, SavedPrintLayout,
-        SavedSort, SavedTable, ScenarioSet, SheetViewOptions, WatchCells, is_print_name,
+        self, DataValidations, IgnoredErrors, PackageMetadata, PrintRanges, SavedFilter,
+        SavedPrintLayout, SavedSort, SavedTable, ScenarioSet, SheetViewOptions, WatchCells,
+        is_print_name,
     },
 };
 use chrono::{Local, NaiveDate};
@@ -44,6 +45,7 @@ mod dimensions;
 mod duplicates;
 mod format;
 mod formula_audit;
+mod formula_errors;
 mod names;
 mod navigation;
 mod search;
@@ -75,6 +77,7 @@ pub use dimensions::{Dimension, DimensionEdit};
 pub use duplicates::DuplicateRemoval;
 pub use format::{CellBorders, DecimalPlaces, FormatPatch, NumberFormat, NumberPreset, StyleEdit};
 pub use formula_audit::{AuditArea, AuditDirection, AuditEdge, AuditStep, FormulaAudit};
+pub use formula_errors::{FormulaErrorEdit, evaluated_formula_error};
 pub use names::{
     DefinedNameEdit, NameChange, NameEdges, NamesFromSelection, absolute_name_reference,
     is_name_identifier, is_user_defined_name,
@@ -129,6 +132,7 @@ pub struct Book {
     data_validations: HashMap<u32, DataValidations>,
     scenarios: HashMap<u32, ScenarioSet>,
     watched_cells: HashMap<u32, WatchCells>,
+    ignored_errors: HashMap<u32, IgnoredErrors>,
     table_parts: HashMap<String, SavedTable>,
     zoom_scales: HashMap<u32, u16>,
     sheet_positions: HashMap<u32, SheetPosition>,
@@ -319,6 +323,7 @@ struct CellRangeEdit {
     merges: Option<Vec<MergedCell>>,
     scenarios: Option<ScenarioSet>,
     watches: Option<WatchCells>,
+    ignored_errors: Option<IgnoredErrors>,
 }
 
 impl Book {
@@ -539,6 +544,10 @@ impl Book {
                     .collect();
                 (updated != *cells).then_some(updated)
             }),
+            ignored_errors: self
+                .ignored_errors
+                .get(&sheet)
+                .and_then(|rules| rules.remap(transform)),
         })
     }
 
@@ -575,6 +584,9 @@ impl Book {
         }
         if let Some(cells) = &mut edit.watches {
             self.swap_watches(sheet, cells);
+        }
+        if let Some(rules) = &mut edit.ignored_errors {
+            self.swap_ignored_errors(sheet, rules);
         }
     }
 
@@ -2120,6 +2132,7 @@ pub fn blank() -> Book {
         data_validations: HashMap::new(),
         scenarios: HashMap::new(),
         watched_cells: HashMap::new(),
+        ignored_errors: HashMap::new(),
         table_parts: HashMap::new(),
         zoom_scales: HashMap::new(),
         sheet_positions: HashMap::new(),
@@ -2348,6 +2361,7 @@ pub fn open_with_progress(
             data_validations: parts.data_validations,
             scenarios: parts.scenarios,
             watched_cells: parts.watches,
+            ignored_errors: parts.ignored_errors,
             table_parts: parts.tables,
             zoom_scales: parts.zoom_scales,
             sheet_positions: parts.sheet_positions,
@@ -2539,6 +2553,7 @@ pub fn save_with_revision(
         && book.data_validations.is_empty()
         && book.scenarios.values().all(|set| set.entries.is_empty())
         && book.watched_cells.is_empty()
+        && book.ignored_errors.is_empty()
         && book.zoom_scales.is_empty()
         && book.sheet_positions.is_empty()
         && book.view_options.is_empty()
@@ -2562,7 +2577,7 @@ pub fn save_with_revision(
             &book.saved_sorts,
             &book.print_layouts,
             &book.data_validations,
-            (&book.scenarios, &book.watched_cells),
+            (&book.scenarios, &book.watched_cells, &book.ignored_errors),
             (&book.zoom_scales, &book.sheet_positions),
             &book.view_options,
             &book.table_parts,

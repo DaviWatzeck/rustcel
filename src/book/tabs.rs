@@ -281,6 +281,7 @@ impl Book {
                 let validations = self.data_validations.get(&source).cloned();
                 let scenarios = self.scenarios.get(&source).cloned();
                 let watches = self.watched_cells.get(&source).cloned();
+                let ignored_errors = self.ignored_errors.get(&source).cloned();
                 let zoom = self.sheet_zoom(source);
                 let position = self.sheet_position(source);
                 let view_options = self.view_options.get(&source).copied();
@@ -303,6 +304,9 @@ impl Book {
                 }
                 if let Some(watches) = watches {
                     self.watched_cells.insert(index, watches);
+                }
+                if let Some(errors) = ignored_errors {
+                    self.ignored_errors.insert(index, errors);
                 }
                 self.set_sheet_zoom(index, zoom)?;
                 if let Some(options) = view_options {
@@ -401,6 +405,7 @@ impl Book {
         remap(&mut self.sheet_positions, &map);
         remap(&mut self.scenarios, &map);
         remap(&mut self.watched_cells, &map);
+        remap(&mut self.ignored_errors, &map);
         remap(&mut self.view_options, &map);
         remap(&mut self.data_validations, map);
     }

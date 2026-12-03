@@ -142,6 +142,12 @@ Abra **Fórmulas → Auditoria de fórmulas → Janela de Inspeção**. Escolha 
 
 Clique duas vezes em uma entrada para ir à célula. Use **Fixar no rodapé** para deixar a inspeção abaixo da grade. **Excluir inspeção** remove as entradas selecionadas. A lista é gravada no XLSX.
 
+## Verificação de Erros
+
+Abra **Fórmulas → Auditoria de fórmulas → Verificação de Erros…** para encontrar fórmulas que retornam erros na aba. Use **Anterior** e **Próximo** para navegar e **Rastrear erro** para ver de onde vêm as referências. As fórmulas com erro aparecem com um triângulo no canto da célula.
+
+**Ignorar erro** silencia o aviso daquela célula e grava a escolha no XLSX. **Restaurar erros de fórmula ignorados** volta a mostrar os avisos da pasta. Use **Verificar novamente** depois de editar as fórmulas.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

@@ -26,10 +26,12 @@ use std::{
 };
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+mod ignored_errors;
 mod printing;
 mod scenarios;
 mod validation;
 mod watches;
+pub(crate) use ignored_errors::IgnoredErrors;
 use printing::{PRINTER_CONTENT_TYPE, printer_part, printer_relationship};
 pub(crate) use printing::{PrintRanges, SavedPrintLayout, is_print_name};
 pub(crate) use scenarios::{
@@ -793,6 +795,7 @@ pub(crate) struct WorkbookFilterParts {
     pub data_validations: HashMap<u32, DataValidations>,
     pub scenarios: HashMap<u32, ScenarioSet>,
     pub watches: HashMap<u32, WatchCells>,
+    pub ignored_errors: HashMap<u32, IgnoredErrors>,
     pub tables: HashMap<String, SavedTable>,
     pub limitations: Vec<String>,
     pub active_tab: Option<u32>,
@@ -1921,6 +1924,13 @@ pub(crate) fn inspect(
                 Ok(_) => {}
                 Err(error) => parts.limitations.push(format!("{name} ({error})")),
             }
+            match IgnoredErrors::read(xml) {
+                Ok(errors) if !errors.is_empty() => {
+                    parts.ignored_errors.insert(sheet, errors);
+                }
+                Ok(_) => {}
+                Err(error) => parts.limitations.push(format!("{name} ({error})")),
+            }
             for tag in ["sheetProtection", "drawing", "rowBreaks", "colBreaks"] {
                 if xml.contains(&format!("<{tag}")) {
                     parts.limitations.push(format!("{name} ({tag})"));
@@ -2054,7 +2064,11 @@ pub(crate) fn write_workbook_with_parts(
     sorts: &HashMap<u32, SavedSort>,
     print_layouts: &HashMap<u32, SavedPrintLayout>,
     data_validations: &HashMap<u32, DataValidations>,
-    (scenarios, watches): (&HashMap<u32, ScenarioSet>, &HashMap<u32, WatchCells>),
+    (scenarios, watches, ignored_errors): (
+        &HashMap<u32, ScenarioSet>,
+        &HashMap<u32, WatchCells>,
+        &HashMap<u32, IgnoredErrors>,
+    ),
     (zoom_scales, sheet_positions): (&HashMap<u32, u16>, &HashMap<u32, SheetPosition>),
     view_options: &HashMap<u32, SheetViewOptions>,
     table_parts: &HashMap<String, SavedTable>,
@@ -2118,6 +2132,10 @@ pub(crate) fn write_workbook_with_parts(
         .iter()
         .filter(|(_, cells)| !cells.is_empty())
         .map(|(sheet, cells)| (format!("xl/worksheets/sheet{}.xml", sheet + 1), cells))
+        .collect();
+    let ignored_paths: HashMap<_, _> = ignored_errors
+        .iter()
+        .map(|(sheet, errors)| (format!("xl/worksheets/sheet{}.xml", sheet + 1), errors))
         .collect();
     let zoom_paths: HashMap<_, _> = zoom_scales
         .iter()
@@ -2370,6 +2388,13 @@ pub(crate) fn write_workbook_with_parts(
                 .or_else(|| xml.rfind("</worksheet>"))
                 .ok_or("Planilha sem fechamento.")?;
             xml.insert_str(offset, &watches::render(cells));
+        }
+        if let Some(errors) = ignored_paths.get(name) {
+            let offset = xml
+                .rfind("<extLst>")
+                .or_else(|| xml.rfind("</worksheet>"))
+                .ok_or("Planilha sem fechamento.")?;
+            xml.insert_str(offset, &errors.render());
         }
         if let Some(parts) = parts {
             let offset = xml
