@@ -284,6 +284,10 @@ pub(crate) fn formatted_cell_text(
     .unwrap_or_default()
 }
 
+pub(crate) fn formula_column_scale(show_formulas: bool) -> f32 {
+    if show_formulas { 2. } else { 1. }
+}
+
 pub(crate) fn fit_column(
     book: &Book,
     sheet: u32,
@@ -293,6 +297,8 @@ pub(crate) fn fit_column(
 ) -> Result<Option<f32>> {
     let worksheet = book.workbook.worksheet(sheet)?;
     let dimension = Dimension::Column(column);
+    let show_formulas = book.sheet_shows_formulas(sheet);
+    let column_scale = formula_column_scale(show_formulas);
     let maximum = dimension.clamp_pixels(f32::INFINITY);
     let alpha = AlphaFromCoverage::default();
     let mut fonts = Fonts::new(2048, alpha, definitions);
@@ -337,15 +343,20 @@ pub(crate) fn fit_column(
                     .flatten()
             })
             .flatten();
-        let value = formatted_cell_text(
-            book,
-            sheet,
-            row,
-            column,
-            &cell,
-            CellKind::of(Some(&cell)),
-            conditional.as_ref(),
-        );
+        let value = (show_formulas && cell.has_formula())
+            .then(|| book.shown_formula(sheet, row, column))
+            .flatten()
+            .unwrap_or_else(|| {
+                formatted_cell_text(
+                    book,
+                    sheet,
+                    row,
+                    column,
+                    &cell,
+                    CellKind::of(Some(&cell)),
+                    conditional.as_ref(),
+                )
+            });
         if value.is_empty() {
             continue;
         }
@@ -372,11 +383,11 @@ pub(crate) fn fit_column(
             0.
         };
         width = width.max(text_width + 2. * CELL_TEXT_INSET + arrow + 1.);
-        if width >= maximum {
+        if width >= maximum * column_scale {
             return Ok(Some(maximum));
         }
     }
-    Ok((width > 0.).then(|| dimension.clamp_pixels(width.ceil())))
+    Ok((width > 0.).then(|| dimension.clamp_pixels((width / column_scale).ceil())))
 }
 
 pub(crate) struct GridCell<'a> {

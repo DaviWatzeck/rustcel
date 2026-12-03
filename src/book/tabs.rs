@@ -282,7 +282,7 @@ impl Book {
                 let scenarios = self.scenarios.get(&source).cloned();
                 let zoom = self.sheet_zoom(source);
                 let position = self.sheet_position(source);
-                let headings = self.sheet_headings(source);
+                let view_options = self.view_options.get(&source).copied();
                 self.remap_tab_parts(|i| Some(if i >= index { i + 1 } else { i }));
                 if let Some(filter) = filter {
                     self.saved_filters.insert(index, filter);
@@ -301,7 +301,9 @@ impl Book {
                     self.scenarios.insert(index, scenarios);
                 }
                 self.set_sheet_zoom(index, zoom)?;
-                self.set_sheet_headings(index, headings)?;
+                if let Some(options) = view_options {
+                    self.view_options.insert(index, options);
+                }
                 if let Some(position) = position {
                     self.set_sheet_position(index, position)?;
                 }
@@ -394,10 +396,7 @@ impl Book {
         remap(&mut self.zoom_scales, &map);
         remap(&mut self.sheet_positions, &map);
         remap(&mut self.scenarios, &map);
-        self.hidden_headings = mem::take(&mut self.hidden_headings)
-            .into_iter()
-            .filter_map(&map)
-            .collect();
+        remap(&mut self.view_options, &map);
         remap(&mut self.data_validations, map);
     }
 }
@@ -474,6 +473,7 @@ mod tests {
         book.workbook.worksheet_mut(1).unwrap().frozen_columns = 2;
         book.set_show_grid_lines(1, false).unwrap();
         book.set_sheet_headings(1, false).unwrap();
+        book.set_sheet_show_formulas(1, true).unwrap();
         book.edit_tab(TabAction::Move { sheet: 1, to: 0 }).unwrap();
         let mut duplicate = book
             .edit_tab(TabAction::Duplicate { sheet: 0 })
@@ -484,9 +484,12 @@ mod tests {
                 (book.sheet_zoom(0), book.sheet_zoom(1), book.sheet_zoom(2)),
                 (75, 75, 140)
             );
+            assert!(book.sheet_shows_formulas(0) && book.sheet_shows_formulas(1));
+            assert!(!book.sheet_shows_formulas(2));
             duplicate.swap(&mut book).unwrap();
             assert_eq!(book.sheet_zoom(1), 140);
             assert!(book.sheet_headings(1));
+            assert!(!book.sheet_shows_formulas(1));
             assert_eq!(book.sheet_position(1), None);
             duplicate.swap(&mut book).unwrap();
         }
@@ -505,6 +508,8 @@ mod tests {
         assert!(!book.sheet_headings(0));
         assert!(!book.sheet_headings(1));
         assert!(book.sheet_headings(2));
+        assert!(book.sheet_shows_formulas(0) && book.sheet_shows_formulas(1));
+        assert!(!book.sheet_shows_formulas(2));
         assert_eq!(book.sheet_position(0), Some(position));
         assert_eq!(book.sheet_position(1), Some(position));
     }

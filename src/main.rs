@@ -277,6 +277,10 @@ enum SheetEdit {
         sheet: u32,
         visible: bool,
     },
+    ShowFormulas {
+        sheet: u32,
+        show: bool,
+    },
 }
 
 impl SheetEdit {
@@ -358,6 +362,10 @@ impl SheetEdit {
             }
             Self::Headings { sheet, visible } => {
                 *visible = book.set_sheet_headings(*sheet, *visible)?;
+                Ok(())
+            }
+            Self::ShowFormulas { sheet, show } => {
+                *show = book.set_sheet_show_formulas(*sheet, *show)?;
                 Ok(())
             }
         }
@@ -796,10 +804,14 @@ fn blank_workspace() -> Book {
     book
 }
 
-fn grid_column_width(worksheet: &ironcalc::base::types::Worksheet, column: i32) -> f32 {
+fn grid_column_width(
+    worksheet: &ironcalc::base::types::Worksheet,
+    column: i32,
+    column_scale: f32,
+) -> f32 {
     let width = worksheet.get_column_width(column).unwrap_or(f64::from(COL)) as f32;
     if width > 0. {
-        Dimension::Column(column).clamp_pixels(width)
+        Dimension::Column(column).clamp_pixels(width) * column_scale
     } else {
         0.
     }
@@ -1848,6 +1860,9 @@ impl App {
                             || matches!(edit, SheetEdit::View { sheet, .. } | SheetEdit::Headings { sheet, .. } if *sheet == self.sheet)
                         {
                             self.keep_scroll_position();
+                        } else if matches!(edit, SheetEdit::ShowFormulas { sheet, .. } if *sheet == self.sheet)
+                        {
+                            self.refresh_formula_view();
                         }
                         self.status = if redo {
                             "Alteração refeita."
@@ -2614,7 +2629,8 @@ impl App {
         let headings = model.sheet_headings(self.sheet);
         let range = self.selection();
         let (frozen_rows, frozen_columns) = self.frozen_panes();
-        let column_width = |column| grid_column_width(worksheet, column);
+        let column_scale = grid_style::formula_column_scale(model.sheet_shows_formulas(self.sheet));
+        let column_width = |column| grid_column_width(worksheet, column, column_scale);
         let width_limit = size.x * f32::from(book::DEFAULT_ZOOM) / f32::from(book::MIN_ZOOM);
         let width = |first, last| {
             let mut width = 0.;
@@ -2691,6 +2707,37 @@ impl App {
             self.scroll = Some(self.row_heights.top(first, ROW).next_up());
         }
         self.status = format!("Zoom na seleção · {zoom}%");
+    }
+
+    fn toggle_sheet_formulas(&mut self) {
+        let Some(book) = &mut self.model else { return };
+        let show = !book.sheet_shows_formulas(self.sheet);
+        let mut edit = SheetEdit::ShowFormulas {
+            sheet: self.sheet,
+            show,
+        };
+        match edit.swap(book) {
+            Ok(()) => {
+                if self.limitations.is_empty() {
+                    self.history.record(Some(edit));
+                }
+                self.refresh_formula_view();
+                self.status = if show {
+                    "Mostrando fórmulas na aba."
+                } else {
+                    "Mostrando resultados na aba."
+                }
+                .into();
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn refresh_formula_view(&mut self) {
+        self.header_resize = None;
+        if (self.first_col..=self.last_drawn_column).contains(&self.active.1) {
+            self.restore_column = Some(self.active.1);
+        }
     }
 
     fn change_sheet_headings(&mut self, visible: bool) {
@@ -6048,6 +6095,7 @@ impl App {
             self.move_column(left, -1)
         };
         let width = self.grid_viewport.width.max(COL);
+        let column_scale = grid_style::formula_column_scale(book.sheet_shows_formulas(self.sheet));
         let page_from = |start: i32| {
             let mut column = start;
             let mut remaining = width;
@@ -6057,7 +6105,7 @@ impl App {
                     break;
                 }
                 let crossed = if direction > 0 { column } else { next };
-                let size = grid_column_width(worksheet, crossed);
+                let size = grid_column_width(worksheet, crossed, column_scale);
                 if size > remaining && column != start {
                     break;
                 }
@@ -6257,6 +6305,9 @@ impl App {
             && self.pending_transition.is_none()
         {
             if self.find_dialog.is_none() {
+                if ctx.input_mut(take_show_formulas_shortcut) {
+                    self.toggle_sheet_formulas();
+                }
                 if ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::F3)
                 }) {
@@ -6899,6 +6950,8 @@ impl App {
                 let table_outlines = model.table_outlines(self.sheet);
                 let auto_filter = model.range_auto_filter(self.sheet);
                 let zoom = f32::from(model.sheet_zoom(self.sheet)) / f32::from(book::DEFAULT_ZOOM);
+                let show_formulas = model.sheet_shows_formulas(self.sheet);
+                let column_scale = grid_style::formula_column_scale(show_formulas);
                 let headings = model.sheet_headings(self.sheet);
                 let header_size = grid_heading_size(zoom, headings);
                 let row_header_width = header_size.x;
@@ -6908,7 +6961,7 @@ impl App {
                 let mut used_width = 0.;
                 let mut frozen_width = 0.;
                 self.first_col = self.first_col.max(frozen_columns + 1);
-                let column_width = |col| grid_column_width(worksheet, col) * zoom;
+                let column_width = |col| grid_column_width(worksheet, col, column_scale) * zoom;
                 if let Some(target) = self
                     .restore_column
                     .take()
@@ -6986,7 +7039,7 @@ impl App {
                                     ui,
                                     header.rect,
                                     Dimension::Column(col),
-                                    zoom,
+                                    zoom * column_scale,
                                     mouse_press,
                                 );
                                 header_resize = drag.or(header_resize);
@@ -7167,7 +7220,7 @@ impl App {
                                     let rect = fragment.map_or(slot, |(part, _)| part.rect);
                                     let (value_row, value_col) = anchor;
                                     let cell = worksheet.cell(value_row, value_col);
-                                    let kind = CellKind::of(cell.as_deref());
+                                    let mut kind = CellKind::of(cell.as_deref());
                                     let (row_style, column_style) = if anchor == (row, col) {
                                         (inherited, column_style)
                                     } else {
@@ -7216,20 +7269,31 @@ impl App {
                                     });
                                     let show_value =
                                         fragment.is_none_or(|(part, _)| part.show_value);
-                                    let value = cell.as_deref().filter(|_| show_value).map_or_else(
-                                        String::new,
-                                        |cell| {
-                                            grid_style::formatted_cell_text(
-                                                model,
-                                                sheet,
-                                                value_row,
-                                                value_col,
-                                                cell,
-                                                kind,
-                                                conditional.as_ref(),
-                                            )
-                                        },
-                                    );
+                                    let formula = (show_formulas
+                                        && show_value
+                                        && cell.as_deref().is_some_and(|cell| cell.has_formula()))
+                                    .then(|| model.shown_formula(sheet, value_row, value_col))
+                                    .flatten();
+                                    let shows_formula = formula.is_some();
+                                    let value = formula.unwrap_or_else(|| {
+                                        cell.as_deref().filter(|_| show_value).map_or_else(
+                                            String::new,
+                                            |cell| {
+                                                grid_style::formatted_cell_text(
+                                                    model,
+                                                    sheet,
+                                                    value_row,
+                                                    value_col,
+                                                    cell,
+                                                    kind,
+                                                    conditional.as_ref(),
+                                                )
+                                            },
+                                        )
+                                    });
+                                    if shows_formula {
+                                        kind = CellKind::Text;
+                                    }
                                     let is_active = self.active == anchor;
                                     let filter_inset =
                                         if show_arrow { FILTER_ARROW_SPACE } else { 0. };
@@ -7286,7 +7350,7 @@ impl App {
                                         style,
                                         conditional: conditional
                                             .as_ref()
-                                            .filter(|_| show_value)
+                                            .filter(|_| show_value && !shows_formula)
                                             .map(|style| (style, &model.workbook.theme)),
                                         in_selection,
                                         selection_edges: edges,
@@ -7753,6 +7817,31 @@ fn draw_formula_reference(ui: &egui::Ui, rect: egui::Rect, range: GridRange, row
             painter.line_segment(points, outline);
         }
     }
+}
+
+fn take_show_formulas_shortcut(input: &mut egui::InputState) -> bool {
+    let mut pressed = false;
+    input.events.retain(|event| {
+        if let egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat,
+            modifiers,
+        } = event
+            && modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.shift
+            && !modifiers.mac_cmd
+            && (*key == Key::Backtick || *physical_key == Some(Key::Backtick))
+        {
+            pressed |= !repeat;
+            false
+        } else {
+            true
+        }
+    });
+    pressed
 }
 
 fn primary_pointer_press(input: &egui::InputState) -> Option<egui::Pos2> {
@@ -10046,6 +10135,87 @@ mod tests {
     }
 
     #[test]
+    fn show_formulas_ribbon_and_shortcut_switch_the_grid_and_preserve_the_worksheet() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.add_sheet("Conferência").unwrap();
+        book.paste_text(0, (1, 1), "7\t=A1*6").unwrap();
+        book.paste_text(1, (1, 1), "9\t=A1*4").unwrap();
+        app.load(book, "Fórmulas".into());
+        app.commands = Commands::Formulas;
+        let has_mode = |app: &App| app.model.as_ref().unwrap().sheet_shows_formulas(app.sheet);
+        let column_distance = |output: &egui::FullOutput| {
+            visible_label(output, "B").unwrap().x - visible_label(output, "A").unwrap().x
+        };
+        let value_view = frame(&mut app, &ctx, vec![]);
+        let width = column_distance(&value_view);
+        assert!(visible_label(&value_view, "42").is_some());
+        click_position(
+            &mut app,
+            &ctx,
+            visible_label(&value_view, "Mostrar fórmulas").unwrap(),
+            egui::PointerButton::Primary,
+        );
+        let formula_view = frame(&mut app, &ctx, vec![]);
+        assert!(has_mode(&app));
+        assert!(visible_label(&formula_view, "=A1*6").is_some());
+        assert!(visible_label(&formula_view, "42").is_none());
+        assert!((column_distance(&formula_view) - 2. * width).abs() < 2.);
+        assert_eq!(app.active, (1, 1));
+        assert_eq!(app.input, "7");
+
+        let grave = || egui::Event::Key {
+            key: Key::Backtick,
+            physical_key: Some(Key::Backtick),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        let result_view = frame(&mut app, &ctx, vec![grave()]);
+        assert!(!has_mode(&app));
+        assert!(visible_label(&result_view, "42").is_some());
+        assert!((column_distance(&result_view) - width).abs() < 2.);
+        frame(&mut app, &ctx, vec![grave()]);
+        assert!(!has_mode(&app), "holding the shortcut only toggles once");
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(has_mode(&app));
+        app.go_to_target(go_to::Target {
+            sheet: 1,
+            range: GridRange::between((1, 1), (1, 1)),
+        })
+        .unwrap();
+        let other = frame(&mut app, &ctx, vec![]);
+        assert!(!has_mode(&app));
+        assert!(visible_label(&other, "36").is_some());
+    }
+
+    #[test]
+    fn formula_view_fits_the_expression_and_can_be_used_in_read_only_mode() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 2), "=123456789+987654321-1111111111")
+            .unwrap();
+        app.load(book, "Exibição".into());
+        app.limitations.push("Abrir somente para leitura".into());
+        frame(&mut app, &ctx, vec![]);
+        let fonts = ctx.fonts(|fonts| fonts.definitions().clone());
+        let width = |app: &App| {
+            grid_style::fit_column(app.model.as_ref().unwrap(), 0, 2, &[], fonts.clone())
+                .unwrap()
+                .unwrap()
+        };
+        let result_width = width(&app);
+        app.toggle_sheet_formulas();
+        assert!(app.model.as_ref().unwrap().sheet_shows_formulas(0));
+        assert!(!app.history.is_dirty());
+        assert!(width(&app) * 2. > result_width);
+    }
+
+    #[test]
     fn formula_audit_ribbon_draws_arrows_navigates_and_clears_on_edit() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
@@ -11131,7 +11301,7 @@ mod tests {
         let selection = app.selection();
         let widths = |app: &App| {
             let worksheet = app.model.as_ref().unwrap().workbook.worksheet(0).unwrap();
-            [4, 5].map(|column| grid_column_width(worksheet, column))
+            [4, 5].map(|column| grid_column_width(worksheet, column, 1.))
         };
         assert_eq!(widths(&app), [72., 90.]);
         app.start_paste(

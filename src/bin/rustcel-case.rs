@@ -1398,6 +1398,28 @@ fn replay_formula_audit() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_show_formulas() -> book::Result<()> {
+    let input: i32 =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.add_sheet("Resumo")?;
+    book.paste_text(0, (1, 1), &format!("{input}\t=A1*6"))?;
+    book.paste_text(1, (1, 1), "=Planilha1!B1+1")?;
+    let before = cell(&book, 0, 1, 2);
+    book.set_sheet_show_formulas(0, true)?;
+    let formula = book.shown_formula(0, 1, 2);
+    let constant = book.shown_formula(0, 1, 1);
+    let other = book.shown_formula(1, 1, 1);
+    let dependent = cell(&book, 1, 1, 1);
+    book.set_sheet_show_formulas(0, false)?;
+    let after = cell(&book, 0, 1, 2);
+    println!(
+        "{}",
+        json!({"after": after, "before": before, "constant": constant, "dependent": dependent, "formula": formula, "other_sheet_formula": other})
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2149,6 +2171,7 @@ fn run() -> book::Result<()> {
         Some("scenarios") => return replay_scenarios(),
         Some("data-table") => return replay_data_table(),
         Some("formula-audit") => return replay_formula_audit(),
+        Some("show-formulas") => return replay_show_formulas(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

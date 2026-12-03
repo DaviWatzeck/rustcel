@@ -9,7 +9,7 @@ use crate::{
     },
     xlsx_filter::{
         self, DataValidations, PackageMetadata, PrintRanges, SavedFilter, SavedPrintLayout,
-        SavedSort, SavedTable, ScenarioSet, is_print_name,
+        SavedSort, SavedTable, ScenarioSet, SheetViewOptions, is_print_name,
     },
 };
 use chrono::{Local, NaiveDate};
@@ -129,7 +129,7 @@ pub struct Book {
     table_parts: HashMap<String, SavedTable>,
     zoom_scales: HashMap<u32, u16>,
     sheet_positions: HashMap<u32, SheetPosition>,
-    hidden_headings: HashSet<u32>,
+    view_options: HashMap<u32, SheetViewOptions>,
     package_metadata: PackageMetadata,
     active_tab: u32,
     tab_strip_view: TabStripView,
@@ -335,18 +335,62 @@ impl Book {
     }
 
     pub fn sheet_headings(&self, sheet: u32) -> bool {
-        !self.hidden_headings.contains(&sheet)
+        !self
+            .view_options
+            .get(&sheet)
+            .is_some_and(|view| view.hide_headings)
     }
 
     pub fn set_sheet_headings(&mut self, sheet: u32, visible: bool) -> Result<bool> {
+        self.modify_view_options(sheet, |view| {
+            !std::mem::replace(&mut view.hide_headings, !visible)
+        })
+    }
+
+    pub fn sheet_shows_formulas(&self, sheet: u32) -> bool {
+        self.view_options
+            .get(&sheet)
+            .is_some_and(|view| view.show_formulas)
+    }
+
+    pub fn set_sheet_show_formulas(&mut self, sheet: u32, show: bool) -> Result<bool> {
+        self.modify_view_options(sheet, |view| {
+            std::mem::replace(&mut view.show_formulas, show)
+        })
+    }
+
+    fn modify_view_options(
+        &mut self,
+        sheet: u32,
+        apply: impl FnOnce(&mut SheetViewOptions) -> bool,
+    ) -> Result<bool> {
         self.workbook.worksheet(sheet)?;
-        let previous = self.sheet_headings(sheet);
-        if visible {
-            self.hidden_headings.remove(&sheet);
+        let mut options = self.view_options.get(&sheet).copied().unwrap_or_default();
+        let previous = apply(&mut options);
+        if options == SheetViewOptions::default() {
+            self.view_options.remove(&sheet);
         } else {
-            self.hidden_headings.insert(sheet);
+            self.view_options.insert(sheet, options);
         }
         Ok(previous)
+    }
+
+    /// The text for a formula shown in the worksheet grid. Constants and spill followers
+    /// still use their ordinary formatted values.
+    pub fn shown_formula(&self, sheet: u32, row: i32, column: i32) -> Option<String> {
+        if !self.sheet_shows_formulas(sheet) {
+            return None;
+        }
+        let cell = self.workbook.worksheet(sheet).ok()?.cell(row, column)?;
+        if !cell.has_formula() {
+            return None;
+        }
+        if matches!(&*cell, Cell::ArrayFormula { .. })
+            && let Some(label) = self.data_table_formula_label(sheet, (row, column))
+        {
+            return Some(label);
+        }
+        self.get_localized_cell_content(sheet, row, column).ok()
     }
 
     pub fn set_sheet_position(&mut self, sheet: u32, position: SheetPosition) -> Result<()> {
@@ -2054,7 +2098,7 @@ pub fn blank() -> Book {
         table_parts: HashMap::new(),
         zoom_scales: HashMap::new(),
         sheet_positions: HashMap::new(),
-        hidden_headings: HashSet::new(),
+        view_options: HashMap::new(),
         package_metadata: PackageMetadata::default(),
         active_tab: 0,
         tab_strip_view: TabStripView::default(),
@@ -2281,7 +2325,7 @@ pub fn open_with_progress(
             table_parts: parts.tables,
             zoom_scales: parts.zoom_scales,
             sheet_positions: parts.sheet_positions,
-            hidden_headings: parts.hidden_headings,
+            view_options: parts.view_options,
             package_metadata: parts.package_metadata,
             active_tab,
             tab_strip_view,
@@ -2470,7 +2514,7 @@ pub fn save_with_revision(
         && book.scenarios.values().all(|set| set.entries.is_empty())
         && book.zoom_scales.is_empty()
         && book.sheet_positions.is_empty()
-        && book.hidden_headings.is_empty()
+        && book.view_options.is_empty()
         && book.package_metadata.is_empty()
         && book.workbook.tables.is_empty()
         && active_tab == first_visible_tab
@@ -2493,7 +2537,7 @@ pub fn save_with_revision(
             &book.data_validations,
             &book.scenarios,
             (&book.zoom_scales, &book.sheet_positions),
-            &book.hidden_headings,
+            &book.view_options,
             &book.table_parts,
             &book.workbook.tables,
             &book.workbook.worksheets,
@@ -5176,6 +5220,68 @@ mod tests {
                 workbook.get_formatted_cell_value(0, row, 2)
             );
         }
+    }
+
+    #[test]
+    fn show_formulas_uses_the_native_worksheet_view_with_values_intact() {
+        let mut book = blank();
+        book.add_sheet("Resumo").unwrap();
+        book.paste_text(0, (1, 1), "7\t=A1*6\n'=A1*6").unwrap();
+        book.set_sheet_headings(0, false).unwrap();
+        book.set_sheet_zoom(0, 130).unwrap();
+        book.workbook
+            .worksheet_mut(0)
+            .unwrap()
+            .set_column_width(2, 77.)
+            .unwrap();
+        let actual_width = book
+            .workbook
+            .worksheet(0)
+            .unwrap()
+            .get_actual_column_width(2)
+            .unwrap();
+        assert!(book.shown_formula(0, 1, 2).is_none());
+        assert!(!book.set_sheet_show_formulas(0, true).unwrap());
+        assert_eq!(book.shown_formula(0, 1, 2).as_deref(), Some("=A1*6"));
+        assert!(book.shown_formula(0, 1, 1).is_none());
+        assert!(book.shown_formula(0, 2, 1).is_none());
+        assert!(!book.sheet_shows_formulas(1));
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("Mostrar fórmulas.xlsx");
+        save(&book, &file).unwrap();
+        let mut archive = zip::ZipArchive::new(File::open(&file).unwrap()).unwrap();
+        for (number, expected) in [(1, true), (2, false)] {
+            let mut xml = String::new();
+            archive
+                .by_name(&format!("xl/worksheets/sheet{number}.xml"))
+                .unwrap()
+                .read_to_string(&mut xml)
+                .unwrap();
+            assert_eq!(xml.contains(r#"showFormulas="1""#), expected);
+        }
+        let (mut reopened, limits) = open(&file).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        assert_eq!(reopened.shown_formula(0, 1, 2).as_deref(), Some("=A1*6"));
+        assert!(!reopened.sheet_headings(0));
+        assert_eq!(reopened.sheet_zoom(0), 130);
+        assert_eq!(
+            reopened.get_cell_value_by_index(0, 1, 2).unwrap(),
+            CellValue::Number(42.)
+        );
+        assert!(
+            (reopened
+                .workbook
+                .worksheet(0)
+                .unwrap()
+                .get_actual_column_width(2)
+                .unwrap()
+                - actual_width)
+                .abs()
+                < 0.01
+        );
+        assert!(reopened.set_sheet_show_formulas(0, false).unwrap());
+        assert!(reopened.shown_formula(0, 1, 2).is_none());
+        assert!(!reopened.sheet_headings(0));
     }
 
     #[test]

@@ -130,6 +130,12 @@ Use o ícone de planilha na grade ou **Referências rastreadas…** para ir a um
 
 O rastreamento cobre endereços, intervalos, nomes que apontam para intervalos, referências de tabelas e fórmulas despejadas. Quando a fórmula calcula um endereço com **INDIRETO** ou **DESLOC**, o RUSTCEL avisa que a lista pode ser parcial. Cada nível mostra até 512 vínculos.
 
+## Mostrar fórmulas
+
+Em **Fórmulas → Auditoria de fórmulas**, marque **Mostrar fórmulas** ou pressione **Ctrl + acento grave**. A grade exibe as fórmulas no lugar dos resultados e amplia temporariamente as colunas. Clique novamente para voltar aos resultados. Constantes e células preenchidas por um resultado despejado mantêm seus valores visíveis.
+
+A configuração é individual por aba e é gravada no XLSX. Os cálculos e as larguras salvas das colunas são preservados ao alternar.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

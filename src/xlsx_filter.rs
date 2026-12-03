@@ -798,7 +798,7 @@ pub(crate) struct WorkbookFilterParts {
     pub frozen_panes: HashMap<u32, (i32, i32)>,
     pub zoom_scales: HashMap<u32, u16>,
     pub sheet_positions: HashMap<u32, SheetPosition>,
-    pub hidden_headings: HashSet<u32>,
+    pub view_options: HashMap<u32, SheetViewOptions>,
     pub package_metadata: PackageMetadata,
     pub use_formula_cache: bool,
 }
@@ -825,7 +825,13 @@ struct WorksheetView {
     panes: Option<(i32, i32)>,
     zoom: Option<u16>,
     position: Option<SheetPosition>,
-    hide_headings: bool,
+    options: SheetViewOptions,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SheetViewOptions {
+    pub hide_headings: bool,
+    pub show_formulas: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -855,10 +861,12 @@ fn worksheet_view(xml: &str) -> Result<WorksheetView> {
         match reader.read_event().map_err(|e| e.to_string())? {
             Event::Start(tag) if tag.local_name().as_ref() == "sheetView" => {
                 view.zoom = zoom(&tag)?;
-                view.hide_headings = matches!(
+                view.options.hide_headings = matches!(
                     attr(&tag, "showRowColHeaders")?.as_deref(),
                     Some("0" | "false")
                 );
+                view.options.show_formulas =
+                    matches!(attr(&tag, "showFormulas")?.as_deref(), Some("1" | "true"));
                 top_left = attr(&tag, "topLeftCell")?.as_deref().and_then(coordinate);
             }
             Event::Start(tag) if tag.local_name().as_ref() == "pane" => {
@@ -932,6 +940,19 @@ fn worksheet_view(xml: &str) -> Result<WorksheetView> {
         });
     }
     Ok(view)
+}
+
+#[test]
+fn formula_view_accepts_both_xlsx_boolean_encodings() {
+    for (value, expected) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+        let input = format!(
+            r#"<worksheet><sheetViews><sheetView workbookViewId="0" showFormulas="{value}"/></sheetViews></worksheet>"#
+        );
+        assert_eq!(
+            worksheet_view(&input).unwrap().options.show_formulas,
+            expected
+        );
+    }
 }
 
 fn read_xml(archive: &mut ZipArchive<File>, name: &str) -> Result<String> {
@@ -1874,8 +1895,8 @@ pub(crate) fn inspect(
                     if let Some(position) = view.position {
                         parts.sheet_positions.insert(sheet, position);
                     }
-                    if view.hide_headings {
-                        parts.hidden_headings.insert(sheet);
+                    if view.options != SheetViewOptions::default() {
+                        parts.view_options.insert(sheet, view.options);
                     }
                 }
                 Err(e) => parts.limitations.push(format!("{name} ({e})")),
@@ -2025,7 +2046,7 @@ pub(crate) fn write_workbook_with_parts(
     data_validations: &HashMap<u32, DataValidations>,
     scenarios: &HashMap<u32, ScenarioSet>,
     (zoom_scales, sheet_positions): (&HashMap<u32, u16>, &HashMap<u32, SheetPosition>),
-    hidden_headings: &HashSet<u32>,
+    view_options: &HashMap<u32, SheetViewOptions>,
     table_parts: &HashMap<String, SavedTable>,
     tables: &HashMap<String, Table>,
     worksheets: &[Worksheet],
@@ -2097,9 +2118,9 @@ pub(crate) fn write_workbook_with_parts(
             )
         })
         .collect();
-    let hidden_heading_paths: HashSet<_> = hidden_headings
+    let view_option_paths: HashMap<_, _> = view_options
         .iter()
-        .map(|sheet| format!("xl/worksheets/sheet{}.xml", sheet + 1))
+        .map(|(sheet, options)| (format!("xl/worksheets/sheet{}.xml", sheet + 1), options))
         .collect();
     let table_indices: HashMap<_, _> = worksheets
         .iter()
@@ -2287,9 +2308,14 @@ pub(crate) fn write_workbook_with_parts(
                 &format!(r#" zoomScale="{zoom}""#),
             );
         }
-        if hidden_heading_paths.contains(name) {
-            let start = sheet_view_start(header)?;
-            header.insert_str(start + "<sheetView".len(), r#" showRowColHeaders="0""#);
+        if let Some(options) = view_option_paths.get(name) {
+            let attrs = sheet_view_start(header)? + "<sheetView".len();
+            if options.hide_headings {
+                header.insert_str(attrs, r#" showRowColHeaders="0""#);
+            }
+            if options.show_formulas {
+                header.insert_str(attrs, r#" showFormulas="1""#);
+            }
         }
         let filter = names.get(name);
         let sort = sort_names.get(name);
