@@ -102,6 +102,8 @@ Selecione as células e abra **Dados → Validação de Dados**. Em **Permitir**
 
 Escolha como tratar entradas inválidas. **Bloquear valor** mantém a célula anterior. **Mostrar aviso** e **Mostrar informação** permitem confirmar a entrada. A regra é salva no XLSX. Use **Limpar validação** para removê-la e **Ctrl+Z** para desfazer.
 
+Em **Personalizado**, informe uma fórmula que retorne verdadeiro para entradas válidas. Escreva a fórmula para a primeira célula da seleção. Por exemplo, em A2:A10, `=CONT.SE($A$2:$A$10;A2)=1` exige valores únicos. Os limites das regras também aceitam fórmulas, como `=$D$1`.
+
 ## Preencher uma série
 
 Insira o valor inicial, selecione o intervalo e abra **Página Inicial → Preencher → Série…**. Escolha linhas ou colunas, o tipo de série e o incremento. Para datas, escolha dias, dias úteis, meses ou anos. Para estender uma única célula, informe o limite. **Tendência** projeta valores a partir de dois ou mais dados numéricos. **Autopreencher** continua padrões como `NF-007` e `NF-008`, datas e nomes do calendário, ou repete a sequência inicial com referências relativas ajustadas. **Ctrl+Z** desfaz a operação.

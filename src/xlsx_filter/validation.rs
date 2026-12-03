@@ -1,14 +1,21 @@
 use super::{Result, attr, coordinate};
 use crate::{
-    book::{GridRange, ValidationCriteria, ValidationKind, ValidationOperator},
-    formula_rows::GridTransform,
+    book::{GridRange, ValidationCriteria, ValidationKind, ValidationLimit, ValidationOperator},
+    formula_rows::{GridTransform, rewrite_validation_formulas},
 };
-use ironcalc::base::expressions::utils::number_to_column;
+use ironcalc::base::expressions::{
+    parser::{
+        Node, Parser,
+        stringify::{rename_sheet_in_node, to_excel_string},
+    },
+    types::CellReferenceRC,
+    utils::number_to_column,
+};
 use quick_xml::{
     Reader,
     events::{BytesStart, Event},
 };
-use std::{collections::HashMap, fmt::Write};
+use std::{collections::HashMap, fmt::Write, sync::Arc};
 
 const EXTENSION: &str = "{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}";
 const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
@@ -44,10 +51,46 @@ pub(crate) enum ValidationSource {
     },
     Named(String),
     Criteria(ValidationCriteria),
+    Custom(RuleFormula),
     Broken,
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) enum RuleFormula {
+    Imported(String),
+    Parsed(Arc<Node>),
+}
+
+impl RuleFormula {
+    pub fn excel_at(&self, (row, column): (i32, i32)) -> String {
+        match self {
+            Self::Imported(formula) => formula.clone(),
+            Self::Parsed(node) => to_excel_string(
+                node,
+                &CellReferenceRC {
+                    sheet: String::new(),
+                    row,
+                    column,
+                },
+            ),
+        }
+    }
+
+    fn parse_at(&self, parser: &mut Parser<'_>, context: &CellReferenceRC) -> Result<Node> {
+        let text = self.excel_at((context.row, context.column));
+        let node = parser.parse(text.trim().trim_start_matches('='), context);
+        if matches!(node, Node::ParseErrorKind { .. }) {
+            return Err("Uma fórmula de validação de dados não pôde ser interpretada.".into());
+        }
+        Ok(node)
+    }
+}
+
 impl ValidationRule {
+    fn anchor(&self) -> (i32, i32) {
+        (self.areas[0].top, self.areas[0].left)
+    }
+
     fn at_destination(mut self, destination: GridRange, repeat_single_cell: bool) -> Self {
         if repeat_single_cell {
             self.areas.clear();
@@ -76,6 +119,27 @@ impl ValidationRule {
 }
 
 impl DataValidations {
+    pub fn has_formulas(&self) -> bool {
+        self.rules.iter().any(|rule| rule.source.has_formulas())
+    }
+
+    pub fn compile(&mut self, sheet: &str, parser: &mut Parser<'_>) -> Result<()> {
+        for rule in &mut self.rules {
+            let (row, column) = rule.anchor();
+            let context = CellReferenceRC {
+                sheet: sheet.into(),
+                row,
+                column,
+            };
+            rule.source.visit_formulas(|formula| {
+                let node = formula.parse_at(parser, &context)?;
+                *formula = RuleFormula::Parsed(Arc::new(node));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn read(xml: &str) -> Result<Option<Self>> {
         if !xml.contains("dataValidations") && !xml.contains("extLst") {
             return Ok(None);
@@ -216,6 +280,7 @@ impl DataValidations {
                 attributes.push(("operator".into(), criteria.operator.xml().into()));
                 criteria.kind.xml()
             }
+            ValidationSource::Custom(_) => "custom",
             _ => "list",
         };
         attributes.push(("type".into(), kind.into()));
@@ -223,7 +288,15 @@ impl DataValidations {
             attributes.retain(|(name, _)| name != key);
             attributes.push((key.into(), value.into()));
         }
-        let modern = matches!(&source, ValidationSource::Range { sheet: Some(_), .. });
+        let anchor = (selection.top, selection.left);
+        let modern = match &source {
+            ValidationSource::Range { sheet: Some(_), .. } => true,
+            ValidationSource::Custom(formula) => formula.excel_at(anchor).contains('!'),
+            ValidationSource::Criteria(criteria) => std::iter::once(&criteria.first)
+                .chain(criteria.second.iter())
+                .any(|limit| limit.excel_at(anchor).contains('!')),
+            _ => false,
+        };
         next.rules.push(ValidationRule {
             areas: vec![selection],
             attributes,
@@ -459,9 +532,76 @@ impl DataValidations {
         }
     }
 
-    pub fn remap(&self, owner: &str, edited: &str, transform: &GridTransform<'_>) -> Option<Self> {
-        let mut updated = self.clone();
-        for rule in &mut updated.rules {
+    pub fn renamed_formulas(
+        &mut self,
+        owner: &str,
+        sheet: u32,
+        new_name: &str,
+        parser: &mut Parser<'_>,
+    ) -> Result<()> {
+        for rule in &mut self.rules {
+            let (row, column) = rule.anchor();
+            let context = CellReferenceRC {
+                sheet: owner.into(),
+                row,
+                column,
+            };
+            rule.source.visit_formulas(|formula| {
+                let mut node = formula.parse_at(parser, &context)?;
+                rename_sheet_in_node(&mut node, sheet, new_name);
+                *formula = RuleFormula::Parsed(Arc::new(node));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn remap(
+        &self,
+        owner: &str,
+        owner_index: u32,
+        edited: &str,
+        transform: &GridTransform<'_>,
+        mut parser: Option<&mut Parser<'_>>,
+    ) -> Result<Option<Self>> {
+        let mut updated = Self {
+            rules: Vec::with_capacity(self.rules.len()),
+            legacy_attributes: self.legacy_attributes.clone(),
+            extension_attributes: self.extension_attributes.clone(),
+        };
+        for original in &self.rules {
+            let mut rule = original.clone();
+            if rule.source.has_formulas() {
+                let parser = parser
+                    .as_deref_mut()
+                    .ok_or("O analisador das fórmulas de validação está indisponível.")?;
+                let (row, column) = rule.anchor();
+                let context = CellReferenceRC {
+                    sheet: owner.into(),
+                    row,
+                    column,
+                };
+                let mut nodes = Vec::new();
+                rule.source.visit_formulas(|formula| {
+                    nodes.push(formula.parse_at(parser, &context)?);
+                    Ok(())
+                })?;
+                for (nodes, areas) in
+                    rewrite_validation_formulas(transform, owner_index, &nodes, &rule.areas)?
+                {
+                    let mut variant = rule.clone();
+                    variant.areas = areas;
+                    let mut nodes = nodes.into_iter();
+                    variant.source.visit_formulas(|formula| {
+                        *formula = RuleFormula::Parsed(Arc::new(
+                            nodes.next().expect("validation formula recorded"),
+                        ));
+                        Ok(())
+                    })?;
+                    updated.rules.push(variant);
+                }
+                continue;
+            }
             if owner == edited {
                 rule.areas = rule
                     .areas
@@ -490,9 +630,11 @@ impl DataValidations {
                     rule.source = ValidationSource::Broken;
                 }
             }
+            if !rule.areas.is_empty() {
+                updated.rules.push(rule);
+            }
         }
-        updated.rules.retain(|rule| !rule.areas.is_empty());
-        (updated != *self).then_some(updated)
+        Ok((updated != *self).then_some(updated))
     }
 
     pub fn render(&self, modern: bool) -> String {
@@ -534,7 +676,12 @@ impl DataValidations {
                 write!(xml, r#" sqref="{sqref}""#).unwrap();
             }
             xml.push('>');
-            let formula = rule.source.formula();
+            let anchor = rule.anchor();
+            let formula = match &rule.source {
+                ValidationSource::Criteria(criteria) => criteria.first.excel_at(anchor),
+                ValidationSource::Custom(formula) => formula.excel_at(anchor),
+                source => source.formula(),
+            };
             let formula = quick_xml::escape::escape(&formula);
             if modern {
                 write!(xml, "<x14:formula1><xm:f>{formula}</xm:f></x14:formula1>").unwrap();
@@ -551,8 +698,10 @@ impl DataValidations {
             if let ValidationSource::Criteria(ValidationCriteria {
                 second: Some(second),
                 ..
-            }) = rule.source
+            }) = &rule.source
             {
+                let text = second.excel_at(anchor);
+                let second = quick_xml::escape::escape(&text);
                 if modern {
                     write!(xml, "<x14:formula2><xm:f>{second}</xm:f></x14:formula2>").unwrap();
                 } else {
@@ -630,6 +779,8 @@ fn read_rules(xml: &str, modern: bool, rules: &mut Vec<ValidationRule>) -> Resul
                 let first = first.ok_or("Regra de validação sem fórmula.")?;
                 let source = if rule_type.as_deref() == Some("list") {
                     ValidationSource::read(&first, quoted_list)?
+                } else if rule_type.as_deref() == Some("custom") {
+                    ValidationSource::Custom(RuleFormula::Imported(first))
                 } else {
                     let kind = ValidationKind::ALL
                         .into_iter()
@@ -639,20 +790,11 @@ fn read_rules(xml: &str, modern: bool, rules: &mut Vec<ValidationRule>) -> Resul
                         .into_iter()
                         .find(|op| op.xml() == operator.as_deref().unwrap_or("between"))
                         .ok_or("Operador de validação de dados sem suporte.")?;
-                    let literal = |formula: &str| -> Result<f64> {
-                        formula
-                            .trim()
-                            .trim_start_matches('=')
-                            .parse::<f64>()
-                            .ok()
-                            .filter(|number| number.is_finite())
-                            .ok_or("A validação usa um limite calculado ou uma referência.".into())
-                    };
-                    let first = literal(&first)?;
+                    let first = ValidationLimit::from_xlsx(first);
                     let second = if operator.needs_second() {
-                        Some(literal(
-                            &second.ok_or("A validação precisa de dois limites.")?,
-                        )?)
+                        Some(ValidationLimit::from_xlsx(
+                            second.ok_or("A validação precisa de dois limites.")?,
+                        ))
                     } else {
                         None
                     };
@@ -681,6 +823,35 @@ fn read_rules(xml: &str, modern: bool, rules: &mut Vec<ValidationRule>) -> Resul
 }
 
 impl ValidationSource {
+    pub fn has_formulas(&self) -> bool {
+        match self {
+            Self::Custom(_) => true,
+            Self::Criteria(criteria) => std::iter::once(&criteria.first)
+                .chain(criteria.second.iter())
+                .any(|limit| matches!(limit, ValidationLimit::Formula(_))),
+            _ => false,
+        }
+    }
+
+    fn visit_formulas(
+        &mut self,
+        mut visit: impl FnMut(&mut RuleFormula) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Custom(formula) => visit(formula)?,
+            Self::Criteria(criteria) => {
+                for limit in std::iter::once(&mut criteria.first).chain(criteria.second.iter_mut())
+                {
+                    if let ValidationLimit::Formula(formula) = limit {
+                        visit(formula)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn from_values(values: Vec<String>) -> Result<Self> {
         if !values.iter().any(|value| !value.is_empty())
             || values.iter().any(|value| value.contains(['\r', '\n']))
@@ -801,7 +972,9 @@ impl ValidationSource {
     pub fn formula(&self) -> String {
         match self {
             Self::Fixed { formula, .. } | Self::Named(formula) => formula.clone(),
-            Self::Criteria(criteria) => criteria.first.to_string(),
+            Self::Criteria(_) | Self::Custom(_) => {
+                unreachable!("validation source requires a cell anchor")
+            }
             Self::Broken => "#REF!".into(),
             Self::Range { sheet, area } => {
                 let address = render_area(area, true);

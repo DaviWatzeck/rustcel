@@ -1,6 +1,7 @@
 use super::{Book, GridRange, Result, TabStripView, clipboard::ScenarioReport};
 use ironcalc::base::{
     Model,
+    expressions::parser::new_parser_english,
     types::{Color, SheetState},
 };
 use serde::Deserialize;
@@ -271,6 +272,18 @@ impl Book {
             }
             TabChange::Duplicate(source, name) => {
                 let source_name = self.workbook.worksheet(source)?.name.clone();
+                let mut validations = self.data_validations.get(&source).cloned();
+                if let Some(rules) = &mut validations {
+                    rules.renamed(&source_name, &name);
+                    if rules.has_formulas() {
+                        let mut parser = new_parser_english(
+                            self.workbook.get_worksheet_names(),
+                            self.workbook.get_defined_names_with_scope(),
+                            self.workbook.tables.clone(),
+                        );
+                        rules.renamed_formulas(&source_name, source, &name, &mut parser)?;
+                    }
+                }
                 let (temporary, index) = self.model.duplicate_sheet(source)?;
                 if temporary != name {
                     self.rename_tab(index, &name)?;
@@ -278,7 +291,6 @@ impl Book {
                 let filter = self.saved_filters.get(&source).cloned();
                 let sort = self.saved_sorts.get(&source).cloned();
                 let print_layout = self.print_layouts.get(&source).cloned();
-                let validations = self.data_validations.get(&source).cloned();
                 let scenarios = self.scenarios.get(&source).cloned();
                 let watches = self.watched_cells.get(&source).cloned();
                 let ignored_errors = self.ignored_errors.get(&source).cloned();
@@ -295,8 +307,7 @@ impl Book {
                 if let Some(print_layout) = print_layout {
                     self.print_layouts.insert(index, print_layout);
                 }
-                if let Some(mut validations) = validations {
-                    validations.renamed(&source_name, &name);
+                if let Some(validations) = validations {
                     self.data_validations.insert(index, validations);
                 }
                 if let Some(scenarios) = scenarios {
@@ -371,7 +382,34 @@ impl Book {
 
     fn rename_tab(&mut self, sheet: u32, name: &str) -> Result<String> {
         let old = self.workbook.worksheet(sheet)?.name.clone();
+        let mut updated = Vec::new();
+        if self
+            .data_validations
+            .values()
+            .any(|rules| rules.has_formulas())
+        {
+            let mut parser = new_parser_english(
+                self.workbook.get_worksheet_names(),
+                self.workbook.get_defined_names_with_scope(),
+                self.workbook.tables.clone(),
+            );
+            for (&index, rules) in self
+                .data_validations
+                .iter()
+                .filter(|(_, rules)| rules.has_formulas())
+            {
+                let mut rules = rules.clone();
+                rules.renamed_formulas(
+                    &self.workbook.worksheet(index)?.name,
+                    sheet,
+                    name,
+                    &mut parser,
+                )?;
+                updated.push((index, rules));
+            }
+        }
         self.model.rename_sheet_by_index(sheet, name)?;
+        self.data_validations.extend(updated);
         for rules in self.data_validations.values_mut() {
             rules.renamed(&old, name);
         }

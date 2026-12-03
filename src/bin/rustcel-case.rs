@@ -1799,6 +1799,54 @@ fn replay_validation_criteria() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_validation_formula() -> book::Result<()> {
+    use book::{CustomValidationSettings, GridRange, ListAlert, ValidationSettings, ValueEntry};
+
+    let [first, second]: [String; 2] =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut model = book::blank();
+    let area = GridRange::between((2, 1), (5, 1));
+    model.edit_validation(
+        0,
+        area,
+        Some(ValidationSettings::Custom(CustomValidationSettings {
+            formula: "=CONT.SE($A$2:$A$5;A2)=1".into(),
+            allow_blank: true,
+            alert: ListAlert::Warning,
+        })),
+    )?;
+    model.edit_value(0, 2, 1, first.clone())?;
+    let mut insertion = book::insertion(&model, 0, 3, 3)?;
+    insertion.swap(&mut model)?;
+    let folder = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = folder.path().join("Unicidade.xlsx");
+    book::save(&model, &path)?;
+    let (mut model, limitations) = book::open(&path)?;
+    if !limitations.is_empty() {
+        return Err(limitations.join(", "));
+    }
+    let cell_at = GridRange::between((4, 1), (4, 1));
+    let Some(ValidationSettings::Custom(settings)) = model.validation_settings(0, cell_at) else {
+        return Err("A regra de unicidade não acompanhou a inserção.".into());
+    };
+    let pending = matches!(
+        model.prepare_value_entry(0, 4, 1, first)?,
+        ValueEntry::Confirm(_)
+    );
+    let preserved = cell(&model, 0, 4, 1);
+    model.edit_value(0, 4, 1, second)?;
+    println!(
+        "{}",
+        json!({
+            "formula":settings.formula,
+            "pending":pending,
+            "preserved":preserved,
+            "value":cell(&model, 0, 4, 1),
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2559,6 +2607,7 @@ fn run() -> book::Result<()> {
         Some("text-export") => return replay_text_export(),
         Some("text-columns") => return replay_text_columns(),
         Some("validation-criteria") => return replay_validation_criteria(),
+        Some("validation-formula") => return replay_validation_formula(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

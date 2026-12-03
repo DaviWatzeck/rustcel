@@ -977,6 +977,17 @@ impl<'a> Parser<'a> {
                             args,
                         };
                     }
+                    // Brazilian Excel names can be typed with the Brazilian locale and English formula language.
+                    if crate::locale::get_locale("pt-BR").is_ok_and(|locale| std::ptr::eq(locale, self.locale)) {
+                        let function = match name.to_ascii_uppercase().as_str() {
+                            "CONT.SE" | "CONTAR.SE" => Some(Function::Countif),
+                            "CONT.SES" => Some(Function::Countifs),
+                            _ => None,
+                        };
+                        if let Some(kind) = function {
+                            return Node::FunctionKind { kind, args };
+                        }
+                    }
                     return Node::NamedFunctionKind {
                         name: name.trim_start_matches("_xlpm.").to_string(),
                         args,

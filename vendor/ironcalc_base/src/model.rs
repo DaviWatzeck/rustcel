@@ -540,7 +540,7 @@ impl<'a> Model<'a> {
     /// [Model::user_formula_to_internal]. They must therefore be parsed with
     /// the English language and locale regardless of the user's active
     /// language. This temporarily switches the parser, parses, and restores it.
-    pub(crate) fn parse_internal_formula(&mut self, body: &str, context: &CellReferenceRC) -> Node {
+    pub fn parse_internal_formula(&mut self, body: &str, context: &CellReferenceRC) -> Node {
         let locale = self.locale;
         let language = self.language;
         self.parser.set_locale(get_default_locale());

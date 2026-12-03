@@ -621,9 +621,10 @@ impl Book {
         else {
             return Ok(ValueEntry::Applied(Some(edit)));
         };
-        let formula = self.workbook.worksheets[sheet as usize]
-            .cell(row, column)
-            .is_some_and(|cell| cell.has_formula());
+        let formula = rule.source.has_formulas()
+            || self.workbook.worksheets[sheet as usize]
+                .cell(row, column)
+                .is_some_and(|cell| cell.has_formula());
         if formula {
             self.evaluate();
         }

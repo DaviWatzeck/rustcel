@@ -11392,6 +11392,40 @@ mod tests {
     }
 
     #[test]
+    fn data_ribbon_applies_a_custom_validation_formula() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Dados;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Rótulo ausente: {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Validação de Dados");
+        click(&mut app, "Lista");
+        click(&mut app, "Personalizado");
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("=A1>0".into())]);
+        click(&mut app, "Aplicar regra");
+        assert!(app.validation_setup.is_none(), "{}", app.status);
+        assert!(app.edit_cell("1".into()));
+        assert!(!app.edit_cell("-1".into()));
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_cell_value_by_index(0, 1, 1)
+                .unwrap(),
+            ironcalc::base::cell::CellValue::Number(1.)
+        );
+    }
+
+    #[test]
     fn conditional_rule_from_ribbon_recalculates_and_survives_removal_and_save() {
         use ironcalc::base::types::Color;
 

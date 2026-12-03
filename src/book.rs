@@ -19,7 +19,7 @@ use ironcalc::{
         Model,
         cell::CellValue,
         cf_types::CellIcon,
-        expressions::utils::number_to_column,
+        expressions::{parser::new_parser_english, utils::number_to_column},
         number_format::get_num_fmt,
         sheet_data::DetachedRows,
         types::{Cell, Color, Dxf, DxfFont, Fill, Link, MergedCell, Row, SheetData, Style, Theme},
@@ -106,12 +106,12 @@ pub use text_import::{
 };
 pub(crate) use totals::TotalSetting;
 pub use totals::{TotalFunction, TotalsEdit, TotalsInfo};
-pub(crate) use validation::ValidationCriteria;
 pub use validation::{
-    CriteriaSettings, DropdownList, ListAlert, ListChoices, ListOrigin, ListSettings,
-    ListValidationEdit, ValidationConfirmation, ValidationKind, ValidationOperator,
+    CriteriaSettings, CustomValidationSettings, DropdownList, ListAlert, ListChoices, ListOrigin,
+    ListSettings, ListValidationEdit, ValidationConfirmation, ValidationKind, ValidationOperator,
     ValidationSettings, ValueEntry,
 };
+pub(crate) use validation::{ValidationCriteria, ValidationLimit};
 pub use watches::WatchEdit;
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -520,15 +520,26 @@ impl Book {
             .print_layouts
             .get(&sheet)
             .and_then(|layout| layout.ranges.remap(transform));
-        let validations = self
+        let mut parser = self
             .data_validations
-            .iter()
-            .filter_map(|(&index, list)| {
-                let owner = &self.workbook.worksheets[index as usize].name;
-                list.remap(owner, &worksheet.name, transform)
-                    .map(|updated| (index, updated))
-            })
-            .collect();
+            .values()
+            .any(DataValidations::has_formulas)
+            .then(|| {
+                new_parser_english(
+                    self.workbook.get_worksheet_names(),
+                    self.workbook.get_defined_names_with_scope(),
+                    self.workbook.tables.clone(),
+                )
+            });
+        let mut validations = Vec::new();
+        for (&index, list) in &self.data_validations {
+            let owner = &self.workbook.worksheets[index as usize].name;
+            if let Some(updated) =
+                list.remap(owner, index, &worksheet.name, transform, parser.as_mut())?
+            {
+                validations.push((index, updated));
+            }
+        }
         let links = &worksheet.links;
         let links = links
             .keys()
@@ -2358,6 +2369,23 @@ pub fn open_with_progress(
                 criteria,
                 today,
             );
+        }
+    }
+    if parts
+        .data_validations
+        .values()
+        .any(DataValidations::has_formulas)
+    {
+        let mut parser = new_parser_english(
+            model.workbook.get_worksheet_names(),
+            model.workbook.get_defined_names_with_scope(),
+            model.workbook.tables.clone(),
+        );
+        for (&index, rules) in &mut parts.data_validations {
+            let sheet = model.workbook.worksheet(index)?;
+            if let Err(error) = rules.compile(&sheet.name, &mut parser) {
+                parts.limitations.push(format!("{} ({error})", sheet.name));
+            }
         }
     }
     let active_tab = parts

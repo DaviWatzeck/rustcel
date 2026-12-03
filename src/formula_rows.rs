@@ -19,6 +19,7 @@ use ironcalc::base::{
 };
 
 mod conditional;
+pub(crate) use conditional::rewrite_validation_formulas;
 
 pub(crate) const LAST_ROW: i32 = 1_048_576;
 pub(crate) const LAST_COLUMN: i32 = 16_384;

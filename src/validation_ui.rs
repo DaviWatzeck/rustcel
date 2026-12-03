@@ -1,8 +1,8 @@
 use eframe::egui::{self, Color32, Key, Modifiers, TextEdit};
 use ironcalc::base::expressions::utils::number_to_column;
 use rustcel::book::{
-    Book, CriteriaSettings, DropdownList, GridRange, ListAlert, ListOrigin, ListSettings,
-    ValidationKind, ValidationOperator, ValidationSettings,
+    Book, CriteriaSettings, CustomValidationSettings, DropdownList, GridRange, ListAlert,
+    ListOrigin, ListSettings, ValidationKind, ValidationOperator, ValidationSettings,
 };
 
 #[derive(Clone, Copy)]
@@ -224,13 +224,31 @@ enum OriginMode {
     Reference,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Allowed {
+    List,
+    Criteria(ValidationKind),
+    Custom,
+}
+
+impl Allowed {
+    fn label(self) -> &'static str {
+        match self {
+            Self::List => "Lista",
+            Self::Criteria(kind) => kind.label(),
+            Self::Custom => "Personalizado",
+        }
+    }
+}
+
 pub(super) struct ValidationDialog {
     pub area: GridRange,
     pub error: Option<String>,
     mode: OriginMode,
     values: String,
     reference: String,
-    kind: Option<ValidationKind>,
+    allowed: Allowed,
+    formula: String,
     operator: ValidationOperator,
     first: String,
     second: String,
@@ -249,7 +267,8 @@ impl ValidationDialog {
             mode: OriginMode::Values,
             values: String::new(),
             reference: String::new(),
-            kind: None,
+            allowed: Allowed::List,
+            formula: String::new(),
             operator: ValidationOperator::Between,
             first: String::new(),
             second: String::new(),
@@ -273,10 +292,16 @@ impl ValidationDialog {
                 dialog.alert = current.alert;
             }
             Some(ValidationSettings::Criteria(current)) => {
-                dialog.kind = Some(current.kind);
+                dialog.allowed = Allowed::Criteria(current.kind);
                 dialog.operator = current.operator;
                 dialog.first = current.first;
                 dialog.second = current.second;
+                dialog.allow_blank = current.allow_blank;
+                dialog.alert = current.alert;
+            }
+            Some(ValidationSettings::Custom(current)) => {
+                dialog.allowed = Allowed::Custom;
+                dialog.formula = current.formula;
                 dialog.allow_blank = current.allow_blank;
                 dialog.alert = current.alert;
             }
@@ -304,17 +329,15 @@ impl ValidationDialog {
                 ui.label("Permitir");
                 egui::ComboBox::from_id_salt("tipo_validacao")
                     .width(170.)
-                    .selected_text(self.kind.map_or("Lista", ValidationKind::label))
+                    .height(240.)
+                    .selected_text(self.allowed.label())
                     .show_ui(ui, |ui| {
-                        for kind in
-                            std::iter::once(None).chain(ValidationKind::ALL.into_iter().map(Some))
+                        for kind in std::iter::once(Allowed::List)
+                            .chain(ValidationKind::ALL.into_iter().map(Allowed::Criteria))
+                            .chain([Allowed::Custom])
                         {
                             if ui
-                                .selectable_value(
-                                    &mut self.kind,
-                                    kind,
-                                    kind.map_or("Lista", ValidationKind::label),
-                                )
+                                .selectable_value(&mut self.allowed, kind, kind.label())
                                 .changed()
                             {
                                 self.focus = true;
@@ -323,10 +346,10 @@ impl ValidationDialog {
                         }
                     });
             });
-            if let Some(kind) = self.kind {
-                self.show_criteria(ui, kind);
-            } else {
-                self.show_list(ui);
+            match self.allowed {
+                Allowed::Criteria(kind) => self.show_criteria(ui, kind),
+                Allowed::List => self.show_list(ui),
+                Allowed::Custom => self.show_formula(ui),
             }
             ui.add_space(5.);
             ui.checkbox(&mut self.allow_blank, "Ignorar em branco");
@@ -350,7 +373,7 @@ impl ValidationDialog {
             }
             ui.add_space(7.);
             ui.horizontal(|ui| {
-                let label = if self.kind.is_some() {
+                let label = if self.allowed != Allowed::List {
                     "Aplicar regra"
                 } else {
                     "Aplicar lista"
@@ -426,6 +449,7 @@ impl ValidationDialog {
                     }
                 });
         });
+        ui.label("Use um valor ou uma fórmula começando com =.");
         let hint = match kind {
             ValidationKind::Date => "Ex. 2026-12-03",
             ValidationKind::Time => "Ex. 08:30",
@@ -460,8 +484,30 @@ impl ValidationDialog {
         });
     }
 
+    fn show_formula(&mut self, ui: &mut egui::Ui) {
+        let column = number_to_column(self.area.left).unwrap();
+        ui.label(format!("Fórmula para {column}{}", self.area.top));
+        let response = ui.add(
+            TextEdit::singleline(&mut self.formula)
+                .desired_width(370.)
+                .hint_text(format!("={column}{}>0", self.area.top)),
+        );
+        if std::mem::take(&mut self.focus) {
+            response.request_focus();
+        }
+        if response.changed() {
+            self.error = None;
+        }
+    }
+
     fn settings(&self) -> ValidationSettings {
-        if let Some(kind) = self.kind {
+        if self.allowed == Allowed::Custom {
+            ValidationSettings::Custom(CustomValidationSettings {
+                formula: self.formula.clone(),
+                allow_blank: self.allow_blank,
+                alert: self.alert,
+            })
+        } else if let Allowed::Criteria(kind) = self.allowed {
             ValidationSettings::Criteria(CriteriaSettings {
                 kind,
                 operator: self.operator,

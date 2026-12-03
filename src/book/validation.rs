@@ -1,11 +1,17 @@
 use super::{BlockEdit, Book, GridRange, Result};
-use crate::xlsx_filter::{DataValidations, ValidationRule, ValidationSource};
+use crate::xlsx_filter::{DataValidations, RuleFormula, ValidationRule, ValidationSource};
 use ironcalc::base::{
     cell::CellValue,
+    expressions::{
+        parser::{Node, stringify::to_localized_string},
+        types::{CellReferenceIndex, CellReferenceRC},
+    },
     formatter::format::{format_number, parse_formatted_number},
     language::get_language,
     locale::get_locale,
+    types::FormulaValue,
 };
+use std::sync::Arc;
 
 pub struct ListChoices {
     pub items: Vec<(String, String)>,
@@ -249,12 +255,34 @@ impl ValidationOperator {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
+pub(crate) enum ValidationLimit {
+    Fixed(f64),
+    Formula(RuleFormula),
+}
+
+impl ValidationLimit {
+    pub fn from_xlsx(text: String) -> Self {
+        match text.trim().parse::<f64>() {
+            Ok(number) if number.is_finite() => Self::Fixed(number),
+            _ => Self::Formula(RuleFormula::Imported(text)),
+        }
+    }
+
+    pub fn excel_at(&self, anchor: (i32, i32)) -> String {
+        match self {
+            Self::Fixed(number) => number.to_string(),
+            Self::Formula(formula) => formula.excel_at(anchor),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub(crate) struct ValidationCriteria {
     pub kind: ValidationKind,
     pub operator: ValidationOperator,
-    pub first: f64,
-    pub second: Option<f64>,
+    pub first: ValidationLimit,
+    pub second: Option<ValidationLimit>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -270,6 +298,14 @@ pub struct CriteriaSettings {
 pub enum ValidationSettings {
     List(ListSettings),
     Criteria(CriteriaSettings),
+    Custom(CustomValidationSettings),
+}
+
+#[derive(Clone, PartialEq)]
+pub struct CustomValidationSettings {
+    pub formula: String,
+    pub allow_blank: bool,
+    pub alert: ListAlert,
 }
 
 pub struct ListValidationEdit {
@@ -312,7 +348,7 @@ pub struct ValidationConfirmation {
 impl ValidationConfirmation {
     pub(super) fn from_rejected_rule(rule: &ValidationRule, edit: BlockEdit) -> Result<ValueEntry> {
         let (default_title, default_message) = match &rule.source {
-            ValidationSource::Criteria(_) => (
+            ValidationSource::Criteria(_) | ValidationSource::Custom(_) => (
                 "Valor inválido",
                 "Digite um valor que atenda à regra de validação da célula.",
             ),
@@ -352,7 +388,7 @@ impl Book {
     pub fn list_settings(&self, sheet: u32, area: GridRange) -> Option<ListSettings> {
         match self.validation_settings(sheet, area)? {
             ValidationSettings::List(settings) => Some(settings),
-            ValidationSettings::Criteria(_) => None,
+            _ => None,
         }
     }
 
@@ -368,11 +404,35 @@ impl Book {
             ListAlert::None
         };
         let allow_blank = rule.flag("allowBlank");
+        let context = CellReferenceRC {
+            sheet: self.workbook.worksheet(sheet).ok()?.name.clone(),
+            row: area.top,
+            column: area.left,
+        };
+        let local_formula = |formula: &RuleFormula| -> Option<String> {
+            let text = match formula {
+                RuleFormula::Parsed(node) => to_localized_string(
+                    node,
+                    &context,
+                    get_locale(&self.get_locale()).ok()?,
+                    get_language(&self.get_language()).ok()?,
+                ),
+                RuleFormula::Imported(text) => text.trim_start_matches('=').to_owned(),
+            };
+            Some(format!("={text}"))
+        };
         let origin = match &rule.source {
             ValidationSource::Fixed { values, .. } => ListOrigin::Values(values.clone()),
+            ValidationSource::Custom(formula) => {
+                return Some(ValidationSettings::Custom(CustomValidationSettings {
+                    formula: local_formula(formula)?,
+                    allow_blank,
+                    alert,
+                }));
+            }
             ValidationSource::Criteria(criteria) => {
                 let locale = get_locale(&self.get_locale()).ok()?;
-                let display = |number: f64| match criteria.kind {
+                let display_number = |number: f64| match criteria.kind {
                     ValidationKind::Date
                         if criteria.kind.allows(number) && number.fract() == 0. =>
                     {
@@ -388,11 +448,15 @@ impl Book {
                         .to_string()
                         .replace('.', &locale.numbers.symbols.decimal),
                 };
+                let display = |limit: &ValidationLimit| match limit {
+                    ValidationLimit::Fixed(number) => display_number(*number),
+                    ValidationLimit::Formula(formula) => local_formula(formula).unwrap_or_default(),
+                };
                 return Some(ValidationSettings::Criteria(CriteriaSettings {
                     kind: criteria.kind,
                     operator: criteria.operator,
-                    first: display(criteria.first),
-                    second: criteria.second.map(display).unwrap_or_default(),
+                    first: display(&criteria.first),
+                    second: criteria.second.as_ref().map(display).unwrap_or_default(),
                     allow_blank,
                     alert,
                 }));
@@ -430,8 +494,6 @@ impl Book {
     ) -> Result<Option<ListValidationEdit>> {
         self.workbook.worksheet(sheet)?;
         area.validate()?;
-        let empty = DataValidations::default();
-        let current = self.data_validations.get(&sheet).unwrap_or(&empty);
         let next = if let Some(settings) = settings {
             let (source, allow_blank, dropdown, alert) = match settings {
                 ValidationSettings::List(settings) => {
@@ -458,11 +520,17 @@ impl Book {
                         return Ok(None);
                     }
                     let locale = get_locale(&self.get_locale())?;
-                    let bound = |text: &str| -> Result<f64> {
+                    let mut bound = |text: &str| -> Result<ValidationLimit> {
+                        if text.trim().starts_with('=') {
+                            return self
+                                .parse_validation_formula(sheet, area, text)
+                                .map(ValidationLimit::Formula);
+                        }
                         parse_formatted_number(text, &[], locale)
                             .ok()
                             .map(|(number, _)| number)
                             .filter(|&number| settings.kind.allows(number))
+                            .map(ValidationLimit::Fixed)
                             .ok_or("Informe um limite válido para o tipo de dado.".into())
                     };
                     let first = bound(&settings.first)?;
@@ -471,7 +539,9 @@ impl Book {
                         .needs_second()
                         .then(|| bound(&settings.second))
                         .transpose()?;
-                    if second.is_some_and(|second| first > second) {
+                    if matches!((&first, &second),
+                        (ValidationLimit::Fixed(first), Some(ValidationLimit::Fixed(second))) if first > second)
+                    {
                         return Err("O limite inicial deve ser menor ou igual ao final.".into());
                     }
                     (
@@ -486,6 +556,20 @@ impl Book {
                         settings.alert,
                     )
                 }
+                ValidationSettings::Custom(settings) => {
+                    if matches!(self.validation_settings(sheet, area),
+                        Some(ValidationSettings::Custom(current)) if current == settings)
+                    {
+                        return Ok(None);
+                    }
+                    let formula = self.parse_validation_formula(sheet, area, &settings.formula)?;
+                    (
+                        ValidationSource::Custom(formula),
+                        settings.allow_blank,
+                        false,
+                        settings.alert,
+                    )
+                }
             };
             let (show_error, style) = match alert {
                 ListAlert::Stop => ("1", "stop"),
@@ -493,20 +577,42 @@ impl Book {
                 ListAlert::Information => ("1", "information"),
                 ListAlert::None => ("0", "stop"),
             };
-            current.with_rule(
-                area,
-                source,
-                &[
-                    ("allowBlank", if allow_blank { "1" } else { "0" }),
-                    ("showDropDown", if dropdown { "0" } else { "1" }),
-                    ("showErrorMessage", show_error),
-                    ("errorStyle", style),
-                ],
-            )
+            let empty = DataValidations::default();
+            self.data_validations
+                .get(&sheet)
+                .unwrap_or(&empty)
+                .with_rule(
+                    area,
+                    source,
+                    &[
+                        ("allowBlank", if allow_blank { "1" } else { "0" }),
+                        ("showDropDown", if dropdown { "0" } else { "1" }),
+                        ("showErrorMessage", show_error),
+                        ("errorStyle", style),
+                    ],
+                )
         } else {
-            current.without_area(area)
+            self.data_validations
+                .get(&sheet)
+                .map_or_else(DataValidations::default, |current| {
+                    current.without_area(area)
+                })
         };
         Ok(ListValidationEdit::apply(self, sheet, next))
+    }
+
+    fn parse_validation_formula(
+        &mut self,
+        sheet: u32,
+        area: GridRange,
+        text: &str,
+    ) -> Result<RuleFormula> {
+        let node = self
+            .model
+            .parse_user_input_formula(sheet, area.top, area.left, text.trim())
+            .map_err(|_| "Revise a fórmula de validação.")?
+            .ok_or("Informe uma fórmula começando com =.")?;
+        Ok(RuleFormula::Parsed(Arc::new(node)))
     }
 
     fn validation_origin(&self, sheet: u32, text: &str) -> Result<ValidationSource> {
@@ -538,7 +644,9 @@ impl Book {
             !rule.flag("showDropDown")
                 && !matches!(
                     rule.source,
-                    ValidationSource::Broken | ValidationSource::Criteria(_)
+                    ValidationSource::Broken
+                        | ValidationSource::Criteria(_)
+                        | ValidationSource::Custom(_)
                 )
         })
     }
@@ -613,13 +721,22 @@ impl Book {
     }
 
     pub(super) fn validation_accepts(
-        &self,
+        &mut self,
         sheet: u32,
         position: (i32, i32),
         rule: &ValidationRule,
     ) -> Result<bool> {
         let (row, column) = position;
         let value = &self.get_cell_value_by_index(sheet, row, column)?;
+        let blank = matches!(value, CellValue::None)
+            || matches!(value, CellValue::String(text) if text.is_empty());
+        if let ValidationSource::Custom(formula) = &rule.source {
+            if rule.flag("allowBlank") && blank {
+                return Ok(true);
+            }
+            let node = self.validation_node(formula, sheet, position)?;
+            return Ok(self.model.matches_row_predicate(&node, sheet, row, column));
+        }
         if let ValidationSource::Criteria(criteria) = &rule.source {
             if self
                 .workbook
@@ -632,16 +749,11 @@ impl Book {
             {
                 return Ok(false);
             }
-            if matches!(value, CellValue::None)
-                || matches!(value, CellValue::String(text) if text.is_empty())
-            {
-                return Ok(rule.flag("allowBlank")
-                    || criteria.kind == ValidationKind::TextLength
-                        && criteria
-                            .operator
-                            .matches(0., criteria.first, criteria.second));
+            if rule.flag("allowBlank") && blank {
+                return Ok(true);
             }
             let actual = match (criteria.kind, value) {
+                (ValidationKind::TextLength, CellValue::None) => 0.,
                 (ValidationKind::TextLength, CellValue::String(text)) => {
                     text.encode_utf16().count() as f64
                 }
@@ -662,10 +774,21 @@ impl Book {
                 (_, CellValue::Number(number)) => *number,
                 _ => return Ok(false),
             };
-            return Ok(criteria.kind.allows(actual)
-                && criteria
-                    .operator
-                    .matches(actual, criteria.first, criteria.second));
+            if !criteria.kind.allows(actual) {
+                return Ok(false);
+            }
+            let Some(first) = self.validation_limit(&criteria.first, sheet, position)? else {
+                return Ok(false);
+            };
+            let second = if let Some(limit) = &criteria.second {
+                let Some(second) = self.validation_limit(limit, sheet, position)? else {
+                    return Ok(false);
+                };
+                Some(second)
+            } else {
+                None
+            };
+            return Ok(criteria.operator.matches(actual, first, second));
         }
         if matches!(value, CellValue::None) {
             return Ok(rule.flag("allowBlank"));
@@ -711,6 +834,44 @@ impl Book {
                 }),
             _ => true,
         })
+    }
+
+    fn validation_node(
+        &mut self,
+        formula: &RuleFormula,
+        sheet: u32,
+        (row, column): (i32, i32),
+    ) -> Result<Node> {
+        let context = CellReferenceRC {
+            sheet: self.workbook.worksheet(sheet)?.name.clone(),
+            row,
+            column,
+        };
+        Ok(self
+            .model
+            .parse_internal_formula(&formula.excel_at((row, column)), &context))
+    }
+
+    fn validation_limit(
+        &mut self,
+        limit: &ValidationLimit,
+        sheet: u32,
+        position: (i32, i32),
+    ) -> Result<Option<f64>> {
+        match limit {
+            ValidationLimit::Fixed(value) => Ok(Some(*value)),
+            ValidationLimit::Formula(formula) => {
+                let node = self.validation_node(formula, sheet, position)?;
+                let (row, column) = position;
+                let number = self
+                    .model
+                    .evaluate_numeric_expression(&node, CellReferenceIndex { sheet, row, column });
+                Ok(match number {
+                    FormulaValue::Number(value) => Some(value),
+                    _ => None,
+                })
+            }
+        }
     }
 }
 
@@ -1061,5 +1222,170 @@ mod tests {
             book.get_cell_value_by_index(0, 1, 1).unwrap(),
             CellValue::String("#DIV/0!".into())
         );
+    }
+
+    fn set_custom(book: &mut Book, area: GridRange, formula: &str) {
+        book.edit_validation(
+            0,
+            area,
+            Some(ValidationSettings::Custom(CustomValidationSettings {
+                formula: formula.into(),
+                allow_blank: true,
+                alert: ListAlert::Stop,
+            })),
+        )
+        .unwrap()
+        .unwrap();
+    }
+
+    fn formula_at(book: &Book, sheet: u32, at: (i32, i32)) -> Option<String> {
+        match book.validation_settings(sheet, GridRange::between(at, at))? {
+            ValidationSettings::Custom(settings) => Some(settings.formula),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn custom_validation_checks_uniqueness_in_staged_input_and_reopens() {
+        let mut book = crate::book::blank();
+        let area = GridRange::between((2, 1), (5, 1));
+        set_custom(&mut book, area, "=CONT.SE($A$2:$A$5;A2)=1");
+        book.edit_value(0, 2, 1, "CR001".into()).unwrap();
+        assert!(book.prepare_value_entry(0, 3, 1, "CR001".into()).is_err());
+        book.edit_value(0, 3, 1, "CR002".into()).unwrap();
+        assert!(
+            book.prepare_selection_entry(
+                0,
+                (4, 1),
+                crate::book::CellScope::Range(GridRange::between((4, 1), (5, 1))),
+                "CR003",
+            )
+            .is_err()
+        );
+        assert!(book.is_empty_cell(0, 4, 1).unwrap());
+        assert!(book.is_empty_cell(0, 5, 1).unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unicidade.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let (mut saved, limitations) = crate::book::open(&path).unwrap();
+        assert!(limitations.is_empty(), "{limitations:?}");
+        assert!(
+            formula_at(&saved, 0, (3, 1))
+                .unwrap()
+                .contains("$A$2:$A$5;A3")
+        );
+        assert!(saved.prepare_value_entry(0, 4, 1, "CR002".into()).is_err());
+        saved.edit_value(0, 4, 1, "CR003".into()).unwrap();
+    }
+
+    #[test]
+    fn copied_and_removed_subranges_preserve_relative_validation_addresses() {
+        let mut book = crate::book::blank();
+        let area = GridRange::between((2, 2), (5, 2));
+        set_custom(&mut book, area, "=B2>A2+$H$1");
+        let cell = GridRange::between((4, 2), (4, 2));
+        let block = book.copy_grid(0, cell).unwrap();
+        let destination = GridRange::between((6, 4), (7, 4));
+        book.paste_validation(0, destination, &block).unwrap();
+        assert_eq!(formula_at(&book, 0, (6, 4)).as_deref(), Some("=D6>C6+$H$1"));
+        assert_eq!(formula_at(&book, 0, (7, 4)).as_deref(), Some("=D7>C7+$H$1"));
+        book.edit_validation(0, GridRange::between((2, 2), (3, 2)), None)
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("copia.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let (saved, limitations) = crate::book::open(&path).unwrap();
+        assert!(limitations.is_empty(), "{limitations:?}");
+        assert!(formula_at(&saved, 0, (3, 2)).is_none());
+        assert_eq!(
+            formula_at(&saved, 0, (4, 2)).as_deref(),
+            Some("=B4>A4+$H$1")
+        );
+        assert_eq!(
+            formula_at(&saved, 0, (7, 4)).as_deref(),
+            Some("=D7>C7+$H$1")
+        );
+    }
+
+    #[test]
+    fn structural_edits_rebase_formula_geometry_and_undo() {
+        let mut book = crate::book::blank();
+        set_custom(&mut book, GridRange::between((2, 2), (6, 2)), "=B2>$A1");
+        let mut inserted = crate::book::insertion(&book, 0, 3, 3).unwrap();
+        inserted.swap(&mut book).unwrap();
+        assert_eq!(formula_at(&book, 0, (4, 2)).as_deref(), Some("=B4>$A2"));
+        assert_eq!(formula_at(&book, 0, (5, 2)).as_deref(), Some("=B5>$A4"));
+        inserted.swap(&mut book).unwrap();
+        assert_eq!(formula_at(&book, 0, (3, 2)).as_deref(), Some("=B3>$A2"));
+        let filter = crate::book::Filter {
+            sheet: 0,
+            column: 1,
+            value: String::new(),
+            first: 2,
+            last: 6,
+        };
+        let mut deleted =
+            crate::book::deletion(&book, &filter, &[2, 4], crate::book::Scope::Sheet).unwrap();
+        deleted.swap(&mut book).unwrap();
+        assert_eq!(formula_at(&book, 0, (2, 2)).as_deref(), Some("=B2>#REF!"));
+        assert_eq!(formula_at(&book, 0, (4, 2)).as_deref(), Some("=B4>$A3"));
+        deleted.swap(&mut book).unwrap();
+        assert_eq!(formula_at(&book, 0, (4, 2)).as_deref(), Some("=B4>$A3"));
+    }
+
+    #[test]
+    fn column_deletion_keeps_rules_and_rewrites_removed_references() {
+        let mut book = crate::book::blank();
+        set_custom(&mut book, GridRange::between((2, 2), (2, 4)), "=B2>A2");
+        let mut edit = crate::book::column_edit(&book, 0, 3, 3, false).unwrap();
+        edit.swap(&mut book).unwrap();
+        assert_eq!(formula_at(&book, 0, (2, 2)).as_deref(), Some("=B2>A2"));
+        assert_eq!(formula_at(&book, 0, (2, 3)).as_deref(), Some("=C2>#REF!"));
+        assert!(formula_at(&book, 0, (2, 4)).is_none());
+        edit.swap(&mut book).unwrap();
+        assert_eq!(formula_at(&book, 0, (2, 4)).as_deref(), Some("=D2>C2"));
+    }
+
+    #[test]
+    fn formula_bounds_follow_reference_rows_and_renamed_sheets_through_xlsx() {
+        let mut book = crate::book::blank();
+        book.add_sheet("Limites antigos").unwrap();
+        book.update_cell_with_number(1, 1, 1, 5.).unwrap();
+        book.update_cell_with_number(1, 2, 1, 8.).unwrap();
+        let area = GridRange::between((1, 2), (2, 2));
+        book.edit_validation(
+            0,
+            area,
+            Some(ValidationSettings::Criteria(CriteriaSettings {
+                kind: ValidationKind::Whole,
+                operator: ValidationOperator::LessOrEqual,
+                first: "='Limites antigos'!$A1".into(),
+                second: String::new(),
+                allow_blank: true,
+                alert: ListAlert::Stop,
+            })),
+        )
+        .unwrap();
+        assert!(book.prepare_value_entry(0, 1, 2, "6".into()).is_err());
+        book.edit_value(0, 2, 2, "6".into()).unwrap();
+        book.edit_tab(crate::book::TabAction::Rename {
+            sheet: 1,
+            name: "Novos limites".into(),
+        })
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("limites.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let (mut saved, limitations) = crate::book::open(&path).unwrap();
+        assert!(limitations.is_empty(), "{limitations:?}");
+        let Some(ValidationSettings::Criteria(settings)) = saved.validation_settings(0, area)
+        else {
+            panic!("limite com fórmula ausente");
+        };
+        assert_eq!(settings.first, "='Novos limites'!$A1");
+        saved.update_cell_with_number(1, 2, 1, 7.).unwrap();
+        assert!(saved.prepare_value_entry(0, 2, 2, "8".into()).is_err());
+        saved.edit_value(0, 2, 2, "7".into()).unwrap();
     }
 }

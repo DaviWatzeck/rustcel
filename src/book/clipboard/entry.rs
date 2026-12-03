@@ -110,17 +110,17 @@ impl Book {
                 (row, column, WriteValue::Input(value))
             });
         let mut edit = self.write_block(sheet, writes, &appends, &widths)?;
-        if !self.data_validations.contains_key(&sheet) {
+        let Some(rules) = self.data_validations.get(&sheet).cloned() else {
             return Ok(ValueEntry::Applied(Some(edit)));
-        }
+        };
         let rejected = (|| -> Result<Option<ValidationRule>> {
             let mut confirmation = None;
             for cell in &edit.cells {
                 if !range.contains(cell.row, cell.column) || !includes(cell.row, cell.column) {
                     continue;
                 }
-                let Some(rule) = self
-                    .validation_rule(sheet, cell.row, cell.column)
+                let Some(rule) = rules
+                    .at(cell.row, cell.column)
                     .filter(|rule| rule.flag("showErrorMessage"))
                 else {
                     continue;

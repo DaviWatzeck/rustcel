@@ -1,0 +1,1 @@
+{"formula":"=COUNTIF($A$2:$A$6;A4)=1","pending":true,"preserved":null,"value":"CR002"}
