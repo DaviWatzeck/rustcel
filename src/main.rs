@@ -4420,7 +4420,7 @@ impl App {
         };
         match dialog.show(ctx) {
             Some(SplitAction::Close) => self.text_columns = None,
-            Some(SplitAction::Prepare(split, destination, as_text)) => {
+            Some(SplitAction::Prepare(split, destination, formats)) => {
                 let selection = dialog.source;
                 let Some(model) = self.model.take() else {
                     return;
@@ -4428,7 +4428,7 @@ impl App {
                 let sheet = self.sheet;
                 self.start(ctx.clone(), "Conferindo destino…", move || {
                     let result =
-                        model.plan_text_columns(sheet, selection, destination, &split, as_text);
+                        model.plan_text_columns(sheet, selection, destination, &split, &formats);
                     Finished::TextColumns(model, result)
                 });
             }
@@ -11204,9 +11204,13 @@ mod tests {
             );
         };
         click(&mut app, "Texto para Colunas");
+        click(&mut app, "Avançar");
+        click(&mut app, "Avançar");
         let dialog = frame(&mut app, &ctx, vec![]);
         assert!(visible_label(&dialog, "Concluído").is_some());
-        click(&mut app, "Converter");
+        click(&mut app, "Geral");
+        click(&mut app, "Texto");
+        click(&mut app, "Concluir");
         finish_job(&mut app, &ctx);
         assert_eq!(app.text_columns_review.as_ref().unwrap().overwrites, 1);
         let value = |app: &App, col| {
@@ -11220,7 +11224,7 @@ mod tests {
         click(&mut app, "Voltar");
         assert!(app.text_columns_review.is_none());
         assert_eq!(value(&app, 2), "Anterior");
-        click(&mut app, "Converter");
+        click(&mut app, "Concluir");
         finish_job(&mut app, &ctx);
         click(&mut app, "Substituir dados");
         finish_job(&mut app, &ctx);

@@ -24,6 +24,14 @@ Abra **Arquivo → Exportar texto/CSV…**. Escolha a aba ativa, a seleção ou 
 
 Escolha o separador, a codificação e o destino. A exportação grava os resultados das fórmulas, com a formatação dos valores por padrão. **Números sem formatação** usa ponto decimal e números de série para datas. O CSV ou TXT é gravado como um arquivo separado.
 
+## Texto para Colunas
+
+Selecione os dados de uma coluna e abra **Dados → Texto para Colunas**. Selecione **Delimitado** para separar por vírgula, tabulação ou outro caractere. Use **Largura fixa** quando a separação estiver sempre na mesma posição. Avance para conferir a prévia.
+
+Na última etapa, selecione cada campo pela prévia ou pelo número. **Texto** preserva códigos como `001`, **Geral** reconhece números e outros valores, e **Data** interpreta a ordem escolhida de dia, mês e ano. Datas inválidas ficam como texto. **Pular** omite o campo e aproxima os campos seguintes.
+
+Informe a primeira célula do destino e clique em **Concluir**. O RUSTCEL pede confirmação antes de substituir dados no destino. Use **Ctrl+Z** para desfazer a conversão inteira.
+
 ## Colar valores
 
 Copie células no RUSTCEL, selecione o destino e use **Página Inicial → Colar → Colar valores**. O destino mantém sua formatação e recebe os resultados calculados. Com **Ctrl+Alt+V**, escolha **Valores** ou pressione **V**, depois confirme com **Enter**. Use **Ctrl+Z** para desfazer.

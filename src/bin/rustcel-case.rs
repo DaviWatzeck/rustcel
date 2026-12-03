@@ -1677,6 +1677,64 @@ fn replay_text_export() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_text_columns() -> book::Result<()> {
+    use book::{GridRange, SplitColumnFormat, SplitDateOrder, TextSplit};
+
+    let input: Vec<String> =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let count = i32::try_from(input.len()).map_err(|error| error.to_string())?;
+    let mut model = book::blank();
+    for (index, value) in input.iter().enumerate() {
+        model.update_cell_with_text(0, index as i32 + 1, 1, value)?;
+    }
+    model.update_cell_with_text(0, 1, 5, "ANTERIOR")?;
+    let source = GridRange::between((1, 1), (count, 1));
+    let plan = model.plan_text_columns(
+        0,
+        source,
+        (1, 3),
+        &TextSplit::Delimited {
+            delimiters: vec![';'],
+            qualifier: Some('"'),
+            combine: false,
+        },
+        &[
+            SplitColumnFormat::Text,
+            SplitColumnFormat::Skip,
+            SplitColumnFormat::Date(SplitDateOrder::Mdy),
+        ],
+    )?;
+    let overwrites = plan.overwrites;
+    let (mut edit, area) = model.apply_text_columns(plan)?;
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let output = directory.path().join("Convertido.xlsx");
+    book::save(&model, &output)?;
+    let (saved, limitations) = book::open(&output)?;
+    if !limitations.is_empty() {
+        return Err(limitations.join(", "));
+    }
+    let rows = (1..=count)
+        .map(|row| {
+            Ok(json!([
+                cell(&saved, 0, row, 3),
+                saved.get_formatted_cell_value(0, row, 4)?,
+                cell(&saved, 0, row, 5)
+            ]))
+        })
+        .collect::<book::Result<Vec<_>>>()?;
+    edit.swap(&mut model);
+    println!(
+        "{}",
+        json!({
+            "overwrites":overwrites,
+            "restored":cell(&model, 0, 1, 5),
+            "right_column":area.right,
+            "rows":rows,
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2435,6 +2493,7 @@ fn run() -> book::Result<()> {
         Some("calculation-modes") => return replay_calculation_modes(),
         Some("text-import") => return replay_text_import(),
         Some("text-export") => return replay_text_export(),
+        Some("text-columns") => return replay_text_columns(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

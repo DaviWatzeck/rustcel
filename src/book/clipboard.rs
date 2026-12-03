@@ -45,7 +45,7 @@ pub(super) use scenarios::ScenarioReport;
 pub use scenarios::{ScenarioEdit, parse_scenario_cells, parse_scenario_results};
 use series::SeriesValue;
 pub use series::{DateUnit, SeriesKind, SeriesLayout, SeriesOptions};
-pub use text_columns::{TextColumnsPlan, TextSplit};
+pub use text_columns::{SplitColumnFormat, SplitDateOrder, TextColumnsPlan, TextSplit};
 use width::{TableWidth, TableWidthEdit};
 
 const MAX_ROW: i32 = 1_048_576;

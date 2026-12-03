@@ -457,6 +457,10 @@ fn date_value(value: &str, locale: TextLocale) -> Option<f64> {
         )
         .ok()?
     };
+    calendar_serial(date)
+}
+
+pub(super) fn calendar_serial(date: NaiveDate) -> Option<f64> {
     if !(1900..=9999).contains(&date.year()) {
         return None;
     }

@@ -75,7 +75,7 @@ pub use clipboard::{DateUnit, SeriesKind, SeriesLayout, SeriesOptions};
 pub use clipboard::{GoalEstimate, GoalSeekPlan, GoalSeekRequest};
 pub use clipboard::{MergeAction, MergeEdit, MergeOutcome};
 pub use clipboard::{ScenarioEdit, parse_scenario_cells, parse_scenario_results};
-pub use clipboard::{TextColumnsPlan, TextSplit};
+pub use clipboard::{SplitColumnFormat, SplitDateOrder, TextColumnsPlan, TextSplit};
 pub use conditional::{ConditionalEdit, HighlightCondition, HighlightRule, ValueRule};
 pub use dimensions::{Dimension, DimensionEdit};
 pub use duplicates::DuplicateRemoval;
