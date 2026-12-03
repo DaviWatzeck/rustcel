@@ -2,7 +2,8 @@ use eframe::egui::{self, Color32, Key, Modifiers, TextEdit};
 use ironcalc::base::expressions::utils::number_to_column;
 use rustcel::book::{
     Book, CriteriaSettings, CustomValidationSettings, DropdownList, GridRange, ListAlert,
-    ListOrigin, ListSettings, ValidationKind, ValidationOperator, ValidationSettings,
+    ListOrigin, ListSettings, ValidationKind, ValidationMessages, ValidationOperator,
+    ValidationSettings,
 };
 
 #[derive(Clone, Copy)]
@@ -226,6 +227,7 @@ enum OriginMode {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Allowed {
+    Any,
     List,
     Criteria(ValidationKind),
     Custom,
@@ -234,6 +236,7 @@ enum Allowed {
 impl Allowed {
     fn label(self) -> &'static str {
         match self {
+            Self::Any => "Qualquer valor",
             Self::List => "Lista",
             Self::Criteria(kind) => kind.label(),
             Self::Custom => "Personalizado",
@@ -244,6 +247,8 @@ impl Allowed {
 pub(super) struct ValidationDialog {
     pub area: GridRange,
     pub error: Option<String>,
+    pub messages: ValidationMessages,
+    page: ValidationPage,
     mode: OriginMode,
     values: String,
     reference: String,
@@ -259,11 +264,25 @@ pub(super) struct ValidationDialog {
     focus: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ValidationPage {
+    Settings,
+    Input,
+    Error,
+}
+
 impl ValidationDialog {
-    pub fn new(area: GridRange, current: Option<ValidationSettings>, can_remove: bool) -> Self {
+    pub fn new(
+        area: GridRange,
+        current: Option<ValidationSettings>,
+        messages: ValidationMessages,
+        can_remove: bool,
+    ) -> Self {
         let mut dialog = Self {
             area,
             error: None,
+            messages,
+            page: ValidationPage::Settings,
             mode: OriginMode::Values,
             values: String::new(),
             reference: String::new(),
@@ -279,6 +298,7 @@ impl ValidationDialog {
             focus: true,
         };
         match current {
+            Some(ValidationSettings::Any) => dialog.allowed = Allowed::Any,
             Some(ValidationSettings::List(current)) => {
                 match current.origin {
                     ListOrigin::Values(values) => dialog.values = values.join("\n"),
@@ -324,50 +344,46 @@ impl ValidationDialog {
                 format!("{first}:{last}")
             };
             ui.label(format!("Intervalo {interval}"));
+            ui.horizontal(|ui| {
+                for (page, caption) in [
+                    (ValidationPage::Settings, "Configurações"),
+                    (ValidationPage::Input, "Mensagem de entrada"),
+                    (ValidationPage::Error, "Alerta de erro"),
+                ] {
+                    ui.selectable_value(&mut self.page, page, caption);
+                }
+            });
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Permitir");
-                egui::ComboBox::from_id_salt("tipo_validacao")
-                    .width(170.)
-                    .height(240.)
-                    .selected_text(self.allowed.label())
-                    .show_ui(ui, |ui| {
-                        for kind in std::iter::once(Allowed::List)
-                            .chain(ValidationKind::ALL.into_iter().map(Allowed::Criteria))
-                            .chain([Allowed::Custom])
-                        {
-                            if ui
-                                .selectable_value(&mut self.allowed, kind, kind.label())
-                                .changed()
-                            {
-                                self.focus = true;
-                                self.error = None;
-                            }
+            match self.page {
+                ValidationPage::Settings => self.show_settings(ui),
+                ValidationPage::Input => {
+                    ui.checkbox(
+                        &mut self.messages.show_input,
+                        "Mostrar mensagem ao selecionar a célula",
+                    );
+                    if edit_message(
+                        ui,
+                        &mut self.messages.input_title,
+                        &mut self.messages.input,
+                        255,
+                    ) {
+                        self.error = None;
+                    }
+                }
+                ValidationPage::Error => {
+                    ui.add_enabled_ui(self.allowed != Allowed::Any, |ui| {
+                        self.show_alert_style(ui);
+                        if edit_message(
+                            ui,
+                            &mut self.messages.error_title,
+                            &mut self.messages.error,
+                            224,
+                        ) {
+                            self.error = None;
                         }
                     });
-            });
-            match self.allowed {
-                Allowed::Criteria(kind) => self.show_criteria(ui, kind),
-                Allowed::List => self.show_list(ui),
-                Allowed::Custom => self.show_formula(ui),
+                }
             }
-            ui.add_space(5.);
-            ui.checkbox(&mut self.allow_blank, "Ignorar em branco");
-            ui.horizontal(|ui| {
-                ui.label("Entrada inválida");
-                egui::ComboBox::from_id_salt("alerta_validacao")
-                    .selected_text(alert_label(self.alert))
-                    .show_ui(ui, |ui| {
-                        for alert in [
-                            ListAlert::Stop,
-                            ListAlert::Warning,
-                            ListAlert::Information,
-                            ListAlert::None,
-                        ] {
-                            ui.selectable_value(&mut self.alert, alert, alert_label(alert));
-                        }
-                    });
-            });
             if let Some(error) = &self.error {
                 ui.colored_label(Color32::from_rgb(146, 44, 38), error);
             }
@@ -393,6 +409,57 @@ impl ValidationDialog {
             });
         });
         action.or_else(|| modal.should_close().then_some(ValidationAction::Close))
+    }
+
+    fn show_settings(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Permitir");
+            egui::ComboBox::from_id_salt("tipo_validacao")
+                .width(170.)
+                .height(240.)
+                .selected_text(self.allowed.label())
+                .show_ui(ui, |ui| {
+                    for kind in [Allowed::Any, Allowed::List]
+                        .into_iter()
+                        .chain(ValidationKind::ALL.into_iter().map(Allowed::Criteria))
+                        .chain([Allowed::Custom])
+                    {
+                        if ui
+                            .selectable_value(&mut self.allowed, kind, kind.label())
+                            .changed()
+                        {
+                            self.focus = true;
+                            self.error = None;
+                        }
+                    }
+                });
+        });
+        match self.allowed {
+            Allowed::Any => return,
+            Allowed::Criteria(kind) => self.show_criteria(ui, kind),
+            Allowed::List => self.show_list(ui),
+            Allowed::Custom => self.show_formula(ui),
+        }
+        ui.add_space(5.);
+        ui.checkbox(&mut self.allow_blank, "Ignorar em branco");
+    }
+
+    fn show_alert_style(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Entrada inválida");
+            egui::ComboBox::from_id_salt("alerta_validacao")
+                .selected_text(alert_label(self.alert))
+                .show_ui(ui, |ui| {
+                    for alert in [
+                        ListAlert::Stop,
+                        ListAlert::Warning,
+                        ListAlert::Information,
+                        ListAlert::None,
+                    ] {
+                        ui.selectable_value(&mut self.alert, alert, alert_label(alert));
+                    }
+                });
+        });
     }
 
     fn show_list(&mut self, ui: &mut egui::Ui) {
@@ -501,7 +568,9 @@ impl ValidationDialog {
     }
 
     fn settings(&self) -> ValidationSettings {
-        if self.allowed == Allowed::Custom {
+        if self.allowed == Allowed::Any {
+            ValidationSettings::Any
+        } else if self.allowed == Allowed::Custom {
             ValidationSettings::Custom(CustomValidationSettings {
                 formula: self.formula.clone(),
                 allow_blank: self.allow_blank,
@@ -531,6 +600,74 @@ impl ValidationDialog {
             })
         }
     }
+}
+
+fn edit_message(ui: &mut egui::Ui, title: &mut String, text: &mut String, limit: usize) -> bool {
+    ui.label("Título");
+    let title = ui.add(
+        TextEdit::singleline(title)
+            .desired_width(365.)
+            .hint_text("Título da mensagem"),
+    );
+    ui.label("Mensagem");
+    let message = ui.add(
+        TextEdit::multiline(text)
+            .desired_width(365.)
+            .desired_rows(4)
+            .hint_text("Texto da mensagem"),
+    );
+    ui.label(format!(
+        "{} de {limit} caracteres",
+        text.encode_utf16().count()
+    ));
+    title.changed() || message.changed()
+}
+
+pub(super) fn draw_input_message(
+    ctx: &egui::Context,
+    cell: egui::Rect,
+    (title, text): (&str, &str),
+) {
+    let visible = ctx.content_rect();
+    let width = (visible.width() - 16.).clamp(80., 258.);
+    let x = cell.left().clamp(
+        visible.left(),
+        (visible.right() - width - 10.).max(visible.left()),
+    );
+    let y = if visible.bottom() - cell.bottom() > 160. {
+        cell.bottom() + 4.
+    } else {
+        (cell.top() - 150.).max(visible.top())
+    };
+    egui::Area::new(egui::Id::new("mensagem_da_validacao"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(x, y))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(255, 248, 222))
+                .stroke(egui::Stroke::new(1_f32, Color32::from_rgb(182, 151, 70)))
+                .inner_margin(8.)
+                .corner_radius(3.)
+                .show(ui, |ui| {
+                    ui.set_max_width(width - 16.);
+                    if !title.is_empty() {
+                        ui.label(egui::RichText::new(title).strong().color(super::INK));
+                    }
+                    if !text.is_empty() {
+                        ui.label(egui::RichText::new(text).color(super::INK));
+                    }
+                });
+        });
+}
+
+pub(super) fn draw_invalid_circle(ui: &egui::Ui, cell: egui::Rect, zoom: f32) {
+    let scale = zoom.clamp(0.7, 1.5);
+    ui.painter().add(egui::Shape::ellipse_stroke(
+        cell.center(),
+        cell.size() * 0.46,
+        egui::Stroke::new(1.75 * scale, Color32::from_rgb(172, 37, 36)),
+    ));
 }
 
 fn alert_label(alert: ListAlert) -> &'static str {

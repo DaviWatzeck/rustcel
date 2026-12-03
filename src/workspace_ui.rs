@@ -4023,14 +4023,75 @@ impl App {
                 spacing.item_spacing.y = 1.;
                 spacing.interact_size.y = height;
                 spacing.button_padding.y = 0.;
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new((ui.available_width() - 26.).max(100.), height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            if ribbon_action_row_at_height(
+                                ui,
+                                true,
+                                Icon::Validation,
+                                "Validação de Dados",
+                                false,
+                                height,
+                            )
+                            .clicked()
+                            {
+                                self.open_validation_setup();
+                            }
+                        },
+                    );
+                    let menu = ui.add(
+                        egui::Button::new("")
+                            .min_size(Vec2::new(20., height))
+                            .frame_when_inactive(false),
+                    );
+                    menu.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            "Opções de validação de dados",
+                        )
+                    });
+                    paint_icon_sized(ui.painter(), menu.rect.center(), Icon::Down, INK, 0.75);
+                    let has_rules = self
+                        .model
+                        .as_ref()
+                        .is_some_and(|book| book.has_validation(self.sheet));
+                    let has_circles = self
+                        .validation_sheet_id()
+                        .is_some_and(|id| self.validation_circles.contains_key(&id));
+                    egui::Popup::menu(&menu).show(|ui| {
+                        if ui.button("Validação de Dados…").clicked() {
+                            self.open_validation_setup();
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(has_rules, egui::Button::new("Circular Dados Inválidos"))
+                            .clicked()
+                        {
+                            self.start_validation_check(ctx, true);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                has_circles,
+                                egui::Button::new("Limpar Círculos de Validação"),
+                            )
+                            .clicked()
+                        {
+                            self.clear_validation_circles();
+                            ui.close();
+                        }
+                    });
+                });
                 for (icon, label) in [
-                    (Icon::Validation, "Validação de Dados"),
                     (Icon::TextColumns, "Texto para Colunas"),
                     (Icon::RemoveDuplicates, "Remover Duplicatas"),
                 ] {
                     if ribbon_action_row_at_height(ui, true, icon, label, false, height).clicked() {
                         match icon {
-                            Icon::Validation => self.open_validation_setup(),
                             Icon::TextColumns => self.open_text_columns(),
                             Icon::RemoveDuplicates => self.open_duplicates_dialog(ctx),
                             _ => unreachable!(),

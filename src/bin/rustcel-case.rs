@@ -1847,6 +1847,82 @@ fn replay_validation_formula() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_validation_messages() -> book::Result<()> {
+    use book::{
+        CriteriaSettings, GridRange, ListAlert, ValidationKind, ValidationMessages,
+        ValidationOperator, ValidationSettings, ValueEntry,
+    };
+
+    #[derive(Deserialize)]
+    struct Input {
+        rows: i32,
+        #[serde(default)]
+        measure: bool,
+    }
+    let input: Input =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    if !(2..=1_048_575).contains(&input.rows) {
+        return Err("Informe de 2 a 1048575 registros.".into());
+    }
+    let mut model = book::blank();
+    let area = GridRange::between((2, 1), (input.rows + 1, 1));
+    for row in 2..=input.rows + 1 {
+        model.update_cell_with_number(0, row, 1, if row % 2 == 0 { -1. } else { 1. })?;
+    }
+    model.edit_validation_with_messages(
+        0,
+        area,
+        Some(ValidationSettings::Criteria(CriteriaSettings {
+            kind: ValidationKind::Whole,
+            operator: ValidationOperator::Greater,
+            first: "0".into(),
+            second: String::new(),
+            allow_blank: true,
+            alert: ListAlert::Warning,
+        })),
+        Some(&ValidationMessages {
+            show_input: true,
+            input_title: "Quantidade".into(),
+            input: "Digite um inteiro positivo.".into(),
+            error_title: "Confira a quantidade".into(),
+            error: "Quantidade fora da faixa.".into(),
+        }),
+    )?;
+    if !input.measure {
+        let folder = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let path = folder.path().join("Instruções.xlsx");
+        book::save(&model, &path)?;
+        let (saved, limitations) = book::open(&path)?;
+        if !limitations.is_empty() {
+            return Err(limitations.join(", "));
+        }
+        model = saved;
+    }
+    let start = Instant::now();
+    let invalid = model.invalid_validation_cells(0)?;
+    let elapsed = start.elapsed();
+    let Some((title, text)) = model.validation_input_message(0, 2, 1) else {
+        return Err("Mensagem de entrada ausente.".into());
+    };
+    let prompt = json!([title, text]);
+    let ValueEntry::Confirm(error) = model.prepare_value_entry(0, 3, 1, "-2".into())? else {
+        return Err("Alerta personalizado ausente.".into());
+    };
+    let pending = cell(&model, 0, 3, 1);
+    let mut info = json!({
+        "error": [error.title, error.message],
+        "first_invalid":invalid.iter().min().map(|&(row, _)| row),
+        "invalid":invalid.len(),
+        "original_value":pending,
+        "prompt":prompt,
+    });
+    if input.measure {
+        info["audit_ms"] = json!(elapsed.as_millis());
+    }
+    println!("{info}");
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2608,6 +2684,7 @@ fn run() -> book::Result<()> {
         Some("text-columns") => return replay_text_columns(),
         Some("validation-criteria") => return replay_validation_criteria(),
         Some("validation-formula") => return replay_validation_formula(),
+        Some("validation-messages") => return replay_validation_messages(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

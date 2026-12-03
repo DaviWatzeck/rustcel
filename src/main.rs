@@ -75,7 +75,7 @@ use selection_names_ui::SelectionNamesDialog;
 use series_ui::{SeriesAction, SeriesDialog};
 use sort_ui::SortDialog;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -146,6 +146,7 @@ enum Finished {
     Sorted(Book, book::Result<SortEdit>, Instant),
     Styled(Book, book::Result<(StyleEdit, Option<GridRange>)>),
     ValidationPasted(Book, book::Result<(Option<ListValidationEdit>, GridRange)>),
+    ValidationChecked(Book, u32, bool, book::Result<HashSet<(i32, i32)>>),
     TextColumns(Book, book::Result<TextColumnsPlan>),
     DuplicateOptions(Book, book::Result<DuplicatesDialog>),
     DuplicatesRemoved(Book, book::Result<book::DuplicateRemoval>),
@@ -790,6 +791,8 @@ struct App {
     validation_choices: Option<ValidationPicker>,
     validation_confirmation: Option<PendingValidation>,
     validation_setup: Option<ValidationDialog>,
+    validation_prompt_dismissed: Option<(u32, (i32, i32))>,
+    validation_circles: HashMap<u32, ValidationCircles>,
     text_columns: Option<SplitDialog>,
     text_columns_review: Option<TextColumnsPlan>,
     history: EditHistory,
@@ -823,6 +826,11 @@ struct PendingValidation {
     confirmation: ValidationConfirmation,
     inline: Option<AfterEdit>,
     transition: Option<WorkbookTransition>,
+}
+
+struct ValidationCircles {
+    revision: Option<u64>,
+    cells: HashSet<(i32, i32)>,
 }
 
 #[derive(Default)]
@@ -954,6 +962,8 @@ impl App {
             validation_choices: None,
             validation_confirmation: None,
             validation_setup: None,
+            validation_prompt_dismissed: None,
+            validation_circles: HashMap::new(),
             text_columns: None,
             text_columns_review: None,
             history: EditHistory::default(),
@@ -1352,6 +1362,9 @@ impl App {
                 self.model = Some(model);
                 match result {
                     Ok(()) => {
+                        for audit in self.validation_circles.values_mut() {
+                            audit.revision = None;
+                        }
                         self.history.calculated_since_save |=
                             has_formulas && self.limitations.is_empty();
                         self.finish_calculation(if sheet.is_some() {
@@ -1523,6 +1536,31 @@ impl App {
                     }
                     Ok((None, _)) => self.status = "A validação foi mantida.".into(),
                     Err(error) => self.status = error,
+                }
+            }
+            Finished::ValidationChecked(model, id, requested, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(cells) => {
+                        if requested {
+                            self.status = match cells.len() {
+                                0 => "Nenhum dado inválido encontrado.".into(),
+                                1 => "1 célula com dado inválido.".into(),
+                                count => format!("{count} células com dados inválidos."),
+                            };
+                        }
+                        self.validation_circles.insert(
+                            id,
+                            ValidationCircles {
+                                revision: Some(self.history.current),
+                                cells,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        self.validation_circles.remove(&id);
+                        self.status = error;
+                    }
                 }
             }
             Finished::TextColumns(model, result) => {
@@ -2106,6 +2144,8 @@ impl App {
         self.validation_choices = None;
         self.validation_confirmation = None;
         self.validation_setup = None;
+        self.validation_prompt_dismissed = None;
+        self.validation_circles.clear();
         self.text_columns = None;
         self.text_columns_review = None;
         self.cell_editor = None;
@@ -4320,8 +4360,60 @@ impl App {
             self.validation_setup = Some(ValidationDialog::new(
                 area,
                 book.validation_settings(self.sheet, area),
+                book.validation_messages(self.sheet, area)
+                    .unwrap_or_default(),
                 book.has_validation_in_area(self.sheet, area),
             ));
+        }
+    }
+
+    fn validation_sheet_id(&self) -> Option<u32> {
+        Some(
+            self.model
+                .as_ref()?
+                .workbook
+                .worksheet(self.sheet)
+                .ok()?
+                .sheet_id,
+        )
+    }
+
+    fn start_validation_check(&mut self, ctx: &egui::Context, requested: bool) {
+        if self.task.is_some() {
+            return;
+        }
+        let Some(id) = self.validation_sheet_id() else {
+            return;
+        };
+        let Some(mut book) = self.model.take() else {
+            return;
+        };
+        let sheet = self.sheet;
+        self.start(ctx.clone(), "Verificando dados inválidos…", move || {
+            let result = book.invalid_validation_cells(sheet);
+            Finished::ValidationChecked(book, id, requested, result)
+        });
+    }
+
+    fn clear_validation_circles(&mut self) {
+        if let Some(id) = self.validation_sheet_id() {
+            self.validation_circles.remove(&id);
+            self.status = "Círculos de validação limpos.".into();
+        }
+    }
+
+    fn refresh_validation_circles(&mut self, ctx: &egui::Context) {
+        if self.task.is_none()
+            && self.pending_transition.is_none()
+            && self.cell_editor.is_none()
+            && self.validation_confirmation.is_none()
+            && self.validation_setup.is_none()
+            && self
+                .validation_sheet_id()
+                .and_then(|id| self.validation_circles.get(&id))
+                .is_some_and(|audit| audit.revision != Some(self.history.current))
+        {
+            self.start_validation_check(ctx, false);
         }
     }
 
@@ -4463,7 +4555,12 @@ impl App {
             }
         };
         let Some(book) = &mut self.model else { return };
-        match book.edit_validation(self.sheet, dialog.area, settings) {
+        match book.edit_validation_with_messages(
+            self.sheet,
+            dialog.area,
+            settings,
+            Some(&dialog.messages),
+        ) {
             Ok(edit) => {
                 if let Some(edit) = edit {
                     self.history.record(Some(SheetEdit::Validation(edit)));
@@ -6540,6 +6637,16 @@ impl App {
             && self.structure_dialog.is_none()
             && self.pending_transition.is_none()
         {
+            if self.find_dialog.is_none()
+                && !ctx.wants_keyboard_input()
+                && self.model.as_ref().is_some_and(|book| {
+                    book.validation_input_message(self.sheet, self.active.0, self.active.1)
+                        .is_some()
+                })
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+            {
+                self.validation_prompt_dismissed = Some((self.sheet, self.active));
+            }
             if self.find_dialog.is_none() {
                 let calculation = ctx.input_mut(|input| {
                     if input.consume_key(egui::Modifiers::SHIFT, Key::F9) {
@@ -7153,6 +7260,7 @@ impl App {
         let picker_header = self.picker.as_ref().and_then(|pane| pane.header);
         let mut filter_menu_anchor = None;
         let mut validation_anchor = None;
+        let mut validation_prompt_anchor = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::WHITE))
             .show(ctx, |ui| {
@@ -7223,6 +7331,11 @@ impl App {
                     && !editing
                     && model.has_list_choices(self.sheet, self.active.0, self.active.1);
                 let worksheet = &model.workbook.worksheets[self.sheet as usize];
+                let invalid_cells = self
+                    .validation_circles
+                    .get(&worksheet.sheet_id)
+                    .filter(|audit| audit.revision == Some(self.history.current))
+                    .map(|audit| &audit.cells);
                 let table_outlines = model.table_outlines(self.sheet);
                 let auto_filter = model.range_auto_filter(self.sheet);
                 let zoom = f32::from(model.sheet_zoom(self.sheet)) / f32::from(book::DEFAULT_ZOOM);
@@ -7647,6 +7760,17 @@ impl App {
                                     if formula_error {
                                         formula_errors_ui::mark(ui, rect, zoom);
                                     }
+                                    if show_value
+                                        && invalid_cells.is_some_and(|cells| {
+                                            cells.contains(&(value_row, value_col))
+                                        })
+                                    {
+                                        validation_ui::draw_invalid_circle(ui, rect, zoom);
+                                    }
+                                    if is_active && show_value && ui.is_rect_visible(rect) {
+                                        validation_prompt_anchor =
+                                            Some((sheet, anchor, rect.intersect(ui.clip_rect())));
+                                    }
                                     if is_active
                                         && editing
                                         && !editing_in_bar
@@ -8039,6 +8163,25 @@ impl App {
 
         self.show_filter_picker(ctx, filter_menu_anchor);
         self.show_validation_choices(ctx, validation_anchor);
+        let current = (self.sheet, self.active);
+        if self.validation_prompt_dismissed != Some(current) {
+            self.validation_prompt_dismissed = None;
+        }
+        if self.validation_choices.is_none()
+            && self.validation_setup.is_none()
+            && self.validation_confirmation.is_none()
+            && self.pending_transition.is_none()
+            && self.validation_prompt_dismissed.is_none()
+            && !editing
+            && let Some((sheet, cell, rect)) = validation_prompt_anchor
+            && (sheet, cell) == current
+            && let Some(message) = self
+                .model
+                .as_ref()
+                .and_then(|book| book.validation_input_message(sheet, cell.0, cell.1))
+        {
+            validation_ui::draw_input_message(ctx, rect, message);
+        }
 
         self.show_color_filter(ctx);
         self.show_condition_dialog(ctx);
@@ -8091,6 +8234,7 @@ impl App {
                 self.status = format!("Não foi possível gravar a medição em {}.", path.display());
             }
         }
+        self.refresh_validation_circles(ctx);
         workspace_ui::resize_window_from_border(ctx);
     }
 }
@@ -11423,6 +11567,91 @@ mod tests {
                 .unwrap(),
             ironcalc::base::cell::CellValue::Number(1.)
         );
+    }
+
+    #[test]
+    fn validation_prompt_follows_selection_and_can_be_dismissed() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let area = GridRange::between((1, 1), (2, 1));
+        let mut model = book::blank();
+        let settings = book::ValidationSettings::Custom(book::CustomValidationSettings {
+            formula: "=A1>0".into(),
+            allow_blank: true,
+            alert: book::ListAlert::Stop,
+        });
+        model
+            .edit_validation_with_messages(
+                0,
+                area,
+                Some(settings),
+                Some(&book::ValidationMessages {
+                    show_input: true,
+                    input_title: "Limite contratado".into(),
+                    input: "Digite um valor positivo.".into(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        app.load(model, "Conferência".into());
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&output, "Digite um valor positivo.").is_some());
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Escape, egui::Modifiers::NONE)],
+        );
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&output, "Digite um valor positivo.").is_none());
+        app.select_cell((2, 1), false);
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&output, "Digite um valor positivo.").is_some());
+    }
+
+    #[test]
+    fn circling_invalid_values_keeps_the_workbook_clean_and_refreshes_after_correction() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.update_cell_with_number(0, 1, 1, -1.).unwrap();
+        model.update_cell_with_number(0, 2, 1, -2.).unwrap();
+        model
+            .edit_validation(
+                0,
+                GridRange::between((1, 1), (2, 1)),
+                Some(book::ValidationSettings::Custom(
+                    book::CustomValidationSettings {
+                        formula: "=A1>0".into(),
+                        allow_blank: true,
+                        alert: book::ListAlert::Stop,
+                    },
+                )),
+            )
+            .unwrap();
+        app.load(model, "Conferência".into());
+        let id = app.validation_sheet_id().unwrap();
+        app.start_validation_check(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.validation_circles[&id].cells,
+            HashSet::from([(1, 1), (2, 1)])
+        );
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| matches!(shape.shape, egui::Shape::Ellipse(_)))
+        );
+        assert!(!app.history.is_dirty());
+        assert!(app.edit_cell("10".into()));
+        frame(&mut app, &ctx, vec![]);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.validation_circles[&id].cells, HashSet::from([(2, 1)]));
+        app.clear_validation_circles();
+        assert!(!app.validation_circles.contains_key(&id));
     }
 
     #[test]

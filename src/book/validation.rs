@@ -11,7 +11,7 @@ use ironcalc::base::{
     locale::get_locale,
     types::FormulaValue,
 };
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 pub struct ListChoices {
     pub items: Vec<(String, String)>,
@@ -296,6 +296,7 @@ pub struct CriteriaSettings {
 }
 
 pub enum ValidationSettings {
+    Any,
     List(ListSettings),
     Criteria(CriteriaSettings),
     Custom(CustomValidationSettings),
@@ -306,6 +307,71 @@ pub struct CustomValidationSettings {
     pub formula: String,
     pub allow_blank: bool,
     pub alert: ListAlert,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ValidationMessages {
+    pub show_input: bool,
+    pub input_title: String,
+    pub input: String,
+    pub error_title: String,
+    pub error: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum ValidationValue {
+    Number(u64),
+    Text(String),
+    Boolean(bool),
+}
+
+impl ValidationValue {
+    fn from_cell(value: CellValue) -> Option<Self> {
+        match value {
+            CellValue::Number(number) if number.is_nan() => None,
+            CellValue::Number(number) => Some(Self::Number(if number == 0. {
+                0
+            } else {
+                number.to_bits()
+            })),
+            CellValue::String(text) => Some(Self::Text(text.to_lowercase())),
+            CellValue::Boolean(value) => Some(Self::Boolean(value)),
+            CellValue::None => None,
+        }
+    }
+}
+
+impl ValidationMessages {
+    fn read(rule: &ValidationRule) -> Self {
+        let text = |key| rule.property(key).unwrap_or_default().to_owned();
+        Self {
+            show_input: rule.flag("showInputMessage"),
+            input_title: text("promptTitle"),
+            input: text("prompt"),
+            error_title: text("errorTitle"),
+            error: text("error"),
+        }
+    }
+
+    fn attributes(&self) -> Result<[(&'static str, &str); 5]> {
+        for (text, label, max) in [
+            (&self.input_title, "O título da mensagem de entrada", 32),
+            (&self.input, "A mensagem de entrada", 255),
+            (&self.error_title, "O título do alerta de erro", 32),
+            (&self.error, "O alerta de erro", 224),
+        ] {
+            if text.encode_utf16().count() > max {
+                return Err(format!("{label} deve ter até {max} caracteres."));
+            }
+        }
+        Ok([
+            ("showInputMessage", if self.show_input { "1" } else { "0" }),
+            ("promptTitle", &self.input_title),
+            ("prompt", &self.input),
+            ("errorTitle", &self.error_title),
+            ("error", &self.error),
+        ])
+    }
 }
 
 pub struct ListValidationEdit {
@@ -385,6 +451,102 @@ impl ValidationConfirmation {
 }
 
 impl Book {
+    pub fn validation_messages(&self, sheet: u32, area: GridRange) -> Option<ValidationMessages> {
+        self.data_validations
+            .get(&sheet)?
+            .covers(area)
+            .map(ValidationMessages::read)
+    }
+
+    pub fn validation_input_message(&self, sheet: u32, row: i32, col: i32) -> Option<(&str, &str)> {
+        self.data_validations.get(&sheet)?.input_message(row, col)
+    }
+
+    pub fn has_validation(&self, sheet: u32) -> bool {
+        self.data_validations.get(&sheet).is_some_and(|rules| {
+            rules
+                .rules()
+                .iter()
+                .any(|rule| !matches!(rule.source, ValidationSource::Any))
+        })
+    }
+
+    pub fn invalid_validation_cells(&mut self, sheet: u32) -> Result<HashSet<(i32, i32)>> {
+        let mut invalid = HashSet::new();
+        let Some(rules) = self.data_validations.get(&sheet).cloned() else {
+            return Ok(invalid);
+        };
+        let mut candidates = Vec::new();
+        let mut seen = (rules.rules().len() > 1
+            || rules.rules().iter().any(|rule| rule.areas().len() > 1))
+        .then(HashSet::new);
+        for rule in rules.rules() {
+            let choices = self.validation_range_values(sheet, rule);
+            for area in rule.areas() {
+                // Keep the workbook available for formula evaluation between bounded batches
+                // of stored cells. Do not enumerate unfilled sheet coordinates.
+                for top in (area.top..=area.bottom).step_by(128) {
+                    let data = &self.workbook.worksheet(sheet)?.sheet_data;
+                    candidates.clear();
+                    candidates.extend(
+                        data.cells_in_rectangle(
+                            top,
+                            area.left,
+                            (top + 127).min(area.bottom),
+                            area.right,
+                        )
+                        .filter_map(|(row, col, cell)| {
+                            (!matches!(
+                                cell.as_ref(),
+                                ironcalc::base::types::Cell::EmptyCell { .. }
+                            ) && seen.as_mut().is_none_or(|seen| seen.insert((row, col))))
+                            .then_some((row, col))
+                        }),
+                    );
+                    for &(row, col) in &candidates {
+                        let accepted = if let Some(choices) = &choices {
+                            match self.get_cell_value_by_index(sheet, row, col)? {
+                                CellValue::None => rule.flag("allowBlank"),
+                                value => ValidationValue::from_cell(value)
+                                    .is_some_and(|value| choices.contains(&value)),
+                            }
+                        } else {
+                            self.validation_accepts(sheet, (row, col), rule)?
+                        };
+                        if !accepted {
+                            invalid.insert((row, col));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(invalid)
+    }
+
+    fn validation_range_values(
+        &self,
+        sheet: u32,
+        rule: &ValidationRule,
+    ) -> Option<HashSet<ValidationValue>> {
+        let ValidationSource::Range { sheet: name, area } =
+            self.resolve_list_source(sheet, &rule.source)
+        else {
+            return None;
+        };
+        let source = self.list_source_sheet(sheet, name.as_deref())?;
+        let worksheet = self.workbook.worksheet(source).ok()?;
+        let language = get_language(&self.get_language()).ok()?;
+        Some(
+            worksheet
+                .sheet_data
+                .cells_in_rectangle(area.top, area.left, area.bottom, area.right)
+                .filter_map(|(_, _, cell)| {
+                    ValidationValue::from_cell(cell.value(&self.workbook.shared_strings, language))
+                })
+                .collect(),
+        )
+    }
+
     pub fn list_settings(&self, sheet: u32, area: GridRange) -> Option<ListSettings> {
         match self.validation_settings(sheet, area)? {
             ValidationSettings::List(settings) => Some(settings),
@@ -422,6 +584,7 @@ impl Book {
             Some(format!("={text}"))
         };
         let origin = match &rule.source {
+            ValidationSource::Any => return Some(ValidationSettings::Any),
             ValidationSource::Fixed { values, .. } => ListOrigin::Values(values.clone()),
             ValidationSource::Custom(formula) => {
                 return Some(ValidationSettings::Custom(CustomValidationSettings {
@@ -492,12 +655,38 @@ impl Book {
         area: GridRange,
         settings: Option<ValidationSettings>,
     ) -> Result<Option<ListValidationEdit>> {
+        self.edit_validation_with_messages(sheet, area, settings, None)
+    }
+
+    pub fn edit_validation_with_messages(
+        &mut self,
+        sheet: u32,
+        area: GridRange,
+        settings: Option<ValidationSettings>,
+        messages: Option<&ValidationMessages>,
+    ) -> Result<Option<ListValidationEdit>> {
         self.workbook.worksheet(sheet)?;
         area.validate()?;
+        let messages_unchanged = messages.is_none_or(|messages| {
+            self.validation_messages(sheet, area).as_ref() == Some(messages)
+        });
         let next = if let Some(settings) = settings {
             let (source, allow_blank, dropdown, alert) = match settings {
+                ValidationSettings::Any => {
+                    if messages_unchanged
+                        && matches!(
+                            self.validation_settings(sheet, area),
+                            Some(ValidationSettings::Any)
+                        )
+                    {
+                        return Ok(None);
+                    }
+                    (ValidationSource::Any, true, false, ListAlert::None)
+                }
                 ValidationSettings::List(settings) => {
-                    if self.list_settings(sheet, area).as_ref() == Some(&settings) {
+                    if messages_unchanged
+                        && self.list_settings(sheet, area).as_ref() == Some(&settings)
+                    {
                         return Ok(None);
                     }
                     let source = match settings.origin {
@@ -514,7 +703,8 @@ impl Book {
                     )
                 }
                 ValidationSettings::Criteria(settings) => {
-                    if matches!(self.validation_settings(sheet, area),
+                    if messages_unchanged
+                        && matches!(self.validation_settings(sheet, area),
                         Some(ValidationSettings::Criteria(current)) if current == settings)
                     {
                         return Ok(None);
@@ -557,7 +747,8 @@ impl Book {
                     )
                 }
                 ValidationSettings::Custom(settings) => {
-                    if matches!(self.validation_settings(sheet, area),
+                    if messages_unchanged
+                        && matches!(self.validation_settings(sheet, area),
                         Some(ValidationSettings::Custom(current)) if current == settings)
                     {
                         return Ok(None);
@@ -578,19 +769,19 @@ impl Book {
                 ListAlert::None => ("0", "stop"),
             };
             let empty = DataValidations::default();
+            let mut properties = vec![
+                ("allowBlank", if allow_blank { "1" } else { "0" }),
+                ("showDropDown", if dropdown { "0" } else { "1" }),
+                ("showErrorMessage", show_error),
+                ("errorStyle", style),
+            ];
+            if let Some(messages) = messages {
+                properties.extend(messages.attributes()?);
+            }
             self.data_validations
                 .get(&sheet)
                 .unwrap_or(&empty)
-                .with_rule(
-                    area,
-                    source,
-                    &[
-                        ("allowBlank", if allow_blank { "1" } else { "0" }),
-                        ("showDropDown", if dropdown { "0" } else { "1" }),
-                        ("showErrorMessage", show_error),
-                        ("errorStyle", style),
-                    ],
-                )
+                .with_rule(area, source, &properties)
         } else {
             self.data_validations
                 .get(&sheet)
@@ -644,7 +835,8 @@ impl Book {
             !rule.flag("showDropDown")
                 && !matches!(
                     rule.source,
-                    ValidationSource::Broken
+                    ValidationSource::Any
+                        | ValidationSource::Broken
                         | ValidationSource::Criteria(_)
                         | ValidationSource::Custom(_)
                 )
@@ -677,17 +869,15 @@ impl Book {
             }
             _ => return Err("A origem da lista suspensa não está disponível.".into()),
         };
-        let prompt = rule
-            .flag("showInputMessage")
-            .then(|| {
-                [rule.property("promptTitle"), rule.property("prompt")]
+        let prompt = self
+            .validation_input_message(sheet, row, col)
+            .map(|(title, text)| {
+                [title, text]
                     .into_iter()
-                    .flatten()
                     .filter(|text| !text.is_empty())
                     .collect::<Vec<_>>()
                     .join("\n")
-            })
-            .filter(|text| !text.is_empty());
+            });
         Ok(DropdownList { source, prompt })
     }
 
@@ -726,6 +916,9 @@ impl Book {
         position: (i32, i32),
         rule: &ValidationRule,
     ) -> Result<bool> {
+        if matches!(rule.source, ValidationSource::Any) {
+            return Ok(true);
+        }
         let (row, column) = position;
         let value = &self.get_cell_value_by_index(sheet, row, column)?;
         let blank = matches!(value, CellValue::None)
@@ -1387,5 +1580,141 @@ mod tests {
         saved.update_cell_with_number(1, 2, 1, 7.).unwrap();
         assert!(saved.prepare_value_entry(0, 2, 2, "8".into()).is_err());
         saved.edit_value(0, 2, 2, "7".into()).unwrap();
+    }
+
+    #[test]
+    fn validation_messages_round_trip_and_update_independently_of_the_rule() {
+        let mut book = crate::book::blank();
+        let area = GridRange::between((2, 1), (4, 1));
+        let settings = || {
+            ValidationSettings::Custom(CustomValidationSettings {
+                formula: "=A2>0".into(),
+                allow_blank: true,
+                alert: ListAlert::Warning,
+            })
+        };
+        let messages = ValidationMessages {
+            show_input: true,
+            input_title: "Quantidade".into(),
+            input: "Digite um valor positivo.\nUse a unidade da coluna & preserve _x000A_.\t"
+                .into(),
+            error_title: "Revise a quantidade".into(),
+            error: "Valor fora do limite <0.\nConfira o registro.".into(),
+        };
+        book.edit_validation(0, area, Some(settings())).unwrap();
+        assert!(book.validation_input_message(0, 2, 1).is_none());
+        let mut edit = book
+            .edit_validation_with_messages(0, area, Some(settings()), Some(&messages))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            book.validation_input_message(0, 2, 1),
+            Some((messages.input_title.as_str(), messages.input.as_str()))
+        );
+        edit.swap(&mut book);
+        assert!(book.validation_input_message(0, 3, 1).is_none());
+        edit.swap(&mut book);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mensagens.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let (mut saved, limitations) = crate::book::open(&path).unwrap();
+        assert!(limitations.is_empty(), "{limitations:?}");
+        assert_eq!(saved.validation_messages(0, area).as_ref(), Some(&messages));
+        let ValueEntry::Confirm(confirm) = saved.prepare_value_entry(0, 3, 1, "-1".into()).unwrap()
+        else {
+            panic!("alerta personalizado ausente");
+        };
+        assert_eq!(confirm.title, messages.error_title);
+        assert_eq!(confirm.message, messages.error);
+        let mut too_long = messages.clone();
+        too_long.error.push_str(&"a".repeat(225));
+        assert!(
+            saved
+                .edit_validation_with_messages(0, area, Some(settings()), Some(&too_long))
+                .is_err()
+        );
+        assert_eq!(saved.validation_messages(0, area).as_ref(), Some(&messages));
+    }
+
+    #[test]
+    fn audit_finds_existing_invalid_values_without_writing_and_correction_removes_them() {
+        let mut book = crate::book::blank();
+        book.paste_text(0, (2, 1), "Aberto\t2\nOutro\t-1\nFechado")
+            .unwrap();
+        book.update_cell_with_formula(0, 5, 2, "=-2".into())
+            .unwrap();
+        book.evaluate();
+        book.edit_validation_list(
+            0,
+            GridRange::between((2, 1), (5, 1)),
+            Some(ListSettings {
+                origin: ListOrigin::Values(vec!["Aberto".into(), "Fechado".into()]),
+                allow_blank: true,
+                show_dropdown: true,
+                alert: ListAlert::None,
+            }),
+        )
+        .unwrap();
+        set_custom(&mut book, GridRange::between((2, 2), (6, 2)), "=B2>0");
+        assert_eq!(
+            book.invalid_validation_cells(0).unwrap(),
+            HashSet::from([(3, 1), (3, 2), (5, 2)])
+        );
+        assert_eq!(book.get_formatted_cell_value(0, 3, 1).unwrap(), "Outro");
+        assert_eq!(
+            book.get_cell_formula(0, 5, 2).unwrap().as_deref(),
+            Some("=-2")
+        );
+        book.edit_value(0, 3, 1, "Aberto".into()).unwrap();
+        book.edit_value(0, 5, 2, "2".into()).unwrap();
+        assert_eq!(
+            book.invalid_validation_cells(0).unwrap(),
+            HashSet::from([(3, 2)])
+        );
+    }
+
+    #[test]
+    fn prompt_only_rules_load_and_save_without_a_value_restriction() {
+        let rule_xml = r#"<dataValidation showInputMessage="1" promptTitle="Referência" prompt="Campo livre" sqref="A1"/>"#;
+        let mut book = crate::book::blank();
+        let worksheet = |attributes| {
+            format!(
+                "<worksheet><dataValidations {attributes}>{rule_xml}</dataValidations></worksheet>"
+            )
+        };
+        let disabled = DataValidations::read(&worksheet(r#"disablePrompts="1""#))
+            .unwrap()
+            .unwrap();
+        assert!(disabled.input_message(1, 1).is_none());
+        let rules = DataValidations::read(&worksheet("")).unwrap().unwrap();
+        book.data_validations.insert(0, rules);
+        let area = GridRange::between((1, 1), (1, 1));
+        assert!(matches!(
+            book.validation_settings(0, area),
+            Some(ValidationSettings::Any)
+        ));
+        let messages = ValidationMessages {
+            show_input: true,
+            input_title: "Referência".into(),
+            input: "Etapa & descrição".into(),
+            ..Default::default()
+        };
+        book.edit_validation_with_messages(0, area, Some(ValidationSettings::Any), Some(&messages))
+            .unwrap();
+        book.edit_value(0, 1, 1, "R-01".into()).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let output = folder.path().join("livre.xlsx");
+        crate::book::save(&book, &output).unwrap();
+        let (mut saved, limits) = crate::book::open(&output).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        assert!(matches!(
+            saved.validation_settings(0, area),
+            Some(ValidationSettings::Any)
+        ));
+        assert!(saved.invalid_validation_cells(0).unwrap().is_empty());
+        assert_eq!(
+            saved.validation_input_message(0, 1, 1),
+            Some(("Referência", "Etapa & descrição"))
+        );
     }
 }

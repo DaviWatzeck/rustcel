@@ -108,8 +108,8 @@ pub(crate) use totals::TotalSetting;
 pub use totals::{TotalFunction, TotalsEdit, TotalsInfo};
 pub use validation::{
     CriteriaSettings, CustomValidationSettings, DropdownList, ListAlert, ListChoices, ListOrigin,
-    ListSettings, ListValidationEdit, ValidationConfirmation, ValidationKind, ValidationOperator,
-    ValidationSettings, ValueEntry,
+    ListSettings, ListValidationEdit, ValidationConfirmation, ValidationKind, ValidationMessages,
+    ValidationOperator, ValidationSettings, ValueEntry,
 };
 pub(crate) use validation::{ValidationCriteria, ValidationLimit};
 pub use watches::WatchEdit;

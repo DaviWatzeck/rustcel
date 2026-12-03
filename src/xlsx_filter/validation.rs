@@ -11,6 +11,7 @@ use ironcalc::base::expressions::{
     types::CellReferenceRC,
     utils::number_to_column,
 };
+use ironcalc::{export::escape_xml, import::decode_xlsx_escapes};
 use quick_xml::{
     Reader,
     events::{BytesStart, Event},
@@ -40,6 +41,7 @@ pub(crate) struct ValidationRule {
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum ValidationSource {
+    Any,
     Fixed {
         values: Vec<String>,
         formula: String,
@@ -116,9 +118,36 @@ impl ValidationRule {
     pub fn flag(&self, key: &str) -> bool {
         matches!(self.property(key), Some("1" | "true"))
     }
+
+    pub fn areas(&self) -> &[GridRange] {
+        &self.areas
+    }
 }
 
 impl DataValidations {
+    pub fn rules(&self) -> &[ValidationRule] {
+        &self.rules
+    }
+
+    pub fn input_message(&self, row: i32, col: i32) -> Option<(&str, &str)> {
+        let rule = self.at(row, col)?;
+        let attributes = if rule.modern {
+            &self.extension_attributes
+        } else {
+            &self.legacy_attributes
+        };
+        if !rule.flag("showInputMessage")
+            || attributes.iter().any(|(name, value)| {
+                name == "disablePrompts" && matches!(value.as_str(), "1" | "true")
+            })
+        {
+            return None;
+        }
+        let title = rule.property("promptTitle").unwrap_or_default();
+        let text = rule.property("prompt").unwrap_or_default();
+        (!(title.is_empty() && text.is_empty())).then_some((title, text))
+    }
+
     pub fn has_formulas(&self) -> bool {
         self.rules.iter().any(|rule| rule.source.has_formulas())
     }
@@ -276,6 +305,7 @@ impl DataValidations {
             .unwrap_or_default();
         attributes.retain(|(name, _)| name != "type" && name != "operator");
         let kind = match &source {
+            ValidationSource::Any => "none",
             ValidationSource::Criteria(criteria) => {
                 attributes.push(("operator".into(), criteria.operator.xml().into()));
                 criteria.kind.xml()
@@ -674,8 +704,16 @@ impl DataValidations {
             write_attributes(&mut xml, &rule.attributes);
             if !modern {
                 write!(xml, r#" sqref="{sqref}""#).unwrap();
+                if matches!(rule.source, ValidationSource::Any) {
+                    xml.push_str("/>");
+                    continue;
+                }
             }
             xml.push('>');
+            if matches!(rule.source, ValidationSource::Any) {
+                write!(xml, "<xm:sqref>{sqref}</xm:sqref></{prefix}dataValidation>").unwrap();
+                continue;
+            }
             let anchor = rule.anchor();
             let formula = match &rule.source {
                 ValidationSource::Criteria(criteria) => criteria.first.excel_at(anchor),
@@ -724,14 +762,21 @@ impl DataValidations {
 fn read_rules(xml: &str, modern: bool, rules: &mut Vec<ValidationRule>) -> Result<()> {
     let mut reader = Reader::from_str(xml);
     loop {
-        match reader.read_event().map_err(|e| e.to_string())? {
-            Event::Start(ref tag) if tag.local_name().as_ref() == "dataValidation" => {
+        let event = reader.read_event().map_err(|e| e.to_string())?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag)
+                if tag.local_name().as_ref() == "dataValidation" =>
+            {
                 let rule_type = attr(tag, "type")?;
                 let operator = attr(tag, "operator")?;
                 let properties = attributes(tag, &["sqref"])?;
                 let sqref = attr(tag, "sqref")?;
-                let span = reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
-                let rule_xml = &xml[span.start as usize..span.end as usize];
+                let rule_xml = if matches!(event, Event::Start(_)) {
+                    let span = reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
+                    &xml[span.start as usize..span.end as usize]
+                } else {
+                    ""
+                };
                 let mut values = Reader::from_str(rule_xml);
                 let mut formulas = [None, None];
                 let mut formula_index = 0;
@@ -775,35 +820,39 @@ fn read_rules(xml: &str, modern: bool, rules: &mut Vec<ValidationRule>) -> Resul
                         parse_area(s).ok_or("Intervalo de validação não reconhecido.".to_owned())
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let [first, second] = formulas;
-                let first = first.ok_or("Regra de validação sem fórmula.")?;
-                let source = if rule_type.as_deref() == Some("list") {
-                    ValidationSource::read(&first, quoted_list)?
-                } else if rule_type.as_deref() == Some("custom") {
-                    ValidationSource::Custom(RuleFormula::Imported(first))
+                let source = if matches!(rule_type.as_deref(), None | Some("none")) {
+                    ValidationSource::Any
                 } else {
-                    let kind = ValidationKind::ALL
-                        .into_iter()
-                        .find(|kind| Some(kind.xml()) == rule_type.as_deref())
-                        .ok_or("Tipo de validação de dados sem suporte.")?;
-                    let operator = ValidationOperator::ALL
-                        .into_iter()
-                        .find(|op| op.xml() == operator.as_deref().unwrap_or("between"))
-                        .ok_or("Operador de validação de dados sem suporte.")?;
-                    let first = ValidationLimit::from_xlsx(first);
-                    let second = if operator.needs_second() {
-                        Some(ValidationLimit::from_xlsx(
-                            second.ok_or("A validação precisa de dois limites.")?,
-                        ))
+                    let [first, second] = formulas;
+                    let first = first.ok_or("Regra de validação sem fórmula.")?;
+                    if rule_type.as_deref() == Some("list") {
+                        ValidationSource::read(&first, quoted_list)?
+                    } else if rule_type.as_deref() == Some("custom") {
+                        ValidationSource::Custom(RuleFormula::Imported(first))
                     } else {
-                        None
-                    };
-                    ValidationSource::Criteria(ValidationCriteria {
-                        kind,
-                        operator,
-                        first,
-                        second,
-                    })
+                        let kind = ValidationKind::ALL
+                            .into_iter()
+                            .find(|kind| Some(kind.xml()) == rule_type.as_deref())
+                            .ok_or("Tipo de validação de dados sem suporte.")?;
+                        let operator = ValidationOperator::ALL
+                            .into_iter()
+                            .find(|op| op.xml() == operator.as_deref().unwrap_or("between"))
+                            .ok_or("Operador de validação de dados sem suporte.")?;
+                        let first = ValidationLimit::from_xlsx(first);
+                        let second = if operator.needs_second() {
+                            Some(ValidationLimit::from_xlsx(
+                                second.ok_or("A validação precisa de dois limites.")?,
+                            ))
+                        } else {
+                            None
+                        };
+                        ValidationSource::Criteria(ValidationCriteria {
+                            kind,
+                            operator,
+                            first,
+                            second,
+                        })
+                    }
                 };
                 if areas.is_empty() {
                     return Err("Regra de validação sem células.".into());
@@ -972,7 +1021,7 @@ impl ValidationSource {
     pub fn formula(&self) -> String {
         match self {
             Self::Fixed { formula, .. } | Self::Named(formula) => formula.clone(),
-            Self::Criteria(_) | Self::Custom(_) => {
+            Self::Any | Self::Criteria(_) | Self::Custom(_) => {
                 unreachable!("validation source requires a cell anchor")
             }
             Self::Broken => "#REF!".into(),
@@ -1093,13 +1142,31 @@ fn attributes(tag: &BytesStart<'_>, skip: &[&str]) -> Result<Attributes> {
         let value = attribute
             .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map_err(|e| e.to_string())?;
-        fields.push((key.into(), value.into_owned()));
+        let text = if is_message_attribute(key) {
+            decode_xlsx_escapes(&value)
+        } else {
+            value.into_owned()
+        };
+        fields.push((key.into(), text));
     }
     Ok(fields)
 }
 
 fn write_attributes(xml: &mut String, attributes: &Attributes) {
     for (name, value) in attributes {
-        write!(xml, r#" {name}="{}""#, quick_xml::escape::escape(value)).unwrap();
+        if is_message_attribute(name) {
+            write!(
+                xml,
+                r#" {name}="{}""#,
+                escape_xml(value).replace('\t', "&#x9;")
+            )
+            .unwrap();
+        } else {
+            write!(xml, r#" {name}="{}""#, quick_xml::escape::escape(value)).unwrap();
+        }
     }
+}
+
+fn is_message_attribute(key: &str) -> bool {
+    matches!(key, "promptTitle" | "prompt" | "errorTitle" | "error")
 }
