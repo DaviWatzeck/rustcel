@@ -4595,7 +4595,7 @@ impl App {
         if !self.limitations.is_empty() {
             return false;
         }
-        match book.prepare_value_entry(self.sheet, self.active.0, self.active.1, value) {
+        match book.prepare_calculated_value_entry(self.sheet, self.active.0, self.active.1, value) {
             Ok(ValueEntry::Unchanged) => {
                 self.status = "O valor da célula foi mantido.".into();
                 self.load_active();
@@ -4847,8 +4847,7 @@ impl App {
 
     fn finish_value_entry(&mut self, edit: Option<BlockEdit>) {
         self.selection_summary = None;
-        let book = self.model.as_mut().expect("editable workbook");
-        book.evaluate();
+        let book = self.model.as_ref().expect("editable workbook");
         if let Some(edit) = &edit {
             if edit.changed_table_view() {
                 self.filter = book.saved_view(self.sheet);
@@ -5151,9 +5150,9 @@ impl App {
             });
             if accept {
                 let pending = self.validation_confirmation.take().unwrap();
-                let edit = pending
-                    .confirmation
-                    .accept(self.model.as_mut().expect("editable workbook"));
+                let book = self.model.as_mut().expect("editable workbook");
+                let edit = pending.confirmation.accept(book);
+                book.evaluate();
                 self.finish_value_entry(Some(edit));
                 if let Some(after) = pending.inline {
                     self.after_cell_edit(after);
@@ -6883,6 +6882,7 @@ impl App {
                         let book = self.model.as_mut().unwrap();
                         match book.append_blank_table_row(self.sheet, (row, column)) {
                             Ok(Some(edit)) => {
+                                book.evaluate();
                                 self.finish_value_entry(Some(edit));
                                 self.move_selection_to((added_row, first), false);
                                 return;

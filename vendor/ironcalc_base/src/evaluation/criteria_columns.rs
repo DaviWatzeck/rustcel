@@ -108,11 +108,17 @@ impl Model<'_> {
         }
         let key = CriterionColumn { start, last_row };
         if !self.evaluation.criterion_columns.contains_key(&key) {
+            let sheet = self.workbook.worksheet(start.sheet).ok()?;
+            // Scalar inputs were already written before this pass. Only formulas
+            // or their spill cells can still change while the index is in use.
             if self.evaluation.criterion_columns.len() >= MAX_COLUMNS
-                || subset.iter().any(|&(sheet, row, column)| {
-                    sheet == start.sheet
+                || subset.iter().any(|&(sheet_index, row, column)| {
+                    sheet_index == start.sheet
                         && column == start.column
                         && (start.row..=last_row).contains(&row)
+                        && sheet.cell(row, column).is_some_and(|cell| {
+                            cell.has_formula() || matches!(*cell, Cell::SpillCell { .. })
+                        })
                 })
             {
                 return None;

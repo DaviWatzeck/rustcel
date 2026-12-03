@@ -807,8 +807,8 @@ impl<'a> Model<'a> {
     fn formula_positions(&self) -> Vec<CellReferenceIndex> {
         let mut found = Vec::new();
         for (sheet, worksheet) in self.sheets_with_formulas() {
-            for (row, column, cell) in worksheet.sheet_data.cells() {
-                if FormulaCell::of(&cell).is_some() {
+            for (row, column, cell) in worksheet.sheet_data.calculation_cells() {
+                if FormulaCell::of(cell).is_some() {
                     found.push(CellReferenceIndex { sheet, row, column });
                 }
             }
@@ -822,13 +822,13 @@ impl<'a> Model<'a> {
     fn dynamic_spills(&self) -> Vec<(CellReferenceIndex, Cell)> {
         let mut found = Vec::new();
         for (sheet, worksheet) in self.sheets_with_formulas() {
-            for (row, column, cell) in worksheet.sheet_data.cells() {
+            for (row, column, cell) in worksheet.sheet_data.calculation_cells() {
                 if !matches!(*cell, Cell::ArrayFormula { .. } | Cell::SpillCell { .. }) {
                     continue;
                 }
                 let position = CellReferenceIndex { sheet, row, column };
-                if self.belongs_to_a_dynamic_array(position, &cell) {
-                    found.push((position, cell.into_owned()));
+                if self.belongs_to_a_dynamic_array(position, cell) {
+                    found.push((position, cell.clone()));
                 }
             }
         }
@@ -893,7 +893,7 @@ impl<'a> Model<'a> {
     fn dynamic_anchors_in_natural_order(&self) -> Vec<CellReferenceIndex> {
         let mut found = Vec::new();
         for (sheet, worksheet) in self.sheets_with_formulas() {
-            for (row, column, cell) in worksheet.sheet_data.cells() {
+            for (row, column, cell) in worksheet.sheet_data.calculation_cells() {
                 if matches!(
                     *cell,
                     Cell::ArrayFormula {

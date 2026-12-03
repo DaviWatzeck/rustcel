@@ -168,7 +168,7 @@ impl Book {
     pub(super) fn restore_outline_filter_rows(&mut self) {
         for sheet in 0..self.workbook.worksheets.len() as u32 {
             if !std::mem::take(
-                &mut self.workbook.worksheets[sheet as usize].needs_outline_filter_recovery,
+                &mut self.model.workbook.worksheets[sheet as usize].needs_outline_filter_recovery,
             ) {
                 continue;
             }
@@ -201,7 +201,7 @@ impl Book {
                 }
             }
             if changed {
-                let rows = &mut self.workbook.worksheets[sheet as usize].rows;
+                let rows = &mut self.model.workbook.worksheets[sheet as usize].rows;
                 // Keep any raw flags that are outside the outline or came from another filter.
                 for row in rows.iter().filter(|row| row.hidden) {
                     if let Some(flag) = excluded.get_mut((row.r - origin) as usize) {
