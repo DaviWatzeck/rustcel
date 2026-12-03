@@ -35,10 +35,11 @@ mod scenarios;
 mod validation;
 mod watches;
 pub(crate) use ignored_errors::IgnoredErrors;
-use printing::{PRINTER_CONTENT_TYPE, printer_part, printer_relationship};
 pub use printing::{
-    PageBreak, PageMargins, PageOrientation, PagePaper, PageSettings, PrintScale, PrintScaleMode,
+    HeaderFooterSections, HeaderFooterSettings, PageBreak, PageMargins, PageOrientation, PagePaper,
+    PageSettings, PrintScale, PrintScaleMode, PrintedPageText,
 };
+use printing::{PRINTER_CONTENT_TYPE, printer_part, printer_relationship};
 pub(crate) use printing::{
     PageBreakAxisEdit, PageBreaks, PrintElements, PrintRanges, SavedPrintLayout, is_print_name,
 };

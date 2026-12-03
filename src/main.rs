@@ -16,6 +16,7 @@ mod formula_names_ui;
 mod go_to;
 mod goal_seek_ui;
 mod grid_style;
+mod header_footer_ui;
 mod names_ui;
 mod page_break_ui;
 mod page_setup_ui;
@@ -3240,11 +3241,13 @@ impl App {
         }
     }
 
-    fn open_page_setup(&mut self) {
+    fn open_page_setup(&mut self, tab: page_setup_ui::Tab) {
         let Some(book) = &self.model else { return };
         self.page_setup = Some(page_setup_ui::Dialog::new(
             self.sheet,
             book.page_settings(self.sheet),
+            book.print_header_footer(self.sheet),
+            tab,
         ));
     }
 
@@ -3258,7 +3261,11 @@ impl App {
         match dialog.show(ctx) {
             Some(page_setup_ui::Action::Apply(settings)) => {
                 let Some(book) = &mut self.model else { return };
-                match book.edit_page_settings(dialog.sheet, settings) {
+                match book.edit_print_configuration(
+                    dialog.sheet,
+                    settings,
+                    dialog.header_footer_settings(),
+                ) {
                     Ok(edit) => {
                         if let Some(edit) = edit {
                             self.history.record(Some(SheetEdit::PageSettings(edit)));
@@ -9618,6 +9625,44 @@ mod tests {
         app.history(&ctx, false);
         finish_job(&mut app, &ctx);
         assert_eq!(current(&app).as_deref(), Some("$B$2:$D$4"));
+    }
+
+    #[test]
+    fn insert_ribbon_edits_the_first_page_footer_and_supports_undo() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Inserir;
+        let click = |app: &mut App, label: &str| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Cabeçalho e Rodapé");
+        click(&mut app, "Primeira página diferente");
+        click(&mut app, "Primeira página");
+        click(&mut app, "Rodapé");
+        click(&mut app, "Inserir campo");
+        click(&mut app, "Página X de Y");
+        click(&mut app, "OK");
+
+        let settings = |app: &App| app.model.as_ref().unwrap().print_header_footer(0).unwrap();
+        assert!(app.page_setup.is_none());
+        let saved = settings(&app);
+        assert!(saved.different_first);
+        assert_eq!(saved.first.footer.center, "Página &P de &N");
+        assert!(saved.regular.footer.center.is_empty());
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(!settings(&app).different_first);
+        assert!(settings(&app).first.footer.center.is_empty());
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(settings(&app), saved);
     }
 
     #[test]

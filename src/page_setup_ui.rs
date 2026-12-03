@@ -1,6 +1,8 @@
+use super::header_footer_ui;
 use eframe::egui;
 use rustcel::book::{
-    PageMargins, PageOrientation, PagePaper, PageSettings, PrintScale, PrintScaleMode,
+    HeaderFooterSettings, PageMargins, PageOrientation, PagePaper, PageSettings, PrintScale,
+    PrintScaleMode,
 };
 
 const CENTIMETERS_PER_INCH: f64 = 2.54;
@@ -30,6 +32,14 @@ pub(super) struct Dialog {
     percentage: String,
     pages_wide: String,
     pages_tall: String,
+    tab: Tab,
+    header_footer: Result<header_footer_ui::Editor, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tab {
+    Page,
+    HeaderFooter,
 }
 
 pub(super) enum Action {
@@ -38,7 +48,12 @@ pub(super) enum Action {
 }
 
 impl Dialog {
-    pub(super) fn new(sheet: u32, settings: PageSettings) -> Self {
+    pub(super) fn new(
+        sheet: u32,
+        settings: PageSettings,
+        header_footer: Result<HeaderFooterSettings, String>,
+        tab: Tab,
+    ) -> Self {
         Self {
             sheet,
             settings,
@@ -47,7 +62,16 @@ impl Dialog {
             percentage: settings.scale.percentage.to_string(),
             pages_wide: page_count_label(settings.scale.width),
             pages_tall: page_count_label(settings.scale.height),
+            tab,
+            header_footer: header_footer.map(header_footer_ui::Editor::new),
         }
+    }
+
+    pub(super) fn header_footer_settings(&self) -> Option<&HeaderFooterSettings> {
+        self.header_footer
+            .as_ref()
+            .ok()
+            .map(|editor| &editor.settings)
     }
 
     fn margins(&self) -> Result<PageMargins, String> {
@@ -140,88 +164,109 @@ impl Dialog {
         }
     }
 
+    fn show_page(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Orientação");
+            let label = match self.settings.orientation {
+                PageOrientation::PrinterDefault => "Padrão da impressora",
+                PageOrientation::Portrait => "Retrato",
+                PageOrientation::Landscape => "Paisagem",
+            };
+            egui::ComboBox::from_id_salt("page_orientation")
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    for (orientation, label) in [
+                        (PageOrientation::PrinterDefault, "Padrão da impressora"),
+                        (PageOrientation::Portrait, "Retrato"),
+                        (PageOrientation::Landscape, "Paisagem"),
+                    ] {
+                        ui.selectable_value(&mut self.settings.orientation, orientation, label);
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Tamanho do papel");
+            let label = PAPER_SIZES
+                .iter()
+                .find(|(paper, _)| *paper == self.settings.paper)
+                .map_or_else(
+                    || match self.settings.paper {
+                        PagePaper::Standard(code) => format!("Papel do arquivo ({code})"),
+                        _ => "Personalizado no arquivo".into(),
+                    },
+                    |(_, label)| (*label).to_owned(),
+                );
+            egui::ComboBox::from_id_salt("page_paper")
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    for (paper, label) in PAPER_SIZES {
+                        ui.selectable_value(&mut self.settings.paper, paper, label);
+                    }
+                });
+        });
+        ui.separator();
+        self.show_scale(ui);
+        ui.separator();
+        ui.strong("Margens em cm");
+        egui::Grid::new("page_margins")
+            .spacing(egui::vec2(11., 4.))
+            .show(ui, |ui| {
+                for (index, (label, field)) in MARGIN_LABELS
+                    .iter()
+                    .zip(&mut self.margin_fields)
+                    .enumerate()
+                {
+                    let label = ui.label(*label);
+                    let input = ui
+                        .add(egui::TextEdit::singleline(field).desired_width(65.))
+                        .labelled_by(label.id);
+                    if input.changed() {
+                        self.error = None;
+                    }
+                    if index % 2 == 1 {
+                        ui.end_row();
+                    }
+                }
+            });
+        ui.separator();
+        ui.strong("Centralizar na página");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.settings.center_horizontally, "Horizontalmente");
+            ui.checkbox(&mut self.settings.center_vertically, "Verticalmente");
+        });
+        ui.checkbox(
+            &mut self.settings.print_grid_lines,
+            "Imprimir linhas de grade",
+        );
+        ui.checkbox(
+            &mut self.settings.print_headings,
+            "Imprimir letras das colunas e números das linhas",
+        );
+    }
+
     pub(super) fn show(&mut self, ctx: &egui::Context) -> Option<Action> {
         let mut action = None;
         let modal = egui::Modal::new(egui::Id::new("page_setup")).show(ctx, |ui| {
-            ui.set_width(410.);
+            ui.set_width(if self.tab == Tab::Page { 410. } else { 500. });
             ui.heading("Configurar página");
             ui.horizontal(|ui| {
-                ui.label("Orientação");
-                let label = match self.settings.orientation {
-                    PageOrientation::PrinterDefault => "Padrão da impressora",
-                    PageOrientation::Portrait => "Retrato",
-                    PageOrientation::Landscape => "Paisagem",
-                };
-                egui::ComboBox::from_id_salt("page_orientation")
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        for (orientation, label) in [
-                            (PageOrientation::PrinterDefault, "Padrão da impressora"),
-                            (PageOrientation::Portrait, "Retrato"),
-                            (PageOrientation::Landscape, "Paisagem"),
-                        ] {
-                            ui.selectable_value(&mut self.settings.orientation, orientation, label);
-                        }
-                    });
-            });
-            ui.horizontal(|ui| {
-                ui.label("Tamanho do papel");
-                let label = PAPER_SIZES
-                    .iter()
-                    .find(|(paper, _)| *paper == self.settings.paper)
-                    .map_or_else(
-                        || match self.settings.paper {
-                            PagePaper::Standard(code) => format!("Papel do arquivo ({code})"),
-                            _ => "Personalizado no arquivo".into(),
-                        },
-                        |(_, label)| (*label).to_owned(),
-                    );
-                egui::ComboBox::from_id_salt("page_paper")
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        for (paper, label) in PAPER_SIZES {
-                            ui.selectable_value(&mut self.settings.paper, paper, label);
-                        }
-                    });
+                ui.selectable_value(&mut self.tab, Tab::Page, "Página");
+                ui.selectable_value(&mut self.tab, Tab::HeaderFooter, "Cabeçalho e rodapé");
             });
             ui.separator();
-            self.show_scale(ui);
-            ui.separator();
-            ui.strong("Margens em cm");
-            egui::Grid::new("page_margins")
-                .spacing(egui::vec2(11., 4.))
-                .show(ui, |ui| {
-                    for (index, (label, field)) in MARGIN_LABELS
-                        .iter()
-                        .zip(&mut self.margin_fields)
-                        .enumerate()
-                    {
-                        let label = ui.label(*label);
-                        let input = ui
-                            .add(egui::TextEdit::singleline(field).desired_width(65.))
-                            .labelled_by(label.id);
-                        if input.changed() {
+            match self.tab {
+                Tab::Page => self.show_page(ui),
+                Tab::HeaderFooter => match &mut self.header_footer {
+                    Ok(editor) => {
+                        if editor.show(ui) {
                             self.error = None;
                         }
-                        if index % 2 == 1 {
-                            ui.end_row();
-                        }
                     }
-                });
-            ui.separator();
-            ui.strong("Centralizar na página");
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.settings.center_horizontally, "Horizontalmente");
-                ui.checkbox(&mut self.settings.center_vertically, "Verticalmente");
-            });
-            ui.checkbox(
-                &mut self.settings.print_grid_lines,
-                "Imprimir linhas de grade",
-            );
-            ui.checkbox(
-                &mut self.settings.print_headings,
-                "Imprimir letras das colunas e números das linhas",
-            );
+                    Err(error) => {
+                        ui.label(error.as_str());
+                    }
+                },
+            }
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
@@ -300,7 +345,7 @@ mod tests {
             },
             ..PageSettings::default()
         };
-        let mut dialog = Dialog::new(0, settings);
+        let mut dialog = Dialog::new(0, settings, Ok(HeaderFooterSettings::default()), Tab::Page);
         assert_eq!(dialog.margins().unwrap(), settings.margins);
         dialog.margin_fields[0] = "1,27".into();
         assert_eq!(dialog.margins().unwrap().top, 0.5);
@@ -312,7 +357,12 @@ mod tests {
 
     #[test]
     fn print_scale_validates_only_the_active_mode_and_accepts_automatic_axes() {
-        let mut dialog = Dialog::new(0, PageSettings::default());
+        let mut dialog = Dialog::new(
+            0,
+            PageSettings::default(),
+            Ok(HeaderFooterSettings::default()),
+            Tab::Page,
+        );
         dialog.percentage = "400".into();
         dialog.pages_wide = "-1".into();
         assert_eq!(dialog.scale().unwrap().percentage, 400);

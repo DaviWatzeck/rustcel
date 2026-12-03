@@ -1,5 +1,6 @@
 pub use crate::xlsx_filter::{
-    PageMargins, PageOrientation, PagePaper, PageSettings, PrintScale, PrintScaleMode,
+    HeaderFooterSections, HeaderFooterSettings, PageMargins, PageOrientation, PagePaper,
+    PageSettings, PrintScale, PrintScaleMode, PrintedPageText,
 };
 use crate::{
     filter::{
@@ -517,13 +518,30 @@ impl Book {
         sheet: u32,
         settings: PageSettings,
     ) -> Result<Option<PageSettingsEdit>> {
+        self.edit_print_configuration(sheet, settings, None)
+    }
+
+    pub fn print_header_footer(&self, sheet: u32) -> Result<HeaderFooterSettings> {
+        self.workbook.worksheet(sheet)?;
+        self.print_layouts.get(&sheet).map_or_else(
+            || Ok(HeaderFooterSettings::default()),
+            |layout| layout.elements.header_footer_settings(),
+        )
+    }
+
+    pub fn edit_print_configuration(
+        &mut self,
+        sheet: u32,
+        settings: PageSettings,
+        header_footer: Option<&HeaderFooterSettings>,
+    ) -> Result<Option<PageSettingsEdit>> {
         self.workbook.worksheet(sheet)?;
         let empty = PrintElements::default();
         let original = self
             .print_layouts
             .get(&sheet)
             .map_or(&empty, |layout| &layout.elements);
-        let Some(other) = original.with_settings(settings)? else {
+        let Some(other) = original.with_settings(settings, header_footer)? else {
             return Ok(None);
         };
         let mut edit = PageSettingsEdit { sheet, other };
@@ -5387,6 +5405,69 @@ mod tests {
         };
         reopened.edit_page_settings(0, next).unwrap().unwrap();
         assert_eq!(reopened.page_settings(0), next);
+    }
+
+    #[test]
+    fn header_footer_and_other_print_settings_roundtrip_as_one_history_edit() {
+        let mut book = blank();
+        book.add_sheet("Resumo").unwrap();
+        book.edit_print_titles(1, "1", "A").unwrap();
+        let original = book.page_settings(1);
+        let page = PageSettings {
+            orientation: PageOrientation::Landscape,
+            ..original
+        };
+        let mut header = HeaderFooterSettings {
+            different_first: true,
+            different_even: true,
+            align_with_margins: false,
+            ..HeaderFooterSettings::default()
+        };
+        header.first.header.center = "Capa".into();
+        header.even.footer.left = "Par &P".into();
+        header.regular.header.left = "A && B".into();
+        header.regular.footer.right = "Página &P de &N".into();
+        let mut edit = book
+            .edit_print_configuration(1, page, Some(&header))
+            .unwrap()
+            .unwrap();
+        assert!(
+            book.edit_print_configuration(1, page, Some(&header))
+                .unwrap()
+                .is_none()
+        );
+        edit.swap(&mut book).unwrap();
+        assert_eq!(book.page_settings(1), original);
+        assert_eq!(
+            book.print_header_footer(1).unwrap(),
+            HeaderFooterSettings::default()
+        );
+        edit.swap(&mut book).unwrap();
+
+        let mut invalid = header.clone();
+        invalid.even.header.left = "X".repeat(254);
+        assert!(
+            book.edit_print_configuration(1, original, Some(&invalid))
+                .is_err()
+        );
+        assert_eq!(book.page_settings(1), page);
+        assert_eq!(book.print_header_footer(1).unwrap(), header);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cabecalho-rodape.xlsx");
+        save(&book, &path).unwrap();
+        let (reopened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(
+            reopened.print_header_footer(0).unwrap(),
+            HeaderFooterSettings::default()
+        );
+        assert_eq!(reopened.print_header_footer(1).unwrap(), header);
+        assert_eq!(reopened.page_settings(1), page);
+        assert_eq!(
+            reopened.print_title_references(1),
+            Some(["$1:$1".into(), "$A:$A".into()])
+        );
     }
 
     #[test]

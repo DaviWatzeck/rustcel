@@ -2698,6 +2698,41 @@ fn replay_page_settings() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_print_header_footer() -> book::Result<()> {
+    let mut book = book::blank();
+    let mut header_footer = book.print_header_footer(0)?;
+    header_footer.different_first = true;
+    header_footer.different_even = true;
+    header_footer.regular.header.left = "Vendas && despesas".into();
+    header_footer.regular.footer.right = "Página &P de &N".into();
+    header_footer.first.header.center = "Relatório".into();
+    header_footer.even.footer.left = "&A".into();
+    let mut edit = book
+        .edit_print_configuration(0, book.page_settings(0), Some(&header_footer))?
+        .ok_or("Cabeçalho e rodapé não aplicados.")?;
+    edit.swap(&mut book)?;
+    let undone = book.print_header_footer(0)? == book::HeaderFooterSettings::default();
+    edit.swap(&mut book)?;
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = dir.path().join("cabecalho.xlsx");
+    book::save(&book, &path)?;
+    let (opened, limitations) = book::open(&path)?;
+    let reopened = opened.print_header_footer(0)?;
+    println!(
+        "{}",
+        json!({
+            "even_footer": reopened.even.footer.left,
+            "first_header": reopened.first.header.center,
+            "limitations": limitations,
+            "regular_footer": reopened.regular.footer.right,
+            "regular_header": reopened.regular.header.left,
+            "roundtrip": reopened == header_footer,
+            "undone": undone,
+        })
+    );
+    Ok(())
+}
+
 fn replay_print_scale() -> book::Result<()> {
     use book::{PageBreakAction, PrintScale, PrintScaleMode};
     let mut book = book::blank();
@@ -2837,6 +2872,9 @@ fn run() -> book::Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "print-scale") {
         return replay_print_scale();
+    }
+    if args.first().is_some_and(|arg| arg == "print-header-footer") {
+        return replay_print_header_footer();
     }
     if args.first().is_some_and(|arg| arg == "outline") {
         return replay_outline();

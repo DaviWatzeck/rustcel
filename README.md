@@ -30,6 +30,12 @@ As escolhas são gravadas por aba no XLSX e podem ser desfeitas com **Ctrl+Z**. 
 
 Em **Dimensionamento**, escolha **Percentual** para imprimir de 10% a 400% do tamanho original ou **Ajustar a páginas** para limitar a largura e a altura. Por exemplo, informe `1` na largura e deixe a altura em branco para imprimir todas as colunas juntas e usar quantas páginas forem necessárias na vertical. Quando o ajuste por páginas está ativo, as quebras manuais ficam guardadas para a escala percentual.
 
+## Cabeçalho e rodapé de impressão
+
+Abra **Inserir → Cabeçalho e Rodapé** ou a aba **Cabeçalho e rodapé** em **Configurar Página**. Edite as áreas esquerda, central e direita e use **Inserir campo** para acrescentar número da página, total de páginas, data ou informações do arquivo. Digite `&&` para imprimir um sinal de `&`.
+
+Use **Primeira página diferente** ou **Pares e ímpares diferentes** para editar essas variantes. O RUSTCEL grava a configuração por aba no XLSX e **Ctrl+Z** desfaz a edição.
+
 ## Importar texto ou CSV
 
 Em **Dados → De Texto/CSV…**, escolha um arquivo CSV, TSV ou TXT delimitado. A prévia sugere a codificação e o separador. Você pode alterar os dois, indicar se a primeira linha contém cabeçalhos e informar se números e datas no arquivo seguem o padrão brasileiro ou americano.

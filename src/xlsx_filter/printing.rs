@@ -6,9 +6,11 @@ use quick_xml::{
 use std::{fs::File, io::Read};
 use zip::ZipArchive;
 
+mod header_footer;
 mod page_breaks;
 mod ranges;
 mod settings;
+pub use header_footer::{HeaderFooterSections, HeaderFooterSettings, PrintedPageText};
 pub use page_breaks::PageBreak;
 pub(super) use page_breaks::SUBTOTAL_BREAKS_NS;
 pub(crate) use page_breaks::{PageBreakAxisEdit, PageBreaks};

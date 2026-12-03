@@ -3509,13 +3509,18 @@ impl App {
                     self.tab_request(ctx, TabRequest::Add);
                 }
             });
+            ribbon_group(ui, "Texto", 171., Some(150.), |ui| {
+                if ribbon_tile(ui, true, Icon::Print, "Cabeçalho e Rodapé", ACCENT).clicked() {
+                    self.open_page_setup(super::page_setup_ui::Tab::HeaderFooter);
+                }
+            });
         });
     }
 
     fn show_page_commands(&mut self, ui: &mut egui::Ui, editable: bool) {
         ribbon_group(ui, "Configuração da página", 570., Some(557.), |ui| {
             if ribbon_tile(ui, editable, Icon::Print, "Configurar Página", ACCENT).clicked() {
-                self.open_page_setup();
+                self.open_page_setup(super::page_setup_ui::Tab::Page);
             }
             ribbon_menu(ui, true, Icon::Borders, "Área de impressão", |ui| {
                 ui.set_max_width(330.);

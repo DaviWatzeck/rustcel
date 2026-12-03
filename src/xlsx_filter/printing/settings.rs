@@ -1,4 +1,4 @@
-use super::{Reader, Result};
+use super::{HeaderFooterSettings, Reader, Result, header_footer};
 use quick_xml::{XmlVersion, escape::escape, events::Event};
 use std::{collections::BTreeMap, fmt::Write};
 
@@ -215,12 +215,27 @@ impl PrintElements {
         }
     }
 
-    pub fn with_settings(&self, settings: PageSettings) -> Result<Option<Self>> {
+    pub fn header_footer_settings(&self) -> Result<HeaderFooterSettings> {
+        header_footer::settings(&self.header_footer)
+    }
+
+    pub fn with_settings(
+        &self,
+        settings: PageSettings,
+        header_footer: Option<&HeaderFooterSettings>,
+    ) -> Result<Option<Self>> {
         let before = self.settings();
-        if before == settings {
+        let new_header_footer = header_footer
+            .map(|settings| header_footer::replace(&self.header_footer, settings))
+            .transpose()?
+            .flatten();
+        if before == settings && new_header_footer.is_none() {
             return Ok(None);
         }
         let mut next = self.clone();
+        if let Some(xml) = new_header_footer {
+            next.header_footer = xml;
+        }
         next.set_scale(before.scale, settings.scale)?;
         if before.orientation != settings.orientation {
             let orientation = match settings.orientation {
