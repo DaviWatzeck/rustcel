@@ -10,6 +10,7 @@ use ironcalc::base::{
 use rustcel::book::{
     CellBorders, DecimalPlaces, Dimension, FormatPatch, GridRange, MAX_ZOOM, MIN_ZOOM, MergeAction,
     NumberFormat, NumberPreset, OutlineAction, OutlineAxis, PageBreakAction, SpecialSelection,
+    TextOrientation,
 };
 
 const BRAND: Color32 = Color32::from_rgb(26, 87, 61);
@@ -408,6 +409,7 @@ pub(super) enum Icon {
     AlignLeft,
     AlignCenter,
     AlignRight,
+    TextOrientation,
     Merge,
     Zoom100,
     ZoomSelection,
@@ -1059,6 +1061,17 @@ fn paint_icon_sized(
                 };
                 line(&[(left, y), (left + width, y)]);
             }
+        }
+        Icon::TextOrientation => {
+            painter.text(
+                center + Vec2::new(-0.5, -2.5) * scale,
+                egui::Align2::CENTER_CENTER,
+                "ab",
+                egui::FontId::proportional(9. * scale),
+                color,
+            );
+            line(&[(-5., 6.), (6., 0.), (2., 0.)]);
+            line(&[(6., 0.), (5., 4.)]);
         }
         Icon::Merge => {
             line(&[(-7., -5.), (7., -5.), (7., 5.), (-7., 5.), (-7., -5.)]);
@@ -2963,15 +2976,8 @@ impl App {
             }
         });
         ribbon_group(ui, "Alinhamento", 128., None, |ui| {
-            self.show_alignment_controls(
-                ui,
-                ctx,
-                editable,
-                style
-                    .as_ref()
-                    .and_then(|style| style.alignment.as_ref())
-                    .map(|alignment| &alignment.horizontal),
-            );
+            let alignment = style.as_ref().and_then(|style| style.alignment.as_ref());
+            self.show_alignment_controls(ui, ctx, editable, alignment);
             self.show_merge_controls(ui, ctx, editable);
         });
         ribbon_group(ui, "Número", 143., None, |ui| {
@@ -3334,15 +3340,19 @@ impl App {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         editable: bool,
-        current: Option<&HorizontalAlignment>,
+        alignment: Option<&ironcalc::base::types::Alignment>,
     ) {
         use HorizontalAlignment::*;
+        let current = alignment.map(|style| &style.horizontal);
+        let current_orientation =
+            TextOrientation::from_xlsx(alignment.map_or(0, |style| style.text_rotation));
         let choices = [
             ("Alinhar à esquerda", Icon::AlignLeft, Left),
             ("Centralizar", Icon::AlignCenter, Center),
             ("Alinhar à direita", Icon::AlignRight, Right),
         ];
         let mut requested = None;
+        let mut orientation = None;
         ui.horizontal(|ui| {
             for (label, icon, alignment) in &choices {
                 let response = icon_button(ui, editable, *icon, label);
@@ -3358,10 +3368,31 @@ impl App {
                     requested = Some(alignment.clone());
                 }
             }
-            let menu = icon_button(ui, editable, Icon::Down, "Opções de alinhamento");
-            egui::Popup::menu(&menu).show(|ui| {
+            let orient = icon_button(ui, editable, Icon::TextOrientation, "Orientação do texto");
+            egui::Popup::menu(&orient).show(|ui| {
+                use TextOrientation::*;
+                for (label, mode) in [
+                    ("Inclinar para cima", Degrees(45)),
+                    ("Inclinar para baixo", Degrees(-45)),
+                    ("Texto vertical", Stacked),
+                    ("Girar texto para cima", Degrees(90)),
+                    ("Girar texto para baixo", Degrees(-90)),
+                    ("Horizontal", Degrees(0)),
+                ] {
+                    if ui
+                        .selectable_label(mode == current_orientation, label)
+                        .clicked()
+                    {
+                        orientation = Some(mode);
+                        ui.close();
+                    }
+                }
+                ui.separator();
                 if ui
-                    .selectable_label(current.is_none() || current == Some(&General), "Geral")
+                    .selectable_label(
+                        current.is_none() || current == Some(&General),
+                        "Alinhamento geral",
+                    )
                     .clicked()
                 {
                     requested = Some(General);
@@ -3376,14 +3407,19 @@ impl App {
                         ui.close();
                     }
                 }
+                if ui.button("Formatar alinhamento…").clicked() {
+                    self.open_format_dialog();
+                    ui.close();
+                }
             });
         });
-        if let Some(alignment) = requested {
+        if requested.is_some() || orientation.is_some() {
             self.format_selection(
                 ctx,
                 self.selection(),
                 FormatPatch {
-                    alignment: Some(alignment),
+                    alignment: requested,
+                    orientation,
                     ..Default::default()
                 },
             );

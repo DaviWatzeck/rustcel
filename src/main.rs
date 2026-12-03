@@ -9041,6 +9041,52 @@ mod tests {
     }
 
     #[test]
+    fn text_orientation_ribbon_rotates_grid_cells_and_undo_restores_them() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .set_user_input(0, 1, 1, "Título norte".into())
+            .unwrap();
+        model
+            .resize_dimension(0, book::Dimension::Row(1), 90.)
+            .unwrap();
+        app.load(model, "Orientação".into());
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let icon = visible_label(&output, "ab").unwrap();
+        click_position(&mut app, &ctx, icon, egui::PointerButton::Primary);
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let preset = visible_label(&output, "Inclinar para cima").unwrap();
+        click_position(&mut app, &ctx, preset, egui::PointerButton::Primary);
+        finish_job(&mut app, &ctx);
+        let title_angles = |output: egui::FullOutput| {
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == "Título norte" => {
+                        Some(text.angle)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let applied = title_angles(frame(&mut app, &ctx, vec![]));
+        assert!(
+            applied
+                .iter()
+                .any(|angle| (angle + std::f32::consts::FRAC_PI_4).abs() < 0.001),
+            "{applied:?}"
+        );
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        let restored = title_angles(frame(&mut app, &ctx, vec![]));
+        assert!(!restored.is_empty() && restored.iter().all(|&angle| angle == 0.));
+    }
+
+    #[test]
     fn page_break_view_ribbon_drag_updates_the_print_plan_and_preserves_selection() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);

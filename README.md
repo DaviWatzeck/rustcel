@@ -159,6 +159,12 @@ Na seta ao lado de **Validação de Dados**, escolha **Circular Dados Inválidos
 
 Insira o valor inicial, selecione o intervalo e abra **Página Inicial → Preencher → Série…**. Escolha linhas ou colunas, o tipo de série e o incremento. Para datas, escolha dias, dias úteis, meses ou anos. Para estender uma única célula, informe o limite. **Tendência** projeta valores a partir de dois ou mais dados numéricos. **Autopreencher** continua padrões como `NF-007` e `NF-008`, datas e nomes do calendário, ou repete a sequência inicial com referências relativas ajustadas. **Ctrl+Z** desfaz a operação.
 
+## Orientação do texto
+
+Selecione as células e abra **Página Inicial → Alinhamento → Orientação do texto** para inclinar ou girar o texto, empilhar os caracteres na vertical ou voltar à horizontal. Em **Formatar alinhamento…**, informe um ângulo de −90° a 90°. Ajuste a altura da linha para dar espaço a títulos longos.
+
+**Ctrl+Z** desfaz a alteração. A orientação acompanha o formato da célula no XLSX, na prévia de impressão e no PDF.
+
 ## Formatação condicional
 
 Em **Página Inicial → Formatação Condicional → Valores Duplicados…**, escolha realçar valores duplicados ou exclusivos e selecione a cor. Em **Nova Regra por Fórmula…**, digite uma fórmula começando com `=`. Use referências relativas quando a comparação deve acompanhar cada linha ou coluna. Por exemplo, `=$A2>100` realça a linha correspondente quando o valor da coluna A passa de 100.

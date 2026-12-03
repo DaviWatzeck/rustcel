@@ -89,7 +89,9 @@ pub use clipboard::{SplitColumnFormat, SplitDateOrder, TextColumnsPlan, TextSpli
 pub use conditional::{ConditionalEdit, HighlightCondition, HighlightRule, ValueRule};
 pub use dimensions::{Dimension, DimensionEdit};
 pub use duplicates::DuplicateRemoval;
-pub use format::{CellBorders, DecimalPlaces, FormatPatch, NumberFormat, NumberPreset, StyleEdit};
+pub use format::{
+    CellBorders, DecimalPlaces, FormatPatch, NumberFormat, NumberPreset, StyleEdit, TextOrientation,
+};
 pub use formula_audit::{AuditArea, AuditDirection, AuditEdge, AuditStep, FormulaAudit};
 pub use formula_errors::{FormulaErrorEdit, evaluated_formula_error};
 pub use names::{

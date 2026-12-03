@@ -277,6 +277,18 @@ fn draw_line(surface: &mut Surface<'_>, start: Pos2, end: Pos2, stroke: Stroke) 
 }
 
 fn draw_text(surface: &mut Surface<'_>, fonts: &mut FontSet, text: &TextShape) {
+    if text.angle != 0. {
+        let (sin, cos) = text.angle.sin_cos();
+        let pos = text.pos;
+        surface.push_transform(&Transform::from_row(
+            cos,
+            sin,
+            -sin,
+            cos,
+            pos.x * (1. - cos) + pos.y * sin,
+            pos.y * (1. - cos) - pos.x * sin,
+        ));
+    }
     let job = &text.galley.job;
     let mut chars = job.text.char_indices().peekable();
     let mut format = job.sections.first().map(|section| &section.format);
@@ -344,6 +356,9 @@ fn draw_text(surface: &mut Surface<'_>, fonts: &mut FontSet, text: &TextShape) {
         if let Some(run) = run {
             run.paint(surface, fonts, text);
         }
+    }
+    if text.angle != 0. {
+        surface.pop();
     }
 }
 

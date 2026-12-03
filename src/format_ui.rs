@@ -3,7 +3,7 @@ use ironcalc::base::{
     expressions::utils::number_to_column,
     types::{HorizontalAlignment, Style},
 };
-use rustcel::book::{FormatPatch, GridRange, NumberFormat, NumberPreset};
+use rustcel::book::{FormatPatch, GridRange, NumberFormat, NumberPreset, TextOrientation};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum ColorMode {
@@ -53,6 +53,13 @@ impl FormatColor {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrientationMode {
+    Keep,
+    Angle,
+    Stacked,
+}
+
 pub(crate) struct FormatDialog {
     pub range: GridRange,
     current_format: String,
@@ -63,6 +70,9 @@ pub(crate) struct FormatDialog {
     italic: Option<bool>,
     underline: Option<bool>,
     alignment: Option<HorizontalAlignment>,
+    orientation: OrientationMode,
+    current_orientation: TextOrientation,
+    angle: i16,
     fill: FormatColor,
     text: FormatColor,
 }
@@ -74,6 +84,16 @@ pub(crate) enum FormatAction {
 
 impl FormatDialog {
     pub(crate) fn new(range: GridRange, current: Style, fill: Color32, text: Color32) -> Self {
+        let current_orientation = TextOrientation::from_xlsx(
+            current
+                .alignment
+                .as_ref()
+                .map_or(0, |style| style.text_rotation),
+        );
+        let angle = match current_orientation {
+            TextOrientation::Degrees(degrees) => degrees,
+            TextOrientation::Stacked => 0,
+        };
         Self {
             range,
             current_format: current.num_fmt,
@@ -84,6 +104,9 @@ impl FormatDialog {
             italic: None,
             underline: None,
             alignment: None,
+            orientation: OrientationMode::Keep,
+            current_orientation,
+            angle,
             fill: FormatColor {
                 mode: ColorMode::Keep,
                 value: fill,
@@ -176,6 +199,45 @@ impl FormatDialog {
                             }
                         });
                     ui.end_row();
+                    ui.label("Orientação");
+                    ui.horizontal(|ui| {
+                        let keep = match self.current_orientation {
+                            TextOrientation::Degrees(degrees) => format!("Manter ({degrees}°)"),
+                            TextOrientation::Stacked => "Manter (vertical)".to_owned(),
+                        };
+                        egui::ComboBox::from_id_salt("cell_orientation")
+                            .selected_text(match self.orientation {
+                                OrientationMode::Keep => keep.as_str(),
+                                OrientationMode::Angle => "Ângulo",
+                                OrientationMode::Stacked => "Texto vertical",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.orientation,
+                                    OrientationMode::Keep,
+                                    &keep,
+                                );
+                                ui.selectable_value(
+                                    &mut self.orientation,
+                                    OrientationMode::Angle,
+                                    "Ângulo",
+                                );
+                                ui.selectable_value(
+                                    &mut self.orientation,
+                                    OrientationMode::Stacked,
+                                    "Texto vertical",
+                                );
+                            });
+                        if self.orientation == OrientationMode::Angle {
+                            ui.add(
+                                egui::DragValue::new(&mut self.angle)
+                                    .range(-90..=90)
+                                    .suffix("°"),
+                            )
+                            .on_hover_text("Valores positivos inclinam o texto para cima");
+                        }
+                    });
+                    ui.end_row();
                     ui.label("Preenchimento");
                     ui.horizontal(|ui| self.fill.show(ui, "cell_fill", "Sem preenchimento"));
                     ui.end_row();
@@ -196,6 +258,11 @@ impl FormatDialog {
                     italic: self.italic,
                     underline: self.underline,
                     alignment: self.alignment.clone(),
+                    orientation: match self.orientation {
+                        OrientationMode::Keep => None,
+                        OrientationMode::Angle => Some(TextOrientation::Degrees(self.angle)),
+                        OrientationMode::Stacked => Some(TextOrientation::Stacked),
+                    },
                     fill: self.fill.to_patch(),
                     text_color: self.text.to_patch(),
                     ..Default::default()

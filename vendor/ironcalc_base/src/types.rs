@@ -718,6 +718,15 @@ pub struct Alignment {
     #[serde(default = "default_as_false")]
     #[serde(skip_serializing_if = "is_false")]
     pub wrap_text: bool,
+    /// SpreadsheetML rotation in the range 0–180, or 255 for stacked text.
+    #[serde(default, skip_serializing_if = "Alignment::is_unrotated")]
+    pub text_rotation: u8,
+}
+
+impl Alignment {
+    fn is_unrotated(value: &u8) -> bool {
+        *value == 0
+    }
 }
 
 #[derive(Encode, Decode, Debug, PartialEq, Eq, Clone)]

@@ -1,4 +1,4 @@
-use crate::book::{Book, Dimension, Result};
+use crate::book::{Book, Dimension, Result, TextOrientation};
 use eframe::egui::{self, Color32, FontFamily, FontId, Rect, Stroke, Vec2};
 use egui::epaint::{AlphaFromCoverage, text::Fonts};
 use ironcalc::base::cf_types::ExtendedStyle;
@@ -10,6 +10,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 mod conditional;
 mod merged;
@@ -131,7 +132,8 @@ pub struct CellAppearance {
 
 impl CellAppearance {
     pub(crate) fn allows_text_overflow(&self) -> bool {
-        !self.alignment.wrap_text
+        self.alignment.text_rotation == 0
+            && !self.alignment.wrap_text
             && matches!(
                 self.alignment.horizontal,
                 HorizontalAlignment::General | HorizontalAlignment::Left
@@ -393,15 +395,18 @@ pub fn fit_column(
                 CellAppearance::from_index(&book.workbook, cell.get_style(), Color32::BLACK)
             })
         });
-        let job = egui::text::LayoutJob::single_section(
+        let orientation = TextOrientation::from_xlsx(style.alignment.text_rotation);
+        let job = oriented_text_job(
             value,
+            orientation,
             egui::TextFormat {
                 font_id: style.font.clone(),
                 italics: style.italic,
                 ..Default::default()
             },
         );
-        let text_width = fonts.with_pixels_per_point(1.).layout_job(job).size().x;
+        let galley = fonts.with_pixels_per_point(1.).layout_job(job);
+        let text_width = orientation_bounds(galley.rect, text_angle(orientation)).width();
         let arrow = if filter_headers.contains(&row) {
             FILTER_ARROW_SPACE
         } else {
@@ -575,6 +580,45 @@ impl GridCell<'_> {
             },
             ..Default::default()
         };
+        let orientation = TextOrientation::from_xlsx(style.alignment.text_rotation);
+        if orientation != TextOrientation::Degrees(0) {
+            let angle = text_angle(orientation);
+            let mut job = oriented_text_job(self.value, orientation, format);
+            if angle != 0. && style.alignment.wrap_text {
+                let (sin, cos) = angle.sin_cos();
+                job.wrap.max_width = (area.width() / cos.abs().max(0.0001))
+                    .min(area.height() / sin.abs().max(0.0001));
+                job.wrap.break_anywhere = true;
+            }
+            let galley = painter.layout_job(job);
+            let bounds = orientation_bounds(galley.rect, angle);
+            let left = match style.alignment.horizontal {
+                HorizontalAlignment::Right => area.right() - bounds.width(),
+                HorizontalAlignment::Center | HorizontalAlignment::CenterContinuous => {
+                    area.center().x - bounds.width() / 2.
+                }
+                HorizontalAlignment::General
+                    if orientation == TextOrientation::Stacked || self.kind == CellKind::Center =>
+                {
+                    area.center().x - bounds.width() / 2.
+                }
+                HorizontalAlignment::General if self.kind == CellKind::Number => {
+                    area.right() - bounds.width()
+                }
+                _ => area.left(),
+            };
+            let top = match style.alignment.vertical {
+                VerticalAlignment::Top => area.top(),
+                VerticalAlignment::Center => area.center().y - bounds.height() / 2.,
+                _ => area.bottom() - bounds.height(),
+            };
+            return egui::epaint::TextShape::new(
+                egui::pos2(left - bounds.min.x, top - bounds.min.y),
+                galley,
+                color,
+            )
+            .with_angle(angle);
+        }
         let mut job = egui::text::LayoutJob::single_section(self.value, format.clone());
         let rows = (area.height() / font.size).floor().max(1.) as usize;
         if self.kind == CellKind::Number && !style.alignment.wrap_text {
@@ -622,6 +666,46 @@ impl GridCell<'_> {
             color,
         )
     }
+}
+
+fn text_angle(orientation: TextOrientation) -> f32 {
+    match orientation {
+        TextOrientation::Degrees(degrees) => -f32::from(degrees).to_radians(),
+        TextOrientation::Stacked => 0.,
+    }
+}
+
+fn orientation_bounds(rect: Rect, angle: f32) -> Rect {
+    if angle == 0. {
+        rect
+    } else {
+        rect.rotate_bb(egui::emath::Rot2::from_angle(angle))
+    }
+}
+
+fn oriented_text_job(
+    text: String,
+    orientation: TextOrientation,
+    format: egui::TextFormat,
+) -> egui::text::LayoutJob {
+    if orientation != TextOrientation::Stacked {
+        return egui::text::LayoutJob::single_section(text, format);
+    }
+    let mut stacked = String::with_capacity(text.len());
+    for (line, text) in text.split('\n').enumerate() {
+        if line > 0 {
+            stacked.push('\n');
+        }
+        for (index, grapheme) in text.trim_end_matches('\r').graphemes(true).enumerate() {
+            if index > 0 {
+                stacked.push('\n');
+            }
+            stacked.push_str(grapheme);
+        }
+    }
+    let mut job = egui::text::LayoutJob::single_section(stacked, format);
+    job.halign = egui::Align::Center;
+    job
 }
 
 #[derive(Default)]
@@ -684,4 +768,21 @@ impl RowHeights {
         }
         low
     }
+}
+
+#[test]
+fn stacked_orientation_keeps_graphemes_and_explicit_blank_lines() {
+    let job = oriented_text_job(
+        "Ae\u{301}👩‍💻\r\n\nB".to_owned(),
+        TextOrientation::Stacked,
+        egui::TextFormat::default(),
+    );
+    assert_eq!(job.text, "A\ne\u{301}\n👩‍💻\n\nB");
+    assert_eq!(job.halign, egui::Align::Center);
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(40., 13.));
+    let angle = text_angle(TextOrientation::Degrees(90));
+    let rotated = orientation_bounds(rect, angle);
+    assert!((rotated.width() - 13.).abs() < 0.01);
+    assert!((rotated.height() - 40.).abs() < 0.01);
+    assert!((rotated.min.y + 40.).abs() < 0.01);
 }

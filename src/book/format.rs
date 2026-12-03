@@ -123,6 +123,33 @@ pub enum CellBorders {
     None,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextOrientation {
+    Degrees(i16),
+    Stacked,
+}
+
+impl TextOrientation {
+    pub fn from_xlsx(value: u8) -> Self {
+        match value {
+            255 => Self::Stacked,
+            0..=90 => Self::Degrees(i16::from(value)),
+            91..=180 => Self::Degrees(90 - i16::from(value)),
+            _ => Self::Degrees(0),
+        }
+    }
+
+    fn to_xlsx(self) -> Result<u8> {
+        match self {
+            Self::Degrees(angle @ 0..=90) => Ok(angle as u8),
+            Self::Degrees(angle @ -90..=-1) => Ok((90 - angle) as u8),
+            Self::Stacked => Ok(255),
+            _ => Err("Informe um ângulo entre −90° e 90°.".into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct FormatPatch {
@@ -135,6 +162,7 @@ pub struct FormatPatch {
     pub italic: Option<bool>,
     pub underline: Option<bool>,
     pub alignment: Option<HorizontalAlignment>,
+    pub orientation: Option<TextOrientation>,
     /// Empty string removes the fill. An RGB value uses #RRGGBB.
     pub fill: Option<String>,
     /// Empty string restores automatic font color.
@@ -152,6 +180,7 @@ impl FormatPatch {
             && self.italic.is_none()
             && self.underline.is_none()
             && self.alignment.is_none()
+            && self.orientation.is_none()
             && self.fill.is_none()
             && self.text_color.is_none()
     }
@@ -162,6 +191,7 @@ impl FormatPatch {
         number: Option<&str>,
         fill: Option<&Color>,
         text: Option<&Color>,
+        rotation: Option<u8>,
     ) {
         if let Some(number) = number {
             style.num_fmt = number.to_owned();
@@ -213,6 +243,12 @@ impl FormatPatch {
                 .alignment
                 .get_or_insert_with(Default::default)
                 .horizontal = alignment.clone();
+        }
+        if let Some(rotation) = rotation {
+            style
+                .alignment
+                .get_or_insert_with(Default::default)
+                .text_rotation = rotation;
         }
         if let Some(fill) = fill {
             style.fill.color = fill.clone();
@@ -362,6 +398,10 @@ impl Book {
             return Err("Informe o nome da fonte.".into());
         }
         let number = patch.number.as_ref().map(NumberFormat::code).transpose()?;
+        let rotation = patch
+            .orientation
+            .map(TextOrientation::to_xlsx)
+            .transpose()?;
         let color = |input: &str| -> Result<Color> {
             if input.is_empty() {
                 Ok(Color::None)
@@ -382,7 +422,13 @@ impl Book {
             }
             let old = book.model.get_style_for_cell(sheet, row, column)?;
             let mut style = old.clone();
-            patch.apply(&mut style, number.as_deref(), fill.as_ref(), text.as_ref());
+            patch.apply(
+                &mut style,
+                number.as_deref(),
+                fill.as_ref(),
+                text.as_ref(),
+                rotation,
+            );
             let index = if style == old {
                 old_style
             } else {
@@ -468,6 +514,79 @@ impl Book {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn orientation_combines_with_existing_style_and_validates_before_edit() {
+        let target = GridRange::between((1, 1), (1, 2));
+        let mut book = crate::book::blank();
+        book.paste_text(0, (1, 1), "Cabeçalho\t=20+22").unwrap();
+        book.format_grid(
+            0,
+            target,
+            &FormatPatch {
+                bold: Some(true),
+                alignment: Some(HorizontalAlignment::Right),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let orientation = |book: &Book, column| {
+            let style = book.get_style_for_cell(0, 1, column).unwrap();
+            assert!(style.font.b);
+            let alignment = style.alignment.unwrap();
+            assert_eq!(alignment.horizontal, HorizontalAlignment::Right);
+            alignment.text_rotation
+        };
+        let mut edit = book
+            .format_grid(
+                0,
+                target,
+                &FormatPatch {
+                    orientation: Some(TextOrientation::Degrees(-37)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(orientation(&book, 1), 127);
+        assert!(
+            book.format_grid(
+                0,
+                target,
+                &FormatPatch {
+                    orientation: Some(TextOrientation::Degrees(91)),
+                    bold: Some(false),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(orientation(&book, 2), 127);
+        edit.swap(&mut book);
+        assert_eq!(orientation(&book, 1), 0);
+        edit.swap(&mut book);
+        assert_eq!(orientation(&book, 2), 127);
+        assert_eq!(
+            TextOrientation::from_xlsx(127),
+            TextOrientation::Degrees(-37)
+        );
+
+        book.evaluate();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rotacao.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut styles = String::new();
+        use std::io::Read;
+        zip.by_name("xl/styles.xml")
+            .unwrap()
+            .read_to_string(&mut styles)
+            .unwrap();
+        assert!(styles.contains(r#"textRotation="127""#));
+        let (reopened, limits) = crate::book::open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(orientation(&reopened, 2), 127);
+        assert_eq!(reopened.get_formatted_cell_value(0, 1, 2).unwrap(), "42");
+    }
+
     use super::*;
 
     #[test]

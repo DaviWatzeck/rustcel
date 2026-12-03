@@ -12,6 +12,13 @@ use crate::error::XlsxError;
 
 use super::util::{get_attribute, get_bool, get_bool_false, get_color_indexed, get_number};
 
+fn read_text_rotation(node: &XmlNode) -> u8 {
+    node.attribute("textRotation")
+        .and_then(|value| value.parse().ok())
+        .filter(|value| matches!(value, 0..=180 | 255))
+        .unwrap_or_default()
+}
+
 /// Reads the workbook's `<colors><indexedColors>` palette override (OOXML §18.8.27) from the
 /// styleSheet root as `#RRGGBB` strings positioned by index. Returns `None` when the file
 /// supplies no override (the common case), so callers keep the legacy default indexed palette.
@@ -358,6 +365,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         let alignment = if alignment_nodes.len() == 1 {
             let alignment_node = alignment_nodes[0];
             let wrap_text = get_bool_false(alignment_node, "wrapText");
+            let text_rotation = read_text_rotation(alignment_node);
 
             let horizontal = match alignment_node.attribute("horizontal") {
                 Some("center") => HorizontalAlignment::Center,
@@ -388,6 +396,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
                 horizontal,
                 vertical,
                 wrap_text,
+                text_rotation,
             })
         } else {
             None
@@ -548,6 +557,7 @@ pub(super) fn parse_dxf(
                     horizontal,
                     vertical,
                     wrap_text,
+                    text_rotation: read_text_rotation(child),
                 });
             }
             _ => {}

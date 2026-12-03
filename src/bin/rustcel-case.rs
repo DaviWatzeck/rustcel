@@ -2739,6 +2739,87 @@ fn replay_print_output_options() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_text_orientation(pdf: Option<&String>) -> book::Result<()> {
+    use book::{
+        Dimension,
+        TextOrientation::{Degrees, Stacked},
+    };
+    use ironcalc::base::types::HorizontalAlignment;
+    let mut model = book::blank();
+    model.resize_dimension(0, Dimension::Column(1), 148.)?;
+    let orientations = [
+        Degrees(45),
+        Degrees(-45),
+        Degrees(90),
+        Degrees(-90),
+        Stacked,
+        Degrees(-37),
+        Degrees(0),
+    ];
+    for (index, orientation) in orientations.into_iter().enumerate() {
+        let row = index as i32 + 1;
+        let content = [
+            "Subida",
+            "Descida",
+            "Acima",
+            "Abaixo",
+            "ABC",
+            "Inclinação",
+            "=20+22",
+        ][index];
+        model.set_user_input(0, row, 1, content.into())?;
+        model.resize_dimension(0, Dimension::Row(row), 130.)?;
+        model.format_grid(
+            0,
+            GridRange::between((row, 1), (row, 1)),
+            &FormatPatch {
+                orientation: Some(orientation),
+                alignment: Some(HorizontalAlignment::Center),
+                bold: Some(true),
+                ..Default::default()
+            },
+        )?;
+    }
+    model.evaluate();
+    let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = temp.path().join("orientacao.xlsx");
+    book::save(&model, &path)?;
+    let (reopened, limitations) = book::open(&path)?;
+    let mut codes = Vec::new();
+    let mut retained = true;
+    for row in 1..=7 {
+        let style = reopened.get_style_for_cell(0, row, 1)?;
+        retained &= style.font.b;
+        let alignment = style.alignment.ok_or("Alinhamento ausente.")?;
+        retained &= alignment.horizontal == HorizontalAlignment::Center;
+        codes.push(alignment.text_rotation);
+    }
+    if let Some(pdf) = pdf {
+        rustcel::pdf_export::export(
+            &reopened,
+            &reopened.print_preview(0)?,
+            rustcel::pdf_export::PdfOptions {
+                pages: 1..=1,
+                workbook_name: "Orientação.xlsx",
+                workbook_path: None,
+            },
+            Path::new(pdf),
+            None,
+            |_| {},
+        )?;
+    }
+    println!(
+        "{}",
+        json!({
+            "codes": codes,
+            "formula": reopened.get_formatted_cell_value(0, 7, 1)?,
+            "limitations": limitations,
+            "retained": retained,
+        })
+    );
+    Ok(())
+}
+
 fn replay_page_break_view(destination: Option<&String>) -> book::Result<()> {
     use book::{GridPageEdge, GridRange, PageBreakAction};
     let mut model = book::blank();
@@ -3353,6 +3434,9 @@ fn run() -> book::Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "print-preview") {
         return replay_print_preview(args.get(1));
+    }
+    if args.first().is_some_and(|arg| arg == "text-orientation") {
+        return replay_text_orientation(args.get(1));
     }
     if args.first().is_some_and(|arg| arg == "page-break-view") {
         return replay_page_break_view(args.get(1));

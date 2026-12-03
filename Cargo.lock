@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "rustcel"
-version = "3.61.0"
+version = "3.62.0"
 dependencies = [
  "arboard",
  "chrono",
@@ -2158,6 +2158,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "ttf-parser",
+ "unicode-segmentation",
  "windows",
  "windows-sys 0.61.2",
  "zip",
