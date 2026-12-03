@@ -9,7 +9,7 @@ use ironcalc::base::{
 };
 use rustcel::book::{
     CellBorders, DecimalPlaces, Dimension, FormatPatch, GridRange, MAX_ZOOM, MIN_ZOOM, MergeAction,
-    NumberFormat, NumberPreset, SpecialSelection,
+    NumberFormat, NumberPreset, OutlineAction, OutlineAxis, SpecialSelection,
 };
 
 const BRAND: Color32 = Color32::from_rgb(26, 87, 61);
@@ -28,6 +28,131 @@ const COMPACT_RIBBON_HEIGHT: f32 = 79.;
 pub(super) const TABLE_HEADER: Color32 = Color32::from_rgb(225, 238, 229);
 pub(super) const TABLE_STRIPE: Color32 = Color32::from_rgb(245, 249, 245);
 pub(super) const CUSTOM_WINDOW_CHROME: bool = cfg!(windows);
+
+use ironcalc::base::outline::{AxisOutline, OutlineGroup, WorksheetOutline};
+
+pub(super) struct OutlineGutter<'a> {
+    axis: OutlineAxis,
+    list: &'a AxisOutline,
+    after: bool,
+    depth: u8,
+}
+
+impl<'a> OutlineGutter<'a> {
+    const SLOT: f32 = 17.;
+
+    pub(super) fn new(outline: &'a WorksheetOutline, axis: OutlineAxis, headings: bool) -> Self {
+        let list = axis.list(outline);
+        Self {
+            axis,
+            list,
+            after: axis.summary_after(outline),
+            depth: if headings && outline.show_symbols {
+                list.max_depth()
+            } else {
+                0
+            },
+        }
+    }
+
+    pub(super) fn size(&self) -> f32 {
+        Self::SLOT * f32::from(self.depth)
+    }
+
+    pub(super) fn show(
+        &self,
+        ui: &mut egui::Ui,
+        index: i32,
+        length: f32,
+        enabled: bool,
+    ) -> Option<OutlineGroup> {
+        let rows = self.axis == OutlineAxis::Rows;
+        let size = if rows {
+            Vec2::new(self.size(), length)
+        } else {
+            Vec2::new(length, self.size())
+        };
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        ui.painter().rect_filled(rect, 0., HEADER);
+        let mut click = None;
+        for depth in 1..=self.depth {
+            let lane = (f32::from(depth) - 0.5) * Self::SLOT;
+            let group = self.list.group_near(index, depth, self.after);
+            let center = if rows {
+                egui::pos2(rect.left() + lane, rect.center().y)
+            } else {
+                egui::pos2(rect.center().x, rect.top() + lane)
+            };
+            let Some(group) = group else { continue };
+            if group.summary(self.after) == index {
+                let button_size = length.min(13.);
+                if button_size < 7. {
+                    continue;
+                }
+                let button = egui::Rect::from_center_size(center, Vec2::splat(button_size));
+                let id = ui.id().with(("outline", rows, index, depth));
+                let label = if group.collapsed {
+                    "Expandir grupo"
+                } else {
+                    "Recolher grupo"
+                };
+                let response = ui.interact(
+                    button,
+                    id,
+                    if enabled {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                );
+                let fill = if response.hovered() && enabled {
+                    ACCENT_BG
+                } else {
+                    PAPER
+                };
+                let painter = ui.painter();
+                painter.rect(
+                    button,
+                    2.,
+                    fill,
+                    Stroke::new(1.0_f32, MUTED),
+                    egui::StrokeKind::Inside,
+                );
+                let half = button_size * 0.24;
+                painter.hline(
+                    center.x - half..=center.x + half,
+                    center.y,
+                    Stroke::new(1.0_f32, ACCENT),
+                );
+                if group.collapsed {
+                    painter.vline(
+                        center.x,
+                        center.y - half..=center.y + half,
+                        Stroke::new(1.0_f32, ACCENT),
+                    );
+                }
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
+                });
+                if response
+                    .on_hover_text(format!("{label} · nível {}", depth + 1))
+                    .clicked()
+                    && enabled
+                {
+                    click = Some(group);
+                }
+            } else {
+                let stroke = Stroke::new(1.0_f32, MUTED);
+                if rows {
+                    ui.painter().vline(center.x, rect.y_range(), stroke);
+                } else {
+                    ui.painter().hline(rect.x_range(), center.y, stroke);
+                }
+            }
+        }
+        click
+    }
+}
 
 fn tab_color_menu(
     ui: &mut egui::Ui,
@@ -3825,6 +3950,73 @@ impl App {
         }
     }
 
+    fn show_outline_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let range = self.selection();
+        let Some(book) = &self.model else { return };
+        let outline = &book.workbook.worksheets[self.sheet as usize].outline;
+        let mut request = None;
+        for (axis, label, first, last, active) in [
+            (
+                OutlineAxis::Rows,
+                "linhas",
+                range.top,
+                range.bottom,
+                self.active.0,
+            ),
+            (
+                OutlineAxis::Columns,
+                "colunas",
+                range.left,
+                range.right,
+                self.active.1,
+            ),
+        ] {
+            let list = axis.list(outline);
+            let after = axis.summary_after(outline);
+            if ui.button(format!("Agrupar {label}")).clicked() {
+                request = Some((axis, OutlineAction::Group(first, last)));
+            }
+            if ui
+                .add_enabled(
+                    list.max_depth() > 0,
+                    egui::Button::new(format!("Desagrupar {label}")),
+                )
+                .clicked()
+            {
+                request = Some((axis, OutlineAction::Ungroup(first, last)));
+            }
+            if !list.groups().is_empty() {
+                ui.menu_button(format!("Níveis de {label}"), |ui| {
+                    for level in 1..=list.max_depth() + 1 {
+                        if ui.button(format!("Mostrar nível {level}")).clicked() {
+                            request = Some((axis, OutlineAction::ShowLevel(level)));
+                        }
+                    }
+                    if let Some(group) = list.groups().iter().rev().copied().find(|group| {
+                        group.summary(after) == active
+                            || (group.first..=group.last).contains(&active)
+                    }) {
+                        let label = if group.collapsed {
+                            "Expandir grupo da seleção"
+                        } else {
+                            "Recolher grupo da seleção"
+                        };
+                        if ui.button(label).clicked() {
+                            request = Some((axis, OutlineAction::Toggle(group)));
+                        }
+                    }
+                    if ui.button(format!("Limpar estrutura de {label}")).clicked() {
+                        request = Some((axis, OutlineAction::Clear));
+                    }
+                });
+            }
+        }
+        if let Some((axis, action)) = request {
+            self.change_outline(ctx, axis, action);
+            ui.close();
+        }
+    }
+
     fn show_data_commands(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, editable: bool) {
         ui.add_enabled_ui(editable, |ui| {
             let compact_import = ui.ctx().content_rect().width() < 1280.;
@@ -3941,40 +4133,72 @@ impl App {
                     });
                 });
             });
-            ribbon_group(ui, "Tabelas", 231., Some(164.), |ui| {
+            let compact_outline = ui.ctx().content_rect().width() < 1450.;
+            if !compact_outline {
+                ribbon_group(ui, "Estrutura de Tópicos", 154., Some(110.), |ui| {
+                    ribbon_menu(ui, true, Icon::Rows, "Agrupar", |ui| {
+                        self.show_outline_menu(ui, ctx)
+                    });
+                });
+            }
+            let tables_title = if compact_outline {
+                "Tabelas e estrutura"
+            } else {
+                "Tabelas"
+            };
+            ribbon_group(ui, tables_title, 231., Some(164.), |ui| {
                 let table = self
                     .model
                     .as_ref()
                     .and_then(|book| book.totals_info(self.sheet, self.active.0, self.active.1));
+                let tile_height = if ui.ctx().content_rect().width() < 900. {
+                    13.
+                } else {
+                    16.
+                };
                 let action = |ui: &mut egui::Ui, enabled, icon, label| {
-                    if compact_import {
-                        ribbon_action_row_at_height(ui, enabled, icon, label, false, 16.)
+                    if compact_import || compact_outline {
+                        ribbon_action_row_at_height(ui, enabled, icon, label, false, tile_height)
                     } else {
                         ribbon_tile(ui, enabled, icon, label, INK)
                     }
                 };
-                let mut buttons = |ui: &mut egui::Ui| {
+                let buttons = |app: &mut App, ui: &mut egui::Ui| {
                     if action(ui, table.is_some(), Icon::Totals, "Totais…").clicked()
                         && let Some(table) = table
                     {
-                        self.totals_dialog = Some(TotalsDialog {
+                        app.totals_dialog = Some(TotalsDialog {
                             visible: table.visible,
                             table,
-                            anchor: self.active,
+                            anchor: app.active,
                             choice: None,
                         });
                     }
                     if action(ui, true, Icon::Grid, "Criar tabela…").clicked() {
-                        self.open_table_dialog(ctx);
+                        app.open_table_dialog(ctx);
                     }
                     if compact_import && action(ui, true, Icon::Open, "De Texto/CSV…").clicked() {
-                        self.pick_text_import(ctx);
+                        app.pick_text_import(ctx);
                     }
                 };
-                if compact_import {
-                    ui.vertical(buttons);
+                if compact_outline || compact_import {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        buttons(self, ui);
+                        if compact_outline {
+                            let outline = ribbon_action_row_at_height(
+                                ui,
+                                true,
+                                Icon::Rows,
+                                "Estrutura de Tópicos",
+                                true,
+                                tile_height,
+                            );
+                            egui::Popup::menu(&outline).show(|ui| self.show_outline_menu(ui, ctx));
+                        }
+                    });
                 } else {
-                    buttons(ui);
+                    buttons(self, ui);
                 }
             });
             let has_filter = filter.is_some();

@@ -49,6 +49,7 @@ pub(super) struct SheetDataXml {
     pub(super) sheet_data: SheetData,
     /// The rows that carry a height, a style or a flag.
     pub(super) rows: Vec<Row>,
+    pub(super) outline_rows: Vec<(i32, i32, u8, bool)>,
     pub(super) shared_formulas: Vec<String>,
     pub(super) formula_cache_complete: bool,
 }
@@ -146,6 +147,7 @@ struct SheetDataReader<'a, 'p> {
 
     sheet_data: SheetData,
     rows: Vec<Row>,
+    outline_rows: Vec<(i32, i32, u8, bool)>,
     shared_formulas: Vec<String>,
     formula_cache_complete: bool,
     /// Where each formula is among `shared_formulas`, see `find_or_add_formula`.
@@ -340,7 +342,7 @@ impl SheetDataReader<'_, '_> {
         // `r` is the row number, 1-indexed; `ht` the height of the row.
         // `spans` is not used in IronCalc at the moment (it's an optimization).
         // Unused attributes:
-        // * thickBot, thickTop, ph, collapsed, outlineLevel
+        // * thickBot, thickTop, ph
         let mut index = None;
         let mut height = DEFAULT_ROW_HEIGHT;
         let mut has_height_attribute = false;
@@ -348,6 +350,8 @@ impl SheetDataReader<'_, '_> {
         let mut style = 0;
         let mut custom_format = false;
         let mut hidden = false;
+        let mut outline_level = 0;
+        let mut collapsed = false;
         for attribute in element.attributes() {
             let attribute = attribute?;
             let value = attribute_value_of(&attribute)?;
@@ -361,10 +365,15 @@ impl SheetDataReader<'_, '_> {
                 "s" => style = value.parse::<i32>().unwrap_or(0),
                 "customFormat" => custom_format = parse_bool_with_default(Some(&value), false),
                 "hidden" => hidden = parse_bool_with_default(Some(&value), false),
+                "outlineLevel" => outline_level = value.parse::<u8>().unwrap_or(0),
+                "collapsed" => collapsed = parse_bool_with_default(Some(&value), false),
                 _ => {}
             }
         }
         if let Some(index) = index {
+            if outline_level != 0 || collapsed {
+                self.outline_rows.push((index, index, outline_level, collapsed));
+            }
             // The height of the row is always the visible height of the row.
             // If custom_height is false the height was computed automatically,
             // for example because a cell has many lines or a larger font.
@@ -747,6 +756,7 @@ fn new_reader<'a, 'p>(
         shared_strings,
         sheet_data: SheetData::new(),
         rows: Vec::new(),
+        outline_rows: Vec::new(),
         shared_formulas: Vec::new(),
         formula_cache_complete: true,
         formula_lookup: HashMap::new(),
@@ -837,6 +847,7 @@ pub(super) fn read_sheet_data<R: BufRead>(
         worksheet: tree.finish()?,
         sheet_data: state.sheet_data,
         rows: state.rows,
+        outline_rows: state.outline_rows,
         shared_formulas: state.shared_formulas,
         formula_cache_complete: state.formula_cache_complete,
     })

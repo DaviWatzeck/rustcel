@@ -169,6 +169,7 @@ enum Finished {
     ColumnFitted(Book, i32, book::Result<Option<f32>>),
     ColumnWidthsPasted(Book, book::Result<Option<DimensionEdit>>),
     RowVisibility(Book, book::Result<Option<RowVisibilityEdit>>, i32, bool),
+    OutlineChanged(Book, book::Result<Option<book::OutlineEdit>>),
     Found(Book, book::Result<Vec<SearchAddress>>, SearchIntent),
     SpecialSelected(Book, book::Result<book::CellAreas>, go_to::SpecialOptions),
     Replaced(Book, book::Result<SearchEdit>),
@@ -286,6 +287,7 @@ enum SheetEdit {
     Filter(FilterEdit),
     RowVisibility(RowVisibilityEdit),
     Dimension(DimensionEdit),
+    Outline(book::OutlineEdit),
     PrintArea(PrintAreaEdit),
     Names(DefinedNameEdit),
     Watches(book::WatchEdit),
@@ -317,6 +319,7 @@ impl SheetEdit {
         match self {
             Self::Rows(edit) => edit.swap(book),
             Self::Dimension(edit) => edit.swap(book),
+            Self::Outline(edit) => edit.swap(book),
             Self::PrintArea(edit) => edit.swap(book),
             Self::Names(edit) => {
                 edit.swap(book);
@@ -2020,6 +2023,20 @@ impl App {
                     }
                 }
             }
+            Finished::OutlineChanged(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(Some(edit)) => {
+                        self.history.record(Some(SheetEdit::Outline(edit)));
+                        self.refresh_row_visibility(None);
+                        self.select_visible_column();
+                        self.status =
+                            "Estrutura de tópicos atualizada · Ctrl+Z para desfazer".into();
+                    }
+                    Ok(None) => self.status = "Estrutura de tópicos sem alterações.".into(),
+                    Err(error) => self.status = error,
+                }
+            }
             Finished::History(model, entry, redo, view, previous_id, result) => {
                 self.model = Some(model);
                 let edit = &entry.edit;
@@ -2039,6 +2056,10 @@ impl App {
                             self.finish_tab_change(previous_id);
                         } else if matches!(edit, SheetEdit::Totals(_)) {
                             self.sync_hidden_rows();
+                        } else if matches!(edit, SheetEdit::Outline(edit) if edit.sheet() == self.sheet)
+                        {
+                            self.refresh_row_visibility(None);
+                            self.select_visible_column();
                         } else if matches!(edit, SheetEdit::RowVisibility(edit) if edit.sheet() == self.sheet)
                         {
                             self.refresh_row_visibility(None);
@@ -2691,14 +2712,13 @@ impl App {
     fn select_visible_column(&mut self) {
         let Some(book) = &self.model else { return };
         let (row, column) = self.active;
-        if book.is_column_hidden(self.sheet, column).unwrap_or(false)
-            && let Some((first, last)) = book.columns_to_reveal(self.sheet, column, column)
+        let visible = |column| !book.is_column_hidden(self.sheet, column).unwrap_or(false);
+        if !visible(column)
+            && let Some(neighbor) = (column + 1..=16_384)
+                .chain((1..column).rev())
+                .find(|&col| visible(col))
         {
-            let neighbor = if last < 16_384 {
-                last + 1
-            } else {
-                (first - 1).max(1)
-            };
+            self.first_col = self.first_col.min(neighbor);
             self.select_cell((row, neighbor), false);
             self.reveal_cell(self.active);
         }
@@ -2722,6 +2742,33 @@ impl App {
             .get(hidden)
             .is_some_and(|&row| row <= last)
             .then_some((first, last))
+    }
+
+    fn change_outline(
+        &mut self,
+        ctx: &egui::Context,
+        axis: book::OutlineAxis,
+        action: book::OutlineAction,
+    ) {
+        if matches!(
+            action,
+            book::OutlineAction::Group(..) | book::OutlineAction::Ungroup(..)
+        ) && !self.require_single_area()
+        {
+            return;
+        }
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        let sheet = self.sheet;
+        self.start(
+            ctx.clone(),
+            "Atualizando estrutura de tópicos…",
+            move || {
+                let result = model.edit_outline(sheet, axis, action);
+                Finished::OutlineChanged(model, result)
+            },
+        );
     }
 
     fn edit_row_visibility(&mut self, ctx: &egui::Context, first: i32, last: i32, hidden: bool) {
@@ -2753,7 +2800,7 @@ impl App {
             *visible = self.model.as_ref().unwrap().visible_filter_rows(filter);
         }
         self.scroll = Some(self.row_heights.top(self.row_index(top), ROW));
-        if self.hidden_rows.binary_search(&self.active.0).is_ok() {
+        if self.hidden_rows.binary_search(&self.active.0).is_ok() && self.visible_row_count() != 0 {
             let index = self
                 .row_index(self.active.0)
                 .min(self.visible_row_count() - 1);
@@ -6207,6 +6254,18 @@ impl App {
                     .filter(|row| row.hidden && (1..=1_048_576).contains(&row.r))
                     .map(|row| row.r),
             );
+            if !sheet.outline.rows.hidden_spans().is_empty() {
+                self.hidden_rows
+                    .retain(|&row| !sheet.outline.rows.hides(row));
+                self.hidden_rows.extend(
+                    sheet
+                        .outline
+                        .rows
+                        .hidden_spans()
+                        .iter()
+                        .flat_map(|&(first, last)| first..=last),
+                );
+            }
             self.hidden_rows.sort_unstable();
             self.hidden_rows.dedup();
             self.row_styles.extend(
@@ -7301,6 +7360,7 @@ impl App {
                 let capture = busy_view::Capture::begin(ui);
                 let mut clicked = None;
                 let mut table_filter = None;
+                let mut outline_command = None;
                 let mut copy_visible_from_menu = None;
                 let mut delete_from_menu = None;
                 let mut check_error_from_menu = None;
@@ -7343,7 +7403,17 @@ impl App {
                 let column_scale = grid_style::formula_column_scale(show_formulas);
                 let headings = model.sheet_headings(self.sheet);
                 let header_size = grid_heading_size(zoom, headings);
-                let row_header_width = header_size.x;
+                let row_outline = workspace_ui::OutlineGutter::new(
+                    &worksheet.outline,
+                    book::OutlineAxis::Rows,
+                    headings,
+                );
+                let column_outline = workspace_ui::OutlineGutter::new(
+                    &worksheet.outline,
+                    book::OutlineAxis::Columns,
+                    headings,
+                );
+                let row_header_width = header_size.x + row_outline.size();
                 let (frozen_rows, frozen_columns) = self.frozen_panes();
                 let grid_origin = ui.cursor().min;
                 let available_width = (ui.available_width() - row_header_width - 10.).max(30.);
@@ -7399,6 +7469,22 @@ impl App {
                 let mut column_bounds = Vec::with_capacity(columns.len());
                 if headings {
                     let column_header_height = header_size.y;
+                    if column_outline.size() > 0. {
+                        ui.horizontal(|ui| {
+                            let (corner, _) = ui.allocate_exact_size(
+                                Vec2::new(row_header_width, column_outline.size()),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(corner, 0., HEADER);
+                            for &(col, width, _) in &columns {
+                                if let Some(group) =
+                                    column_outline.show(ui, col, width, editable && !editing)
+                                {
+                                    outline_command = Some((book::OutlineAxis::Columns, group));
+                                }
+                            }
+                        });
+                    }
                     ui.horizontal(|ui| {
                         draw_header(
                             ui,
@@ -7524,9 +7610,15 @@ impl App {
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             if headings {
+                                if row_outline.size() > 0.
+                                    && let Some(group) =
+                                        row_outline.show(ui, row, height, editable && !editing)
+                                {
+                                    outline_command = Some((book::OutlineAxis::Rows, group));
+                                }
                                 let row_header = draw_header(
                                     ui,
-                                    row_header_width,
+                                    header_size.x,
                                     height,
                                     &row.to_string(),
                                     self.selection_areas.as_ref().map_or_else(
@@ -7977,7 +8069,8 @@ impl App {
                 }
                 if draw_audit {
                     let clip = egui::Rect::from_min_max(
-                        grid_origin + Vec2::new(row_header_width, header_size.y),
+                        grid_origin
+                            + Vec2::new(row_header_width, header_size.y + column_outline.size()),
                         body.inner_rect.right_bottom(),
                     );
                     self.formula_audit
@@ -8093,6 +8186,8 @@ impl App {
                         };
                         self.finish_cell_editor(ctx, EditorCommand::Commit(after));
                     }
+                } else if let Some((axis, group)) = outline_command {
+                    self.change_outline(ctx, axis, book::OutlineAction::Toggle(group));
                 } else if validation_arrow_clicked {
                     if self.validation_choices.take().is_none() {
                         self.open_validation_choices();

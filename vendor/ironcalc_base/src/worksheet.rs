@@ -591,6 +591,9 @@ impl Worksheet {
         if !is_valid_column_number(column) {
             return Err(format!("Column number '{column}' is not valid."));
         }
+        if self.outline.columns.hides(column) {
+            return Ok(true);
+        }
 
         let cols = &self.cols;
         for col in cols {
@@ -607,6 +610,9 @@ impl Worksheet {
     pub fn is_row_hidden(&self, row: i32) -> Result<bool, String> {
         if !is_valid_row(row) {
             return Err(format!("Row number '{row}' is not valid."));
+        }
+        if self.outline.rows.hides(row) {
+            return Ok(true);
         }
         let rows = &self.rows;
         for r in rows {

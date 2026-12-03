@@ -109,6 +109,11 @@ impl<'a> Layout<'a> {
         let mut hidden_columns = vec![false; (range.right - range.left + 1) as usize];
         let mut hidden_rows = vec![false; (range.bottom - range.top + 1) as usize];
         if options.visible_only {
+            sheet.outline.rows.mark_hidden(range.top, &mut hidden_rows);
+            sheet
+                .outline
+                .columns
+                .mark_hidden(range.left, &mut hidden_columns);
             for column in sheet.cols.iter().filter(|column| column.hidden) {
                 let first = column.min.max(range.left);
                 let last = column.max.min(range.right);

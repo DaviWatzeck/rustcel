@@ -21,6 +21,7 @@ use std::{
 struct ParsedRows {
     cells: SheetData,
     rows: Vec<Row>,
+    outline_rows: Vec<(i32, i32, u8, bool)>,
     formulas: Vec<String>,
     ids: SharedFormulaIds,
     cache_complete: bool,
@@ -78,6 +79,7 @@ fn through_rows(
     Ok(ParsedRows {
         cells: state.sheet_data,
         rows: state.rows,
+        outline_rows: state.outline_rows,
         formulas: state.shared_formulas,
         ids: state.index_map,
         cache_complete: state.formula_cache_complete,
@@ -385,6 +387,7 @@ fn finish_sheet(
             return None;
         }
         combined.rows.append(&mut part.rows);
+        combined.outline_rows.append(&mut part.outline_rows);
         combined.cache_complete &= part.cache_complete;
     }
     Some((
@@ -392,6 +395,7 @@ fn finish_sheet(
             worksheet,
             sheet_data: combined.cells,
             rows: combined.rows,
+            outline_rows: combined.outline_rows,
             shared_formulas,
             formula_cache_complete: combined.cache_complete,
         },

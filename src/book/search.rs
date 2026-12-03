@@ -330,9 +330,11 @@ impl Book {
             let mut candidate = |row, column, cell: &Cell| {
                 if hidden.contains(&row)
                     || (look_in == SearchIn::Values
-                        && hidden_columns
-                            .iter()
-                            .any(|columns| columns.contains(&column)))
+                        && (worksheet.outline.rows.hides(row)
+                            || worksheet.outline.columns.hides(column)
+                            || hidden_columns
+                                .iter()
+                                .any(|columns| columns.contains(&column))))
                     || matches!(cell, Cell::EmptyCell { .. })
                 {
                     return Ok(());

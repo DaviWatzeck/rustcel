@@ -542,6 +542,13 @@ impl Book {
                     .fill(!column.hidden);
             }
         }
+        for &(first, last) in worksheet.outline.columns.hidden_spans() {
+            let first = first.max(area.left);
+            let last = last.min(area.right);
+            if first <= last {
+                shown[(first - area.left) as usize..=(last - area.left) as usize].fill(false);
+            }
+        }
         let mut start = area.left;
         let columns: Vec<_> = shown
             .chunk_by(|left, right| left == right)
@@ -557,6 +564,14 @@ impl Book {
             .filter(|row| row.hidden && (area.top..=area.bottom).contains(&row.r))
             .map(|row| row.r)
             .collect();
+        hidden.extend(
+            worksheet
+                .outline
+                .rows
+                .hidden_spans()
+                .iter()
+                .flat_map(|&(first, last)| first.max(area.top)..=last.min(area.bottom)),
+        );
         hidden.sort_unstable();
         hidden.dedup();
 

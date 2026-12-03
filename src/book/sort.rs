@@ -646,6 +646,15 @@ fn plan_sort(book: &Book, target: SortTarget, levels: &[SortLevel]) -> Result<So
     }
     let sheet = book.workbook.worksheet(target.sheet)?;
     if sheet
+        .outline
+        .rows
+        .groups()
+        .iter()
+        .any(|group| group.first <= data.bottom && group.last >= data.top)
+    {
+        return Err("Desagrupe as linhas da seleção antes de classificar esses dados.".into());
+    }
+    if sheet
         .comments
         .iter()
         .any(|comment| address(&comment.cell_ref).is_some_and(|(row, col)| data.contains(row, col)))

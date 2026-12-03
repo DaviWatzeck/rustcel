@@ -2079,8 +2079,45 @@ fn sort_snapshot(book: &book::Book) -> SheetData {
     snapshot
 }
 
+fn replay_outline() -> book::Result<()> {
+    use book::{OutlineAction as Action, OutlineAxis as Axis};
+    let mut sheet = book::blank();
+    sheet.paste_text(0, (1, 1), "10\n20\n30\n40")?;
+    sheet.update_cell_with_formula(0, 1, 5, "=SUBTOTAL(109;A1:A4)".into())?;
+    sheet.evaluate();
+    sheet.edit_outline(0, Axis::Rows, Action::Group(2, 4))?;
+    sheet.edit_outline(0, Axis::Rows, Action::Group(2, 3))?;
+    sheet.edit_outline(0, Axis::Rows, Action::ShowLevel(2))?;
+    sheet.edit_outline(0, Axis::Columns, Action::Group(2, 3))?;
+    sheet.edit_outline(0, Axis::Columns, Action::ShowLevel(1))?;
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = directory.path().join("outline.xlsx");
+    book::save(&sheet, &path)?;
+    let (mut reopened, limitations) = book::open(&path)?;
+    let outline = &reopened.workbook.worksheets[0].outline;
+    let collapsed_total = reopened.get_formatted_cell_value(0, 1, 5)?;
+    let hidden_column = outline.columns.hides(2);
+    let level = outline.rows.max_depth();
+    let group = outline.rows.groups()[1];
+    reopened.edit_outline(0, Axis::Rows, Action::Toggle(group))?;
+    println!(
+        "{}",
+        json!({
+            "collapsed_total": collapsed_total,
+            "expanded_total": reopened.get_formatted_cell_value(0, 1, 5)?,
+            "hidden_column": hidden_column,
+            "limitations": limitations,
+            "nested_depth": level
+        })
+    );
+    Ok(())
+}
+
 fn run() -> book::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "outline") {
+        return replay_outline();
+    }
     if args.first().is_some_and(|arg| arg == "deadline-scenario") {
         return run_deadline_scenario(&args[1..]);
     }

@@ -119,6 +119,12 @@ Em **Página Inicial → Formatação Condicional → Valores Duplicados…**, e
 
 Em **Gerenciar regras…**, edite o intervalo, o critério e a prioridade das regras. Use **Ctrl+Z** para desfazer mudanças. As regras são salvas no XLSX.
 
+## Estrutura de tópicos
+
+Selecione um intervalo e, na guia **Dados**, abra o menu **Estrutura de Tópicos** ou **Agrupar**, conforme a largura da janela. Escolha **Agrupar linhas** ou **Agrupar colunas**. Os botões **−** e **+** junto aos cabeçalhos recolhem e expandem os grupos. Em **Níveis de linhas** ou **Níveis de colunas**, escolha quanto detalhe mostrar ou limpe a estrutura daquele eixo. O RUSTCEL grava os níveis e os botões de resumo no XLSX e permite desfazer alterações com **Ctrl+Z**.
+
+Para classificar um intervalo com linhas agrupadas, desagrupe essas linhas primeiro.
+
 ## Classificar por cor ou ícone
 
 Em **Dados → Classificar**, escolha uma coluna e classifique por valor, cor da célula, cor da fonte ou ícone. Para cor e ícone, escolha o destaque e indique se os registros devem ficar no topo ou no final. Use **Adicionar nível** para combinar critérios, inclusive cores diferentes da mesma coluna. Os níveis mais altos têm prioridade.

@@ -14,6 +14,7 @@ use super::xml::XmlNode;
 #[cfg(test)]
 use ironcalc_base::expressions::utils::column_to_number;
 use ironcalc_base::{
+    outline::{AxisOutline, WorksheetOutline},
     expressions::{
         parser::{stringify::to_rc_format, DefinedNameS},
         token::{get_error_by_english_name, Error},
@@ -260,6 +261,38 @@ fn load_columns(ws: &XmlNode, default_width: f64) -> Result<Vec<Col>, XlsxError>
         }
     }
     Ok(cols)
+}
+
+fn load_outline(ws: &XmlNode, rows: &[(i32, i32, u8, bool)]) -> WorksheetOutline {
+    let property = ws.children().find(|node| node.has_tag_name("sheetPr"))
+        .and_then(|node| node.children().find(|node| node.has_tag_name("outlinePr")));
+    let view = ws.children().find(|node| node.has_tag_name("sheetViews"))
+        .and_then(|node| node.children().find(|node| node.has_tag_name("sheetView")));
+    let is_false = |attribute| matches!(attribute, Some("0" | "false"));
+    let summary_below = !is_false(property.and_then(|node| node.attribute("summaryBelow")));
+    let summary_right = !is_false(property.and_then(|node| node.attribute("summaryRight")));
+    let show_symbols = !is_false(property.and_then(|node| node.attribute("showOutlineSymbols")))
+        && !is_false(view.and_then(|node| node.attribute("showOutlineSymbols")));
+    let apply_styles = property.is_some_and(|node| get_bool_false(node, "applyStyles"));
+    let columns = ws.children().filter(|node| node.has_tag_name("cols"))
+        .flat_map(|node| node.children())
+        .filter_map(|node| {
+            let level = node.attribute("outlineLevel").and_then(|value| value.parse().ok()).unwrap_or(0);
+            let collapsed = get_bool_false(node, "collapsed");
+            if level == 0 && !collapsed {
+                return None;
+            }
+            Some((node.attribute("min")?.parse().ok()?, node.attribute("max")?.parse().ok()?, level, collapsed))
+        })
+        .collect::<Vec<_>>();
+    WorksheetOutline {
+        rows: AxisOutline::from_native(rows, summary_below, 1_048_576),
+        columns: AxisOutline::from_native(&columns, summary_right, 16_384),
+        summary_below,
+        summary_right,
+        show_symbols,
+        apply_styles,
+    }
 }
 
 /// Sheet default column width in Excel character units, from
@@ -996,7 +1029,8 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
     let SheetDataXml {
         worksheet,
         mut sheet_data,
-        rows,
+        mut rows,
+        outline_rows,
         shared_formulas,
         formula_cache_complete,
     } = data;
@@ -1005,9 +1039,22 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
     let dimension = load_dimension(ws);
 
     let sheet_view = get_sheet_view(ws);
+    let outline = load_outline(ws, &outline_rows);
+    for row in &mut rows {
+        if outline.rows.hides(row.r) {
+            row.hidden = false;
+        }
+    }
 
     let default_column_width = get_default_column_width(ws);
-    let cols = load_columns(ws, default_column_width)?;
+    let mut cols = load_columns(ws, default_column_width)?;
+    for col in &mut cols {
+        if outline.columns.hides(col.min)
+            && outline.columns.hidden_spans().iter().any(|&(left, right)| left <= col.min && col.max <= right)
+        {
+            col.hidden = false;
+        }
+    }
     let color = load_sheet_color(ws, theme)?;
 
     let merged_cells = load_merge_cells(ws)?;
@@ -1039,6 +1086,7 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
     Ok((
         Worksheet {
             dimension,
+            outline,
             cols,
             rows,
             shared_formulas,

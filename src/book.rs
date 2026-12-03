@@ -49,6 +49,7 @@ mod formula_audit;
 mod formula_errors;
 mod names;
 mod navigation;
+mod outline;
 mod search;
 mod sheet_columns;
 mod sheet_rows;
@@ -89,6 +90,7 @@ pub use names::{
 pub use navigation::{
     CellAreas, CellKinds, CellScope, DifferenceAxis, SpecialCriteria, SpecialSelection,
 };
+pub use outline::{OutlineAction, OutlineAxis, OutlineEdit};
 pub use search::{SearchAddress, SearchEdit, SearchIn, SearchOrder, SearchQuery, SearchScope};
 pub use sheet_columns::{ColumnEdit, column_edit};
 pub use sheet_rows::{insertion, selected_row_deletion};
@@ -335,6 +337,7 @@ struct CellRangeEdit {
     validations: Vec<(u32, DataValidations)>,
     links: Option<HashMap<(i32, i32), Link>>,
     merges: Option<Vec<MergedCell>>,
+    outline: Option<ironcalc::base::outline::WorksheetOutline>,
     scenarios: Option<ScenarioSet>,
     watches: Option<WatchCells>,
     ignored_errors: Option<IgnoredErrors>,
@@ -558,6 +561,7 @@ impl Book {
             validations,
             links,
             merges,
+            outline: outline::remap_outline(&worksheet.outline, transform),
             scenarios: self
                 .scenarios
                 .get(&sheet)
@@ -602,6 +606,12 @@ impl Book {
             std::mem::swap(
                 &mut self.workbook.worksheets[sheet as usize].merged_cells,
                 merges,
+            );
+        }
+        if let Some(outline) = &mut edit.outline {
+            std::mem::swap(
+                &mut self.workbook.worksheets[sheet as usize].outline,
+                outline,
             );
         }
         if let Some(scenarios) = &mut edit.scenarios {
@@ -1298,6 +1308,10 @@ impl Book {
             hidden,
         );
         self.recalculate_filter_dependents(sheet);
+        let outline = &self.workbook.worksheets[sheet as usize].outline.rows;
+        if !outline.hidden_spans().is_empty() {
+            visible.retain(|&row| !outline.hides(row));
+        }
         (!rules.is_empty()).then_some((filter, visible))
     }
 
@@ -1496,7 +1510,9 @@ impl Book {
             return Vec::new();
         }
         let mut hidden = vec![false; (filter.last - filter.first + 1) as usize];
-        for row in &self.workbook.worksheets[filter.sheet as usize].rows {
+        let sheet = &self.workbook.worksheets[filter.sheet as usize];
+        sheet.outline.rows.mark_hidden(filter.first, &mut hidden);
+        for row in &sheet.rows {
             if row.hidden
                 && let Some(flag) = hidden.get_mut((row.r - filter.first) as usize)
             {
@@ -2406,29 +2422,28 @@ pub fn open_with_progress(
             })
         }),
     };
+    let mut book = Book {
+        formula_values_current: !model.calculation_pending(),
+        model,
+        calculate_on_save: parts.calculate_on_save.unwrap_or(true),
+        saved_filters: parts.sheets,
+        saved_sorts: parts.sorts,
+        print_layouts: parts.print_layouts,
+        data_validations: parts.data_validations,
+        scenarios: parts.scenarios,
+        watched_cells: parts.watches,
+        ignored_errors: parts.ignored_errors,
+        table_parts: parts.tables,
+        zoom_scales: parts.zoom_scales,
+        sheet_positions: parts.sheet_positions,
+        view_options: parts.view_options,
+        package_metadata: parts.package_metadata,
+        active_tab,
+        tab_strip_view,
+    };
+    book.restore_outline_filter_rows();
     report(100, "Planilha aberta");
-    Ok((
-        Book {
-            formula_values_current: !model.calculation_pending(),
-            model,
-            calculate_on_save: parts.calculate_on_save.unwrap_or(true),
-            saved_filters: parts.sheets,
-            saved_sorts: parts.sorts,
-            print_layouts: parts.print_layouts,
-            data_validations: parts.data_validations,
-            scenarios: parts.scenarios,
-            watched_cells: parts.watches,
-            ignored_errors: parts.ignored_errors,
-            table_parts: parts.tables,
-            zoom_scales: parts.zoom_scales,
-            sheet_positions: parts.sheet_positions,
-            view_options: parts.view_options,
-            package_metadata: parts.package_metadata,
-            active_tab,
-            tab_strip_view,
-        },
-        parts.limitations,
-    ))
+    Ok((book, parts.limitations))
 }
 
 fn complete_dynamic_bounds(
@@ -3119,6 +3134,9 @@ pub fn deletion_with_filter(
     for &row in selected {
         if !(filter.first..=filter.last).contains(&row) {
             return Err("Seleção fora do filtro.".into());
+        }
+        if keep_filter && sheet.outline.rows.hides(row) {
+            return Err("A seleção inclui linhas ocultas.".into());
         }
         removed[row as usize] = true;
         first_deleted = first_deleted.min(row);

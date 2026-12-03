@@ -42,6 +42,7 @@ impl<'a> Model<'a> {
         Worksheet {
             cols: vec![],
             rows: vec![],
+            outline: Default::default(),
             comments: vec![],
             dimension: "A1".to_string(),
             merged_cells: vec![],

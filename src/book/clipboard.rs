@@ -690,8 +690,11 @@ impl Book {
             .filter(|row| row.hidden)
             .map(|row| row.r)
             .collect();
-        let rows = (range.top..=range.bottom)
-            .filter(|row| !hidden.contains(row) && areas.is_none_or(|areas| areas.has_row(*row)));
+        let rows = (range.top..=range.bottom).filter(|row| {
+            !hidden.contains(row)
+                && !worksheet.outline.rows.hides(*row)
+                && areas.is_none_or(|areas| areas.has_row(*row))
+        });
         self.capture_grid(sheet, range, columns, rows, true)
     }
 
@@ -1363,7 +1366,11 @@ impl Book {
             .map(|row| row.r)
             .collect();
         let data = &worksheet.sheet_data;
-        let eligible = |row, column| !hidden.contains(&row) && includes(row, column);
+        let eligible = |row, column| {
+            !hidden.contains(&row)
+                && (!skip_hidden || !worksheet.outline.rows.hides(row))
+                && includes(row, column)
+        };
         let mut targets: Vec<_> = data
             .row_indices()
             .skip_while(|&row| row < range.top)

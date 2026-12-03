@@ -227,6 +227,7 @@ impl MergedCell {
 #[derive(Encode, Decode, Debug, PartialEq, Clone)]
 pub struct Worksheet {
     pub dimension: String,
+    pub outline: crate::outline::WorksheetOutline,
     pub cols: Vec<Col>,
     pub rows: Vec<Row>,
     pub name: String,
