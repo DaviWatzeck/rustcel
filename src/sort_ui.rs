@@ -4,7 +4,7 @@ use super::{
     number_to_column,
 };
 use rustcel::{
-    book::{SortAppearance, SortDirection, SortLevel, SortOrder, SortTarget},
+    book::{SortAppearance, SortDirection, SortLevel, SortOrder, SortOrientation, SortTarget},
     filter::{ColorFilterKind, IconFilter},
 };
 use std::collections::HashMap;
@@ -99,7 +99,12 @@ impl LevelDraft {
         })
     }
 
-    fn show_order(&mut self, ui: &mut egui::Ui, options: Option<&SortAppearance>) {
+    fn show_order(
+        &mut self,
+        ui: &mut egui::Ui,
+        options: Option<&SortAppearance>,
+        horizontal: bool,
+    ) {
         if self.mode == Mode::Value {
             let label = |direction| {
                 if direction == SortDirection::Ascending {
@@ -193,12 +198,17 @@ impl LevelDraft {
                     );
                 });
         }
+        let (first, last) = if horizontal {
+            ("À esquerda", "À direita")
+        } else {
+            ("No topo", "No final")
+        };
         egui::ComboBox::from_id_salt("posicao")
             .width(86.)
-            .selected_text(if self.last { "No final" } else { "No topo" })
+            .selected_text(if self.last { last } else { first })
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.last, false, "No topo");
-                ui.selectable_value(&mut self.last, true, "No final");
+                ui.selectable_value(&mut self.last, false, first);
+                ui.selectable_value(&mut self.last, true, last);
             });
     }
 }
@@ -216,11 +226,12 @@ fn color_label(kind: ColorFilterKind, rgb: Option<u32>) -> String {
     )
 }
 
-pub(super) type AppearanceKey = (i32, bool);
+pub(super) type AppearanceKey = (i32, bool, SortOrientation);
 
 pub(super) struct SortDialog {
     pub target: SortTarget,
     columns: Vec<(i32, String)>,
+    active: (i32, i32),
     rows: Vec<LevelDraft>,
     selected: usize,
     appearance: HashMap<AppearanceKey, SortAppearance>,
@@ -234,18 +245,26 @@ pub(super) enum Action {
 
 impl SortDialog {
     pub fn new(
-        target: SortTarget,
+        mut target: SortTarget,
         columns: Vec<(i32, String)>,
-        column: i32,
+        active: (i32, i32),
         saved: Option<Vec<SortLevel>>,
     ) -> Self {
+        if target.area.top == target.area.bottom && target.allows_horizontal() {
+            target.orientation = SortOrientation::Columns;
+        }
+        let key = match target.orientation {
+            SortOrientation::Rows => active.1.clamp(target.area.left, target.area.right),
+            SortOrientation::Columns => active.0.clamp(target.area.top, target.area.bottom),
+        };
         let rows = saved.map_or_else(
-            || vec![LevelDraft::new(column)],
+            || vec![LevelDraft::new(key)],
             |levels| levels.into_iter().map(LevelDraft::saved).collect(),
         );
         Self {
             target,
             columns,
+            active,
             rows,
             selected: 0,
             appearance: HashMap::new(),
@@ -267,33 +286,73 @@ impl SortDialog {
                 "Classificar {left}{}:{right}{}",
                 area.top, area.bottom
             ));
-            if self.target.grouped_rows {
-                ui.label("Os resumos definem a ordem. As linhas de detalhe acompanham o grupo.");
+            let previous = self.target.orientation;
+            if self.target.allows_horizontal() {
+                ui.horizontal(|ui| {
+                    ui.label("Orientação");
+                    egui::ComboBox::from_id_salt("orientacao")
+                        .selected_text(if self.target.orientation == SortOrientation::Columns {
+                            "Da esquerda para a direita"
+                        } else {
+                            "De cima para baixo"
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.target.orientation,
+                                SortOrientation::Rows,
+                                "De cima para baixo",
+                            );
+                            ui.selectable_value(
+                                &mut self.target.orientation,
+                                SortOrientation::Columns,
+                                "Da esquerda para a direita",
+                            );
+                        });
+                });
             }
-            if ui
-                .add_enabled(
-                    !self.target.fixed_header,
-                    egui::Checkbox::new(
-                        &mut self.target.has_header,
-                        "A primeira linha é o cabeçalho",
-                    ),
-                )
-                .changed()
+            let horizontal = self.target.orientation == SortOrientation::Columns;
+            if previous != self.target.orientation {
+                let key = if horizontal {
+                    self.active.0.clamp(area.top, area.bottom)
+                } else {
+                    self.active.1.clamp(area.left, area.right)
+                };
+                self.rows = vec![LevelDraft::new(key)];
+                self.selected = 0;
+            }
+            if (horizontal && self.target.grouped_columns)
+                || (!horizontal && self.target.grouped_rows)
+            {
+                ui.label("Os resumos definem a ordem. Os detalhes acompanham o grupo.");
+            }
+            if !horizontal
+                && ui
+                    .add_enabled(
+                        !self.target.fixed_header,
+                        egui::Checkbox::new(
+                            &mut self.target.has_header,
+                            "A primeira linha é o cabeçalho",
+                        ),
+                    )
+                    .changed()
             {
                 for row in &mut self.rows {
                     row.rgb = None;
                     row.icon = None;
                 }
             }
-            let has_header = self.target.has_header || self.target.fixed_header;
+            let has_header = !horizontal && (self.target.has_header || self.target.fixed_header);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Adicionar nível").clicked() {
                     let current = self.rows[self.selected].column;
-                    let next = self
-                        .columns
-                        .iter()
-                        .find(|(col, _)| !self.rows.iter().any(|row| row.column == *col))
-                        .map_or(current, |(col, _)| *col);
+                    let mut keys = if horizontal {
+                        area.top..=area.bottom
+                    } else {
+                        area.left..=area.right
+                    };
+                    let next = keys
+                        .find(|key| !self.rows.iter().any(|row| row.column == *key))
+                        .unwrap_or(current);
                     self.rows.insert(self.selected + 1, LevelDraft::new(next));
                     self.selected += 1;
                 }
@@ -349,28 +408,51 @@ impl SortDialog {
                                     self.selected = index;
                                 }
                                 let previous = (level.column, level.mode);
-                                let title = self
-                                    .columns
-                                    .iter()
-                                    .find(|(column, _)| *column == level.column)
-                                    .map_or_else(String::new, |(column, name)| {
-                                        if has_header || name.is_empty() {
-                                            name.clone()
-                                        } else {
-                                            number_to_column(*column).unwrap()
-                                        }
-                                    });
+                                let title = if horizontal {
+                                    format!("Linha {}", level.column)
+                                } else {
+                                    self.columns
+                                        .iter()
+                                        .find(|(column, _)| *column == level.column)
+                                        .map_or_else(String::new, |(column, name)| {
+                                            if has_header || name.is_empty() {
+                                                name.clone()
+                                            } else {
+                                                number_to_column(*column).unwrap()
+                                            }
+                                        })
+                                };
                                 egui::ComboBox::from_id_salt("coluna")
                                     .selected_text(title)
                                     .width(132.)
                                     .show_ui(ui, |ui| {
-                                        for (column, name) in &self.columns {
-                                            let label = if has_header {
-                                                name.clone()
-                                            } else {
-                                                number_to_column(*column).unwrap()
-                                            };
-                                            ui.selectable_value(&mut level.column, *column, label);
+                                        if horizontal {
+                                            let row_count = (area.bottom - area.top + 1) as usize;
+                                            egui::ScrollArea::vertical()
+                                                .max_height(250.)
+                                                .show_rows(ui, 20., row_count, |ui, indices| {
+                                                    for index in indices {
+                                                        let row = area.top + index as i32;
+                                                        ui.selectable_value(
+                                                            &mut level.column,
+                                                            row,
+                                                            format!("Linha {row}"),
+                                                        );
+                                                    }
+                                                });
+                                        } else {
+                                            for (column, name) in &self.columns {
+                                                let label = if has_header {
+                                                    name.clone()
+                                                } else {
+                                                    number_to_column(*column).unwrap()
+                                                };
+                                                ui.selectable_value(
+                                                    &mut level.column,
+                                                    *column,
+                                                    label,
+                                                );
+                                            }
                                         }
                                     });
                                 egui::ComboBox::from_id_salt("tipo")
@@ -392,9 +474,9 @@ impl SortDialog {
                                     level.icon = None;
                                     self.selected = index;
                                 }
-                                let key = (level.column, has_header);
+                                let key = (level.column, has_header, self.target.orientation);
                                 let options = self.appearance.get(&key);
-                                level.show_order(ui, options);
+                                level.show_order(ui, options, horizontal);
                                 if level.mode != Mode::Value
                                     && options.is_none()
                                     && action.is_none()
@@ -414,7 +496,9 @@ impl SortDialog {
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
-                        levels.is_some() && action.is_none(),
+                        levels.is_some()
+                            && action.is_none()
+                            && (horizontal || self.target.data_area().top < area.bottom),
                         egui::Button::new("Classificar"),
                     )
                     .clicked()

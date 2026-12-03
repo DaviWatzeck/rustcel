@@ -1,5 +1,8 @@
 use crate::{
-    book::{DEFAULT_ZOOM, GridRange, MAX_ZOOM, MIN_ZOOM, SortDirection, SortLevel, SortOrder},
+    book::{
+        DEFAULT_ZOOM, GridRange, MAX_ZOOM, MIN_ZOOM, SortDirection, SortLevel, SortOrder,
+        SortOrientation,
+    },
     filter::{
         Bound, ColorFilterKind, Criterion, DateGroup, DynamicBounds, DynamicFilter,
         FilterCondition, FilterCriteria, FilterSelection, IconFilter, RankFilter, Relation,
@@ -566,17 +569,28 @@ fn sort_order(tag: &BytesStart<'_>) -> Result<StoredSortOrder> {
 impl SavedSort {
     pub fn for_levels(
         data: GridRange,
+        orientation: SortOrientation,
         levels: &[SortLevel],
         mut color_id: impl FnMut(ColorFilterKind, Option<u32>) -> Result<u32>,
     ) -> Result<Self> {
         let left = number_to_column(data.left).unwrap();
         let right = number_to_column(data.right).unwrap();
         let GridRange { top, bottom, .. } = data;
-        let mut xml = format!(r#"<sortState ref="{left}{top}:{right}{bottom}">"#);
+        let axis = if orientation == SortOrientation::Columns {
+            r#" columnSort="1""#
+        } else {
+            ""
+        };
+        let mut xml = format!(r#"<sortState ref="{left}{top}:{right}{bottom}"{axis}>"#);
         for level in levels {
-            let col = number_to_column(level.column).unwrap();
-            write!(xml, r#"<sortCondition ref="{col}{top}:{col}{bottom}""#)
-                .map_err(|e| e.to_string())?;
+            let reference = if orientation == SortOrientation::Columns {
+                let row = level.column;
+                format!("{left}{row}:{right}{row}")
+            } else {
+                let col = number_to_column(level.column).unwrap();
+                format!("{col}{top}:{col}{bottom}")
+            };
+            write!(xml, r#"<sortCondition ref="{reference}""#).map_err(|e| e.to_string())?;
             let last = match level.order {
                 SortOrder::Value(direction) => direction == SortDirection::Descending,
                 SortOrder::Color { kind, rgb, last } => {
@@ -607,7 +621,14 @@ impl SavedSort {
         Ok(Self(xml))
     }
 
-    fn decode(&self) -> Option<(GridRange, bool, Vec<(i32, StoredSortOrder)>)> {
+    fn decode(
+        &self,
+    ) -> Option<(
+        GridRange,
+        SortOrientation,
+        bool,
+        Vec<(i32, StoredSortOrder)>,
+    )> {
         let range = |tag: &BytesStart<'_>| -> Option<GridRange> {
             let reference = attr(tag, "ref").ok()??;
             let (start, end) = reference
@@ -617,25 +638,38 @@ impl SavedSort {
         };
         let mut xml = Reader::from_str(&self.0);
         let mut area = None;
-        let mut ordinary_rows = true;
+        let mut orientation = SortOrientation::Rows;
+        let mut supported = true;
         let mut fields = Vec::new();
         loop {
             match xml.read_event().ok()? {
                 Event::Start(tag) if tag.local_name().as_ref() == "sortState" => {
                     area = range(&tag);
-                    ordinary_rows = ["columnSort", "caseSensitive"].into_iter().all(|name| {
-                        matches!(
-                            attr(&tag, name).ok().flatten().as_deref(),
-                            None | Some("0" | "false")
-                        )
-                    });
+                    orientation = match attr(&tag, "columnSort").ok()?.as_deref() {
+                        Some("1" | "true") => SortOrientation::Columns,
+                        None | Some("0" | "false") => SortOrientation::Rows,
+                        _ => return None,
+                    };
+                    supported = matches!(
+                        attr(&tag, "caseSensitive").ok()?.as_deref(),
+                        None | Some("0" | "false")
+                    );
                 }
                 Event::Empty(tag) if tag.local_name().as_ref() == "sortCondition" => {
                     let field = range(&tag)?;
-                    ordinary_rows &= field.left == field.right;
-                    fields.push((field.left, sort_order(&tag).ok()?));
+                    let position = match orientation {
+                        SortOrientation::Rows => {
+                            supported &= field.left == field.right;
+                            field.left
+                        }
+                        SortOrientation::Columns => {
+                            supported &= field.top == field.bottom;
+                            field.top
+                        }
+                    };
+                    fields.push((position, sort_order(&tag).ok()?));
                 }
-                Event::Eof => return Some((area?, ordinary_rows, fields)),
+                Event::Eof => return Some((area?, orientation, supported, fields)),
                 _ => {}
             }
         }
@@ -644,9 +678,9 @@ impl SavedSort {
     pub(crate) fn levels(
         &self,
         mut color: impl FnMut(ColorFilterKind, u32) -> Option<Option<u32>>,
-    ) -> Option<(GridRange, Vec<SortLevel>)> {
-        let (data, ordinary_rows, fields) = self.decode()?;
-        if !ordinary_rows || fields.is_empty() {
+    ) -> Option<(GridRange, SortOrientation, Vec<SortLevel>)> {
+        let (data, orientation, supported, fields) = self.decode()?;
+        if !supported || fields.is_empty() {
             return None;
         }
         let levels = fields
@@ -664,11 +698,11 @@ impl SavedSort {
                 Some(SortLevel { column, order })
             })
             .collect::<Option<Vec<_>>>()?;
-        Some((data, levels))
+        Some((data, orientation, levels))
     }
 
     fn color_formats(&self) -> impl Iterator<Item = (ColorFilterKind, u32)> {
-        self.decode().into_iter().flat_map(|(_, _, fields)| {
+        self.decode().into_iter().flat_map(|(_, _, _, fields)| {
             fields.into_iter().filter_map(|(_, order)| match order {
                 StoredSortOrder::Color(kind, id, _) => Some((kind, id)),
                 _ => None,

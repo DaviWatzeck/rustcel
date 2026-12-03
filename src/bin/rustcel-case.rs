@@ -2271,6 +2271,49 @@ fn measure_outline_sort() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_horizontal_sort() -> book::Result<()> {
+    use book::{SortDirection, SortLevel, SortOrder, SortOrientation};
+    let mut sheet = book::blank();
+    sheet.paste_text(0, (1, 1), "Mês\t3\t99\t1\t2\nTotal\t30\t999\t10\t20")?;
+    sheet.edit_columns_hidden(0, 3, 3, true)?;
+    let area = GridRange::between((1, 2), (2, 5));
+    let mut target = sheet.sort_target(0, area, (1, 2))?;
+    target.orientation = SortOrientation::Columns;
+    let mut edit = sheet.plan_sort_levels(
+        target,
+        &[SortLevel {
+            column: 1,
+            order: SortOrder::Value(SortDirection::Ascending),
+        }],
+    )?;
+    let values = |book: &book::Book| {
+        (1..=5)
+            .map(|col| book.get_formatted_cell_value(0, 2, col))
+            .collect::<book::Result<Vec<_>>>()
+    };
+    edit.swap(&mut sheet)?;
+    edit.swap(&mut sheet)?;
+    let undone = values(&sheet)?;
+    edit.swap(&mut sheet)?;
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = directory.path().join("horizontal.xlsx");
+    book::save(&sheet, &path)?;
+    let (reopened, limitations) = book::open(&path)?;
+    let mut target = reopened.sort_target(0, area, (1, 2))?;
+    let _ = reopened.saved_sort_levels(&mut target);
+    println!(
+        "{}",
+        json!({
+            "hidden_column": reopened.is_column_hidden(0, 3)?,
+            "horizontal": target.orientation == SortOrientation::Columns,
+            "limitations": limitations,
+            "sorted": values(&reopened)?,
+            "undone": undone,
+        })
+    );
+    Ok(())
+}
+
 fn run() -> book::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "outline") {
@@ -2284,6 +2327,9 @@ fn run() -> book::Result<()> {
             return measure_outline_sort();
         }
         return replay_sort_outline();
+    }
+    if args.first().is_some_and(|arg| arg == "sort-horizontal") {
+        return replay_horizontal_sort();
     }
     if args.first().is_some_and(|arg| arg == "deadline-scenario") {
         return run_deadline_scenario(&args[1..]);

@@ -1486,25 +1486,40 @@ impl App {
                 self.model = Some(model);
                 match result {
                     Ok(edit) if edit.changed() => {
-                        let grouped = edit.moves_grouped_rows();
-                        let rows = if grouped {
-                            "linhas classificadas em grupos"
-                        } else {
-                            "linhas visíveis classificadas"
+                        let grouped_rows = edit.moves_grouped_rows();
+                        let grouped_columns = edit.moves_grouped_columns();
+                        let records = match (edit.orientation(), grouped_rows || grouped_columns) {
+                            (book::SortOrientation::Rows, true) => "linhas classificadas em grupos",
+                            (book::SortOrientation::Rows, false) => "linhas visíveis classificadas",
+                            (book::SortOrientation::Columns, true) => {
+                                "colunas classificadas em grupos"
+                            }
+                            (book::SortOrientation::Columns, false) => {
+                                "colunas visíveis classificadas"
+                            }
                         };
                         self.status = format!(
-                            "{} {rows} em {:.0} ms · Ctrl+Z para desfazer",
-                            edit.row_count(),
+                            "{} {records} em {:.0} ms · Ctrl+Z para desfazer",
+                            edit.record_count(),
                             started.elapsed().as_secs_f64() * 1000.
                         );
                         self.history.record(Some(SheetEdit::Sort(edit)));
-                        if grouped {
+                        if grouped_rows {
                             self.refresh_row_visibility(None);
                         } else {
+                            if grouped_columns {
+                                self.select_visible_column();
+                            }
                             self.load_active();
                         }
                     }
-                    Ok(_) => self.status = "A ordem das linhas foi mantida.".into(),
+                    Ok(edit) => {
+                        self.status = if edit.orientation() == book::SortOrientation::Columns {
+                            "A ordem das colunas foi mantida.".into()
+                        } else {
+                            "A ordem das linhas foi mantida.".into()
+                        };
+                    }
                     Err(err) => self.status = err,
                 }
             }
@@ -2069,6 +2084,9 @@ impl App {
                         } else if matches!(edit, SheetEdit::Outline(edit) if edit.sheet() == self.sheet)
                         {
                             self.refresh_row_visibility(None);
+                            self.select_visible_column();
+                        } else if matches!(edit, SheetEdit::Sort(edit) if edit.sheet() == self.sheet && edit.moves_grouped_columns())
+                        {
                             self.select_visible_column();
                         } else if matches!(edit, SheetEdit::RowVisibility(edit) if edit.sheet() == self.sheet)
                             || matches!(edit, SheetEdit::Sort(edit) if edit.sheet() == self.sheet && edit.moves_grouped_rows())
@@ -5093,9 +5111,8 @@ impl App {
                             (column, label)
                         })
                         .collect();
-                    let column = active.1.clamp(target.area.left, target.area.right);
                     let saved = model.saved_sort_levels(&mut target);
-                    SortDialog::new(target, columns, column, saved)
+                    SortDialog::new(target, columns, active, saved)
                 });
             Finished::SortOptions(model, result)
         });
@@ -5114,14 +5131,10 @@ impl App {
             Some(sort_ui::Action::Load(key)) => {
                 let target = dialog.target.clone();
                 let model = self.model.take().unwrap();
-                self.start(
-                    ctx.clone(),
-                    "Lendo cores e ícones da coluna…",
-                    move || {
-                        let appearance = model.sort_appearance(&target, key.0);
-                        Finished::SortAppearance(model, key, appearance)
-                    },
-                );
+                self.start(ctx.clone(), "Lendo cores e ícones…", move || {
+                    let appearance = model.sort_appearance(&target, key.0);
+                    Finished::SortAppearance(model, key, appearance)
+                });
             }
             None => {}
         }
@@ -5132,7 +5145,12 @@ impl App {
             return;
         };
         let started = Instant::now();
-        self.start(ctx.clone(), "Classificando linhas…", move || {
+        let label = if target.orientation == book::SortOrientation::Columns {
+            "Classificando colunas…"
+        } else {
+            "Classificando linhas…"
+        };
+        self.start(ctx.clone(), label, move || {
             let result = model
                 .plan_sort_levels(target, &levels)
                 .and_then(|mut edit| {
@@ -9485,6 +9503,43 @@ mod tests {
         app.history(&ctx, false);
         finish_job(&mut app, &ctx);
         assert_eq!(app.hidden_rows, [2, 3]);
+    }
+
+    #[test]
+    fn sort_dialog_accepts_a_single_row_and_can_restore_it_with_undo() {
+        use book::{SortDirection, SortLevel, SortOrder, SortOrientation};
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.model
+            .as_mut()
+            .unwrap()
+            .paste_text(0, (1, 1), "Março\tJaneiro\tFevereiro")
+            .unwrap();
+        app.open_sort_dialog(&ctx);
+        finish_job(&mut app, &ctx);
+        let dialog = app.sort_dialog.take().unwrap();
+        assert_eq!(dialog.target.orientation, SortOrientation::Columns);
+        app.apply_sort(
+            &ctx,
+            dialog.target,
+            vec![SortLevel {
+                column: 1,
+                order: SortOrder::Value(SortDirection::Ascending),
+            }],
+        );
+        finish_job(&mut app, &ctx);
+        let label = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 1, 1)
+                .unwrap()
+        };
+        assert_eq!(label(&app), "Fevereiro");
+        assert!(app.status.contains("colunas visíveis classificadas"));
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(label(&app), "Março");
     }
 
     #[test]

@@ -95,7 +95,8 @@ pub use search::{SearchAddress, SearchEdit, SearchIn, SearchOrder, SearchQuery, 
 pub use sheet_columns::{ColumnEdit, column_edit};
 pub use sheet_rows::{insertion, selected_row_deletion};
 pub use sort::{
-    SortAppearance, SortDirection, SortEdit, SortKey, SortLevel, SortOrder, SortTarget, sort_rows,
+    SortAppearance, SortDirection, SortEdit, SortKey, SortLevel, SortOrder, SortOrientation,
+    SortTarget, sort_rows,
 };
 pub use table::{CreateTableEdit, TableOutline};
 pub use tabs::{TabAction, TabEdit};
@@ -4775,6 +4776,7 @@ mod tests {
         let sort_at = |top, bottom| {
             SavedSort::for_levels(
                 GridRange::between((top, 1), (bottom, 2)),
+                SortOrientation::Rows,
                 &[SortLevel {
                     column: 1,
                     order: SortOrder::Value(SortDirection::Ascending),
