@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use super::{
     Book, GridRange, Result, RowEdit, SubtotalChange, SubtotalEdit, SubtotalFunction,
-    SubtotalOptions, Summary, find_summaries, prepare, sheet_rows,
+    SubtotalOptions, Summary, find_summaries, page_boundaries, prepare, sheet_rows,
 };
 use crate::formula_rows::{GridTransform, LAST_COLUMN, SummaryReferences};
 use ironcalc::base::{
@@ -70,7 +70,7 @@ impl Book {
             self.evaluate();
         }
         if removal.matches_layout(self, sheet, &options)? {
-            return removal.change_functions(self, sheet, options.function);
+            return removal.change_functions(self, sheet, options);
         }
         let mut edit = prepare(self, sheet, options, Some(&removal))?;
         edit.swap(self)?;
@@ -83,14 +83,26 @@ impl Book {
         let worksheet = sheet_rows::validate_rows(self, sheet, first, last, false)?;
         let mask = removal.row_mask();
         let outline = removal.retained_outline(&worksheet.outline);
-        let (mut edit, count) =
-            sheet_rows::delete_row_mask(self, sheet, worksheet, &mask, Some(&outline))?;
+        let (mut edit, count) = sheet_rows::delete_row_mask(
+            self,
+            sheet,
+            worksheet,
+            &mask,
+            Some(&outline),
+            removal.page_break_header(),
+        )?;
         edit.swap(self)?;
         Ok((edit, count))
     }
 }
 
 impl Removal {
+    pub(super) fn page_break_header(&self) -> Option<i32> {
+        self.options
+            .page_break_between_groups
+            .then_some(self.options.area.top)
+    }
+
     pub(super) fn row_mask(&self) -> Vec<bool> {
         let mut mask = vec![false; *self.rows.last().unwrap() as usize + 1];
         for &row in &self.rows {
@@ -218,8 +230,23 @@ impl Removal {
         self,
         book: &mut Book,
         sheet: u32,
-        function: SubtotalFunction,
+        options: SubtotalOptions,
     ) -> Result<SubtotalEdit> {
+        let added = options.page_break_between_groups.then(|| {
+            (
+                options.area.top,
+                page_boundaries(
+                    self.groups.iter().map(|(group, _)| *group),
+                    options.summary_below,
+                ),
+            )
+        });
+        let removed = self.page_break_header();
+        let mut breaks = if removed.is_some() || added.is_some() {
+            book.prepare_subtotal_page_breaks(sheet, removed, added, None)?
+        } else {
+            None
+        };
         let worksheet = book.workbook.worksheet(sheet)?;
         let mut changes = Vec::new();
         for (group, cells) in &self.groups {
@@ -241,7 +268,7 @@ impl Removal {
                 };
                 // Codes 101–111 exclude manually hidden rows. Keep that choice from the XLSX.
                 let new_code =
-                    f64::from(function.code()) + if *code >= 100.0 { 100.0 } else { 0.0 };
+                    f64::from(options.function.code()) + if *code >= 100.0 { 100.0 } else { 0.0 };
                 if *code != new_code {
                     *code = new_code;
                     changes.push((row, column, updated));
@@ -249,13 +276,19 @@ impl Removal {
             }
         }
         let formulas = book.write_formula_changes(sheet, changes)?;
+        if let Some(breaks) = &mut breaks {
+            book.swap_page_break_axis(sheet, breaks);
+        }
         if !formulas.is_empty() {
             book.evaluate();
         }
         Ok(SubtotalEdit {
             sheet,
             count: self.groups.len() - 1,
-            change: SubtotalChange::Formulas(formulas),
+            change: SubtotalChange::Formulas {
+                edit: formulas,
+                breaks,
+            },
         })
     }
 }
@@ -365,6 +398,7 @@ fn find_removal(book: &Book, sheet: u32, active: (i32, i32)) -> Result<Option<Re
             subgroup_by,
             function,
             summary_below: after,
+            page_break_between_groups: book.has_subtotal_page_breaks(sheet, heading),
         },
     }))
 }

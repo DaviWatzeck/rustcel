@@ -2501,6 +2501,19 @@ pub(crate) fn write_workbook_with_parts(
                 xml.insert_str(offset, &extension);
             }
         }
+        if let Some(layout) = print_layout {
+            let extension = layout.breaks.rows.render_tracking();
+            if !extension.is_empty() {
+                if let Some(end) = xml.rfind("</extLst>") {
+                    xml.insert_str(end, &extension);
+                } else {
+                    let end = xml
+                        .rfind("</worksheet>")
+                        .ok_or("Planilha sem fechamento.")?;
+                    xml.insert_str(end, &format!("<extLst>{extension}</extLst>"));
+                }
+            }
+        }
         if let Some(sort) = sort {
             xml.insert_str(0, &sort.0);
         }

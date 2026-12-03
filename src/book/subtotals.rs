@@ -3,6 +3,7 @@ use super::{
     sort::current_region,
 };
 use crate::formula_rows::{DeletedRows, GridTransform, LAST_ROW, SummaryReferences};
+use crate::xlsx_filter::PageBreakAxisEdit;
 use ironcalc::base::{
     cell::CellValue,
     expressions::utils::number_to_column,
@@ -84,6 +85,7 @@ pub struct SubtotalOptions {
     pub columns: Vec<i32>,
     pub function: SubtotalFunction,
     pub summary_below: bool,
+    pub page_break_between_groups: bool,
 }
 
 pub(super) struct SummaryRowsEdit {
@@ -139,7 +141,10 @@ pub struct SubtotalEdit {
 
 enum SubtotalChange {
     Rows(Box<SubtotalRowsEdit>),
-    Formulas(BlockEdit),
+    Formulas {
+        edit: BlockEdit,
+        breaks: Option<PageBreakAxisEdit>,
+    },
 }
 
 struct SubtotalRowsEdit {
@@ -161,7 +166,10 @@ impl SubtotalEdit {
     pub fn swap(&mut self, book: &mut Book) -> Result<()> {
         match &mut self.change {
             SubtotalChange::Rows(edit) => edit.swap(book, self.sheet),
-            SubtotalChange::Formulas(edit) => {
+            SubtotalChange::Formulas { edit, breaks } => {
+                if let Some(breaks) = breaks {
+                    book.swap_page_break_axis(self.sheet, breaks);
+                }
                 edit.swap(book);
                 Ok(())
             }
@@ -294,6 +302,7 @@ fn prepare(
         mut columns,
         function,
         summary_below,
+        page_break_between_groups,
     } = options;
     let selected = area.left..=area.right;
     let mut group_columns = vec![group_by];
@@ -474,6 +483,7 @@ fn prepare(
     }
     .unwrap_or_else(|| existing_outline.clone());
     let mut groups = outline.rows.groups().to_vec();
+    let retained = groups.len();
     let mut inserted = Vec::with_capacity(summaries.len());
     let mut result_rows = Vec::with_capacity(summaries.len());
     for (index, summary) in summaries.into_iter().enumerate() {
@@ -499,6 +509,17 @@ fn prepare(
             label_column: summary.label_column,
             label: summary.label,
         });
+    }
+    let removed_breaks = removal.and_then(removal::Removal::page_break_header);
+    if page_break_between_groups || removed_breaks.is_some() {
+        let added = page_break_between_groups.then(|| {
+            (
+                area.top,
+                page_boundaries(groups[retained..].iter().copied(), summary_below),
+            )
+        });
+        ranges.breaks =
+            book.prepare_subtotal_page_breaks(sheet, removed_breaks, added, Some(&transform))?;
     }
     outline.rows = AxisOutline::from_groups(groups);
     outline.summary_below = summary_below;
@@ -561,6 +582,15 @@ fn prepare(
             function,
         })),
     })
+}
+
+fn page_boundaries(groups: impl Iterator<Item = OutlineGroup>, summary_below: bool) -> Vec<i32> {
+    let mut starts: Vec<_> = groups
+        .filter(|group| group.depth == 2)
+        .map(|group| group.first.min(group.summary(summary_below)))
+        .collect();
+    starts.sort_unstable();
+    starts.into_iter().skip(1).collect()
 }
 
 fn find_summaries(
@@ -630,10 +660,182 @@ fn find_summaries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::book::{OutlineAction, OutlineAxis, blank, open, save};
+    use crate::book::{OutlineAction, OutlineAxis, PageBreakAction, blank, insertion, open, save};
+    use crate::formula_rows::LAST_COLUMN;
 
     fn value(book: &Book, row: i32, column: i32) -> CellValue {
         book.get_cell_value_by_index(0, row, column).unwrap()
+    }
+
+    fn row_breaks(book: &Book) -> Vec<i32> {
+        book.page_breaks(0)
+            .0
+            .iter()
+            .map(|entry| entry.before)
+            .collect()
+    }
+
+    #[test]
+    fn group_page_breaks_round_trip_and_removal_keeps_independent_breaks() {
+        let mut book = blank();
+        book.paste_text(
+            0,
+            (1, 1),
+            "Grupo\tTipo\tValor\nA\tX\t10\nA\tY\t20\nB\tP\t30\nB\tQ\t40\nC\tR\t50",
+        )
+        .unwrap();
+        for position in [(6, 3), (12, 1)] {
+            book.edit_page_breaks(
+                0,
+                GridRange::between(position, position),
+                PageBreakAction::Insert,
+            )
+            .unwrap();
+        }
+        book.insert_subtotals(
+            0,
+            SubtotalOptions {
+                area: GridRange::between((1, 1), (6, 3)),
+                group_by: 1,
+                subgroup_by: Some(2),
+                columns: vec![3],
+                function: SubtotalFunction::Sum,
+                summary_below: true,
+                page_break_between_groups: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(row_breaks(&book), [7, 12, 21]);
+        assert_eq!(book.page_breaks(0).1[0].before, 3);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grupos-paginados.xlsx");
+        save(&book, &path).unwrap();
+        let (mut reopened, limitations) = open(&path).unwrap();
+        assert!(limitations.is_empty());
+        assert_eq!(row_breaks(&reopened), [7, 12, 21]);
+        assert!(
+            reopened
+                .existing_subtotals(0, (1, 1))
+                .unwrap()
+                .unwrap()
+                .page_break_between_groups
+        );
+        let mut insert = insertion(&reopened, 0, 1, 1).unwrap();
+        insert.swap(&mut reopened).unwrap();
+        assert_eq!(row_breaks(&reopened), [8, 13, 22]);
+        let (mut remove, count) = reopened.remove_subtotals(0, (2, 1)).unwrap();
+        assert_eq!(count, 9);
+        assert_eq!(row_breaks(&reopened), [7, 13]);
+        assert_eq!(reopened.page_breaks(0).1[0].before, 3);
+        remove.swap(&mut reopened).unwrap();
+        assert_eq!(row_breaks(&reopened), [8, 13, 22]);
+        insert.swap(&mut reopened).unwrap();
+        assert_eq!(row_breaks(&reopened), [7, 12, 21]);
+    }
+
+    #[test]
+    fn replacement_changes_pagination_without_breaking_subtotal_references() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Grupo\tValor\nA\t10\nA\t20\nB\t90")
+            .unwrap();
+        book.insert_subtotals(
+            0,
+            SubtotalOptions {
+                area: GridRange::between((1, 1), (4, 2)),
+                group_by: 1,
+                subgroup_by: None,
+                columns: vec![2],
+                function: SubtotalFunction::Sum,
+                summary_below: true,
+                page_break_between_groups: true,
+            },
+        )
+        .unwrap();
+        book.update_cell_with_formula(0, 1, 4, "=$B$7".into())
+            .unwrap();
+        assert_eq!(row_breaks(&book), [5]);
+        let mut options = book.existing_subtotals(0, (1, 1)).unwrap().unwrap();
+        options.function = SubtotalFunction::Average;
+        options.page_break_between_groups = false;
+        let mut edit = book.replace_subtotals(0, (1, 1), options).unwrap();
+        assert!(row_breaks(&book).is_empty());
+        assert_eq!(value(&book, 1, 4), CellValue::Number(40.));
+        edit.swap(&mut book).unwrap();
+        assert_eq!(row_breaks(&book), [5]);
+        let mut options = book.existing_subtotals(0, (1, 1)).unwrap().unwrap();
+        options.summary_below = false;
+        book.replace_subtotals(0, (1, 1), options).unwrap();
+        assert_eq!(row_breaks(&book), [6]);
+        assert_eq!(
+            book.get_cell_formula(0, 1, 4).unwrap().as_deref(),
+            Some("=$B$2")
+        );
+        let selected = GridRange::between((6, 1), (6, LAST_COLUMN));
+        book.edit_page_breaks(0, selected, PageBreakAction::Insert)
+            .unwrap()
+            .unwrap();
+        book.remove_subtotals(0, (1, 1)).unwrap();
+        assert_eq!(row_breaks(&book), [4]);
+    }
+
+    #[test]
+    fn a_single_group_remembers_pagination_even_without_a_break() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Grupo\tValor\nA\t10\nA\t20")
+            .unwrap();
+        book.insert_subtotals(
+            0,
+            SubtotalOptions {
+                area: GridRange::between((1, 1), (3, 2)),
+                group_by: 1,
+                subgroup_by: None,
+                columns: vec![2],
+                function: SubtotalFunction::Sum,
+                summary_below: true,
+                page_break_between_groups: true,
+            },
+        )
+        .unwrap();
+        assert!(row_breaks(&book).is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grupo-unico.xlsx");
+        save(&book, &path).unwrap();
+        let (reopened, limitations) = open(&path).unwrap();
+        assert!(limitations.is_empty());
+        assert!(
+            reopened
+                .existing_subtotals(0, (1, 1))
+                .unwrap()
+                .unwrap()
+                .page_break_between_groups
+        );
+    }
+
+    #[test]
+    fn exceeding_the_manual_break_limit_preserves_original_rows() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Grupo\tValor").unwrap();
+        for row in 2..=1_029 {
+            book.update_cell_with_number(0, row, 1, f64::from(row))
+                .unwrap();
+            book.update_cell_with_number(0, row, 2, 1.).unwrap();
+        }
+        let result = book.insert_subtotals(
+            0,
+            SubtotalOptions {
+                area: GridRange::between((1, 1), (1_029, 2)),
+                group_by: 1,
+                subgroup_by: None,
+                columns: vec![2],
+                function: SubtotalFunction::Sum,
+                summary_below: true,
+                page_break_between_groups: true,
+            },
+        );
+        assert!(result.err().unwrap().contains("1.026"));
+        assert!(row_breaks(&book).is_empty());
+        assert_eq!(value(&book, 1_029, 1), CellValue::Number(1_029.));
+        assert_eq!(book.workbook.worksheets[0].outline.rows.max_depth(), 0);
     }
 
     #[test]
@@ -650,6 +852,7 @@ mod tests {
                 columns: vec![2],
                 function: SubtotalFunction::Sum,
                 summary_below: true,
+                page_break_between_groups: false,
             },
         )
         .unwrap();
@@ -730,6 +933,7 @@ mod tests {
                 columns: vec![3],
                 function: SubtotalFunction::Sum,
                 summary_below: true,
+                page_break_between_groups: false,
             },
         )
         .unwrap();
@@ -769,6 +973,7 @@ mod tests {
                 columns: vec![2],
                 function: SubtotalFunction::Sum,
                 summary_below: true,
+                page_break_between_groups: false,
             },
         )
         .unwrap();
@@ -847,6 +1052,7 @@ mod tests {
                 columns: vec![2],
                 function: SubtotalFunction::Sum,
                 summary_below: true,
+                page_break_between_groups: false,
             },
         )
         .unwrap();
@@ -881,6 +1087,7 @@ mod tests {
                 columns: vec![3],
                 function: SubtotalFunction::Sum,
                 summary_below: true,
+                page_break_between_groups: false,
             },
         )
         .unwrap();
@@ -947,6 +1154,7 @@ mod tests {
                 columns: vec![2],
                 function: SubtotalFunction::Sum,
                 summary_below: true,
+                page_break_between_groups: false,
             },
         )
         .unwrap();
@@ -984,6 +1192,7 @@ mod tests {
                     columns: vec![3],
                     function: SubtotalFunction::Sum,
                     summary_below,
+                    page_break_between_groups: false,
                 },
             )
             .unwrap();
@@ -1050,6 +1259,7 @@ mod tests {
                 columns: vec![2],
                 function: SubtotalFunction::Sum,
                 summary_below: true,
+                page_break_between_groups: false,
             },
         )
         .unwrap();
@@ -1081,6 +1291,7 @@ mod tests {
                     columns: vec![3, 4],
                     function: SubtotalFunction::Average,
                     summary_below: true,
+                    page_break_between_groups: false,
                 },
             )
             .unwrap();
@@ -1138,6 +1349,7 @@ mod tests {
                     columns: vec![2],
                     function: SubtotalFunction::Sum,
                     summary_below: false,
+                    page_break_between_groups: false,
                 },
             )
             .unwrap();
@@ -1165,6 +1377,7 @@ mod tests {
             columns: vec![2],
             function: SubtotalFunction::Sum,
             summary_below: true,
+            page_break_between_groups: false,
         };
         assert!(book.insert_subtotals(0, options.clone()).is_err());
         assert_eq!(value(&book, LAST_ROW, 4), CellValue::Number(33.));

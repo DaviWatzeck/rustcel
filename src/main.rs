@@ -2655,6 +2655,7 @@ impl App {
                             subgroup_by: None,
                             columns: vec![area.right],
                             function: book::SubtotalFunction::Sum,
+                            page_break_between_groups: false,
                             summary_below: model.workbook.worksheets[sheet as usize]
                                 .outline
                                 .summary_below,
@@ -9796,6 +9797,7 @@ mod tests {
                     columns: vec![2],
                     function: book::SubtotalFunction::Sum,
                     summary_below: true,
+                    page_break_between_groups: false,
                 },
                 None,
             ),

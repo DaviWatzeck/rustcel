@@ -1,4 +1,7 @@
-use std::fmt::Write;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 use quick_xml::{Reader, events::Event};
 
@@ -9,6 +12,8 @@ use crate::{
 };
 
 const MAX_MANUAL_BREAKS: usize = 1_026;
+pub(crate) const SUBTOTAL_BREAKS_NS: &str =
+    "https://github.com/DaviWatzeck/rustcel/subtotal-page-breaks/v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageBreak {
@@ -17,16 +22,23 @@ pub struct PageBreak {
     min: Option<u32>,
     max: Option<u32>,
     pivot: bool,
+    owner: Option<i32>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct PageBreaks {
-    pub rows: Vec<PageBreak>,
+    pub rows: RowPageBreaks,
     pub columns: Vec<PageBreak>,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct RowPageBreaks {
+    pub entries: Vec<PageBreak>,
+    subtotal_headers: BTreeSet<i32>,
+}
+
 pub(crate) enum PageBreakAxisEdit {
-    Rows(Vec<PageBreak>),
+    Rows(RowPageBreaks),
     Columns(Vec<PageBreak>),
 }
 
@@ -41,12 +53,14 @@ impl PageBreakAxisEdit {
 
 impl PageBreaks {
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty() && self.columns.is_empty()
+        self.rows.entries.is_empty()
+            && self.rows.subtotal_headers.is_empty()
+            && self.columns.is_empty()
     }
 
     pub fn read(&mut self, collection: &str, xml: &str) -> Result<()> {
         let (breaks, limit) = if collection == "rowBreaks" {
-            (&mut self.rows, LAST_ROW)
+            (&mut self.rows.entries, LAST_ROW)
         } else {
             (&mut self.columns, LAST_COLUMN)
         };
@@ -89,6 +103,7 @@ impl PageBreaks {
                         max: integer("max")?,
                         manual: flag("man")?,
                         pivot: flag("pt")?,
+                        owner: None,
                     });
                 }
                 Event::Start(tag) | Event::Empty(tag)
@@ -104,7 +119,10 @@ impl PageBreaks {
 
     pub fn render(&self) -> String {
         let mut xml = String::new();
-        for (tag, breaks) in [("rowBreaks", &self.rows), ("colBreaks", &self.columns)] {
+        for (tag, breaks) in [
+            ("rowBreaks", &self.rows.entries),
+            ("colBreaks", &self.columns),
+        ] {
             if breaks.is_empty() {
                 continue;
             }
@@ -140,58 +158,193 @@ impl PageBreaks {
         let whole_rows = selection.left == 1 && selection.right == LAST_COLUMN;
         let whole_columns = selection.top == 1 && selection.bottom == LAST_ROW;
         if selection.top > 1 && !whole_columns {
-            change_axis(&mut self.rows, selection.top, LAST_COLUMN, insert)?;
+            change_axis(
+                &mut self.rows.entries,
+                selection.top,
+                LAST_COLUMN,
+                insert,
+                None,
+            )?;
         }
         if selection.left > 1 && !whole_rows {
-            change_axis(&mut self.columns, selection.left, LAST_ROW, insert)?;
+            change_axis(&mut self.columns, selection.left, LAST_ROW, insert, None)?;
         }
         Ok(())
     }
 
     pub fn clear_manual(&mut self) {
-        self.rows.retain(|entry| !entry.manual);
+        self.rows.entries.retain(|entry| !entry.manual);
+        self.rows.subtotal_headers.clear();
         self.columns.retain(|entry| !entry.manual);
     }
 
     pub fn remap(&self, transform: &GridTransform<'_>) -> Option<PageBreakAxisEdit> {
-        let (source, limit) = if transform.is_column_edit() {
-            (&self.columns, LAST_COLUMN)
-        } else if transform.moves_whole_rows() {
-            (&self.rows, LAST_ROW)
-        } else {
-            return None;
-        };
-        let mut mapped = source
-            .iter()
-            .filter_map(|entry| {
-                if !(2..=limit).contains(&entry.before) {
-                    return Some(*entry);
-                }
-                let (before, _) = transform.map_physical_range(entry.before, limit)?;
-                (before > 1).then_some(PageBreak { before, ..*entry })
-            })
-            .collect::<Vec<_>>();
-        mapped.dedup();
-        if *source == mapped {
-            return None;
+        if transform.is_column_edit() {
+            let mapped = remapped_entries(&self.columns, transform, LAST_COLUMN);
+            return (mapped != self.columns).then_some(PageBreakAxisEdit::Columns(mapped));
         }
-        Some(if transform.is_column_edit() {
-            PageBreakAxisEdit::Columns(mapped)
-        } else {
-            PageBreakAxisEdit::Rows(mapped)
-        })
+        if transform.moves_whole_rows() {
+            let mapped = self.rows.remap(transform);
+            return (mapped != self.rows).then_some(PageBreakAxisEdit::Rows(mapped));
+        }
+        None
     }
 }
 
-fn change_axis(breaks: &mut Vec<PageBreak>, before: i32, span: i32, insert: bool) -> Result<()> {
+impl RowPageBreaks {
+    pub fn has_subtotals(&self, header: i32) -> bool {
+        self.subtotal_headers.contains(&header)
+    }
+
+    pub fn remove_subtotals(&mut self, header: i32) {
+        if self.subtotal_headers.remove(&header) {
+            self.entries.retain(|entry| entry.owner != Some(header));
+        }
+    }
+
+    pub fn insert_subtotal_breaks(&mut self, header: i32, boundaries: Vec<i32>) -> Result<()> {
+        for row in boundaries {
+            change_axis(&mut self.entries, row, LAST_COLUMN, true, Some(header))?;
+        }
+        self.subtotal_headers.insert(header);
+        Ok(())
+    }
+
+    pub fn remap(&self, transform: &GridTransform<'_>) -> Self {
+        let mut entries = remapped_entries(&self.entries, transform, LAST_ROW);
+        for entry in &mut entries {
+            entry.owner = entry.owner.and_then(|header| transform.map_index(header));
+        }
+        let independent: BTreeSet<_> = entries
+            .iter()
+            .filter(|entry| entry.manual && entry.owner.is_none())
+            .map(|entry| entry.before)
+            .collect();
+        entries.retain(|entry| entry.owner.is_none() || !independent.contains(&entry.before));
+        Self {
+            entries,
+            subtotal_headers: self
+                .subtotal_headers
+                .iter()
+                .filter_map(|&header| transform.map_index(header))
+                .collect(),
+        }
+    }
+
+    pub fn render_tracking(&self) -> String {
+        if self.subtotal_headers.is_empty() {
+            return String::new();
+        }
+        let mut owned = BTreeMap::<i32, Vec<i32>>::new();
+        for entry in &self.entries {
+            if let Some(owner) = entry.owner {
+                owned.entry(owner).or_default().push(entry.before);
+            }
+        }
+        let mut xml = format!(
+            r#"<ext uri="{SUBTOTAL_BREAKS_NS}"><rc:subtotalBreaks xmlns:rc="{SUBTOTAL_BREAKS_NS}">"#
+        );
+        for header in &self.subtotal_headers {
+            let rows = owned
+                .get(header)
+                .into_iter()
+                .flatten()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            write!(xml, r#"<rc:list header="{header}" rows="{rows}"/>"#).unwrap();
+        }
+        xml.push_str("</rc:subtotalBreaks></ext>");
+        xml
+    }
+
+    pub fn read_tracking(&mut self, xml: &str) -> Result<()> {
+        let mut reader = Reader::from_str(xml);
+        let mut headers = BTreeSet::new();
+        let mut owners = BTreeMap::new();
+        loop {
+            match reader.read_event().map_err(|e| e.to_string())? {
+                Event::Start(tag)
+                    if tag.local_name().as_ref() == "ext"
+                        && attr(&tag, "uri")?.as_deref() != Some(SUBTOTAL_BREAKS_NS) =>
+                {
+                    reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
+                }
+                Event::Empty(tag) if tag.local_name().as_ref() == "list" => {
+                    let header = attr(&tag, "header")?
+                        .and_then(|id| id.parse::<i32>().ok())
+                        .filter(|id| (1..=LAST_ROW).contains(id))
+                        .ok_or("Cabeçalho de subtotais inválido.")?;
+                    if !headers.insert(header) {
+                        return Err("Cabeçalho duplicado nas quebras dos subtotais.".into());
+                    }
+                    let list = attr(&tag, "rows")?.unwrap_or_default();
+                    for value in list.split_ascii_whitespace() {
+                        let row = value
+                            .parse::<i32>()
+                            .ok()
+                            .filter(|row| (header + 1..=LAST_ROW).contains(row))
+                            .ok_or("Posição de quebra de subtotal inválida.")?;
+                        if owners.insert(row, header).is_some() {
+                            return Err("Quebra de subtotal com mais de um proprietário.".into());
+                        }
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        for entry in &mut self.entries {
+            if entry.manual
+                && entry.max == Some(LAST_COLUMN as u32 - 1)
+                && entry.min.unwrap_or(0) == 0
+                && !entry.pivot
+            {
+                entry.owner = owners.remove(&entry.before);
+            }
+        }
+        self.subtotal_headers = headers;
+        Ok(())
+    }
+}
+
+fn remapped_entries(
+    source: &[PageBreak],
+    transform: &GridTransform<'_>,
+    limit: i32,
+) -> Vec<PageBreak> {
+    let mut mapped: Vec<_> = source
+        .iter()
+        .filter_map(|entry| {
+            if !(2..=limit).contains(&entry.before) {
+                return Some(*entry);
+            }
+            let (before, _) = transform.map_physical_range(entry.before, limit)?;
+            (before > 1).then_some(PageBreak { before, ..*entry })
+        })
+        .collect();
+    mapped.dedup();
+    mapped
+}
+
+fn change_axis(
+    breaks: &mut Vec<PageBreak>,
+    before: i32,
+    span: i32,
+    insert: bool,
+    owner: Option<i32>,
+) -> Result<()> {
     if !insert {
         breaks.retain(|entry| entry.before != before || !entry.manual);
         return Ok(());
     }
-    if breaks
-        .iter()
-        .any(|entry| entry.before == before && entry.manual)
+    if let Some(existing) = breaks
+        .iter_mut()
+        .find(|entry| entry.before == before && entry.manual)
     {
+        if owner.is_none() {
+            existing.owner = None;
+        }
         return Ok(());
     }
     if breaks.iter().filter(|entry| entry.manual).count() >= MAX_MANUAL_BREAKS {
@@ -207,6 +360,7 @@ fn change_axis(breaks: &mut Vec<PageBreak>, before: i32, span: i32, insert: bool
             max: Some(span as u32 - 1),
             manual: true,
             pivot: false,
+            owner,
         },
     );
     Ok(())

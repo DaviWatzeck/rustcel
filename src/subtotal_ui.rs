@@ -107,6 +107,10 @@ impl Dialog {
                     }
                 }
             });
+        ui.checkbox(
+            &mut options.page_break_between_groups,
+            "Quebra de página entre grupos",
+        );
         ui.checkbox(&mut options.summary_below, "Resumo abaixo dos dados");
         ui.separator();
         ui.horizontal(|ui| {

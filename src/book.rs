@@ -593,8 +593,7 @@ impl Book {
 
     fn swap_cell_ranges(&mut self, sheet: u32, edit: &mut CellRangeEdit) {
         if let Some(breaks) = &mut edit.breaks {
-            let layout = self.print_layouts.entry(sheet).or_default();
-            breaks.swap(&mut layout.breaks);
+            self.swap_page_break_axis(sheet, breaks);
         }
         if let Some(ranges) = &mut edit.print {
             std::mem::swap(

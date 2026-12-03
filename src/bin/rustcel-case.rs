@@ -2328,6 +2328,7 @@ fn replay_subtotal() -> book::Result<()> {
             columns: vec![2],
             function: SubtotalFunction::Average,
             summary_below: true,
+            page_break_between_groups: false,
         },
     )?;
     edit.swap(&mut sheet)?;
@@ -2371,10 +2372,13 @@ fn measure_subtotal() -> book::Result<()> {
             columns: vec![2],
             function: SubtotalFunction::Sum,
             summary_below: true,
+            page_break_between_groups: true,
         },
     )?;
     let write_ms = start.elapsed().as_millis();
+    let group_page_breaks = sheet.page_breaks(0).0.len();
     if edit.subtotal_count() != (ROWS / PER_GROUP) as usize
+        || group_page_breaks != (ROWS / PER_GROUP - 1) as usize
         || sheet.get_cell_value_by_index(0, 2 + PER_GROUP, 2)?
             != CellValue::Number(f64::from(PER_GROUP))
         || sheet.get_cell_value_by_index(0, ROWS + 2 + ROWS / PER_GROUP, 2)?
@@ -2410,6 +2414,7 @@ fn measure_subtotal() -> book::Result<()> {
     let moved = sheet.replace_subtotals(0, active, options)?;
     let move_ms = start.elapsed().as_millis();
     if moved.subtotal_count() != replacement.subtotal_count()
+        || sheet.page_breaks(0).0.len() != group_page_breaks
         || sheet.get_cell_value_by_index(0, 2, 2)? != CellValue::Number(1.)
         || sheet.get_cell_value_by_index(1, 1, 1)? != CellValue::Number(1.)
         || sheet.get_cell_formula(1, 1, 1)?.as_deref() != Some("=Planilha1!$B$2")
@@ -2423,6 +2428,7 @@ fn measure_subtotal() -> book::Result<()> {
         || sheet.get_cell_value_by_index(0, ROWS + 1, 2)? != CellValue::Number(1.)
         || sheet.get_cell_value_by_index(0, ROWS + 2, 2)? != CellValue::None
         || sheet.workbook.worksheets[0].outline.rows.max_depth() != 0
+        || !sheet.page_breaks(0).0.is_empty()
     {
         return Err("A remoção dos subtotais da lista grande não conferiu.".into());
     }
@@ -2431,7 +2437,8 @@ fn measure_subtotal() -> book::Result<()> {
         json!({ "detail_rows": ROWS, "subtotals": edit.subtotal_count(), "write_ms": write_ms,
             "replaced": replacement.subtotal_count(), "replace_ms": replace_ms, "reference_preserved": true,
             "removed": removed, "remove_ms": remove_ms,
-            "moved": moved.subtotal_count(), "move_ms": move_ms, "moved_reference_preserved": true })
+            "moved": moved.subtotal_count(), "move_ms": move_ms, "moved_reference_preserved": true,
+            "group_page_breaks": group_page_breaks })
     );
     Ok(())
 }
@@ -2449,6 +2456,7 @@ fn replay_subtotal_removal() -> book::Result<()> {
             columns: vec![2],
             function: SubtotalFunction::Sum,
             summary_below: true,
+            page_break_between_groups: false,
         },
     )?;
     let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
@@ -2488,6 +2496,7 @@ fn replay_subtotal_replacement() -> book::Result<()> {
             columns: vec![2],
             function: SubtotalFunction::Sum,
             summary_below: true,
+            page_break_between_groups: false,
         },
     )?;
     let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
@@ -2536,6 +2545,7 @@ fn replay_subtotal_references() -> book::Result<()> {
             columns: vec![2],
             function: SubtotalFunction::Sum,
             summary_below: true,
+            page_break_between_groups: false,
         },
     )?;
     sheet.add_sheet("Resumo")?;
@@ -2581,6 +2591,7 @@ fn replay_subtotal_move() -> book::Result<()> {
             columns: vec![2],
             function: SubtotalFunction::Sum,
             summary_below: true,
+            page_break_between_groups: false,
         },
     )?;
     sheet.add_sheet("Resumo")?;
@@ -2645,6 +2656,57 @@ fn replay_page_breaks() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_subtotal_page_breaks() -> book::Result<()> {
+    use book::{PageBreakAction, SubtotalFunction, SubtotalOptions};
+    let mut sheet = book::blank();
+    sheet.paste_text(0, (1, 1), "Grupo\tValor\nA\t10\nA\t20\nB\t90\nC\t100")?;
+    let manual = GridRange::between((5, 1), (5, 1));
+    sheet.edit_page_breaks(0, manual, PageBreakAction::Insert)?;
+    sheet.insert_subtotals(
+        0,
+        SubtotalOptions {
+            area: GridRange::between((1, 1), (5, 2)),
+            group_by: 1,
+            subgroup_by: None,
+            columns: vec![2],
+            function: SubtotalFunction::Sum,
+            summary_below: true,
+            page_break_between_groups: true,
+        },
+    )?;
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = dir.path().join("paginacao.xlsx");
+    book::save(&sheet, &path)?;
+    let (mut sheet, limits) = book::open(&path)?;
+    let row_breaks = |sheet: &book::Book| {
+        sheet
+            .page_breaks(0)
+            .0
+            .iter()
+            .map(|entry| entry.before)
+            .collect::<Vec<_>>()
+    };
+    let reopened = row_breaks(&sheet);
+    let enabled = sheet
+        .existing_subtotals(0, (1, 1))?
+        .ok_or("Subtotais não encontrados.")?
+        .page_break_between_groups;
+    let (mut edit, _) = sheet.remove_subtotals(0, (1, 1))?;
+    let remaining = row_breaks(&sheet);
+    edit.swap(&mut sheet)?;
+    println!(
+        "{}",
+        json!({
+            "enabled": enabled,
+            "limitations": limits,
+            "remaining": remaining,
+            "reopened": reopened,
+            "restored": row_breaks(&sheet),
+        })
+    );
+    Ok(())
+}
+
 fn run() -> book::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "page-breaks") {
@@ -2682,6 +2744,12 @@ fn run() -> book::Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "subtotal-move") {
         return replay_subtotal_move();
+    }
+    if args
+        .first()
+        .is_some_and(|arg| arg == "subtotal-page-breaks")
+    {
+        return replay_subtotal_page_breaks();
     }
     if args.first().is_some_and(|arg| arg == "deadline-scenario") {
         return run_deadline_scenario(&args[1..]);

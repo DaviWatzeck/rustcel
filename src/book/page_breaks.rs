@@ -1,5 +1,8 @@
 use super::{Book, GridRange, Result};
-use crate::xlsx_filter::{PageBreak, PageBreaks};
+use crate::{
+    formula_rows::GridTransform,
+    xlsx_filter::{PageBreak, PageBreakAxisEdit, PageBreaks},
+};
 
 #[derive(Clone, Copy)]
 pub enum PageBreakAction {
@@ -29,10 +32,44 @@ impl Book {
     pub fn page_breaks(&self, sheet: u32) -> (&[PageBreak], &[PageBreak]) {
         self.print_layouts.get(&sheet).map_or((&[], &[]), |layout| {
             (
-                layout.breaks.rows.as_slice(),
+                layout.breaks.rows.entries.as_slice(),
                 layout.breaks.columns.as_slice(),
             )
         })
+    }
+
+    pub(super) fn has_subtotal_page_breaks(&self, sheet: u32, header: i32) -> bool {
+        self.print_layouts
+            .get(&sheet)
+            .is_some_and(|layout| layout.breaks.rows.has_subtotals(header))
+    }
+
+    pub(super) fn prepare_subtotal_page_breaks(
+        &self,
+        sheet: u32,
+        removed: Option<i32>,
+        added: Option<(i32, Vec<i32>)>,
+        transform: Option<&GridTransform<'_>>,
+    ) -> Result<Option<PageBreakAxisEdit>> {
+        let original = self
+            .print_layouts
+            .get(&sheet)
+            .map(|layout| &layout.breaks.rows);
+        let mut updated = original.cloned().unwrap_or_default();
+        if let Some(header) = removed {
+            updated.remove_subtotals(header);
+        }
+        if let Some(transform) = transform {
+            updated = updated.remap(transform);
+        }
+        if let Some((header, boundaries)) = added {
+            updated.insert_subtotal_breaks(header, boundaries)?;
+        }
+        Ok((original != Some(&updated)).then_some(PageBreakAxisEdit::Rows(updated)))
+    }
+
+    pub(super) fn swap_page_break_axis(&mut self, sheet: u32, breaks: &mut PageBreakAxisEdit) {
+        breaks.swap(&mut self.print_layouts.entry(sheet).or_default().breaks);
     }
 
     pub fn edit_page_breaks(

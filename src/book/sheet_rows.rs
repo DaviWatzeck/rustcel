@@ -213,7 +213,7 @@ pub fn selected_row_deletion(
             }
         }
     }
-    delete_row_mask(book, sheet, worksheet, &removed, None)
+    delete_row_mask(book, sheet, worksheet, &removed, None, None)
 }
 
 pub(super) fn delete_row_mask(
@@ -222,6 +222,7 @@ pub(super) fn delete_row_mask(
     worksheet: &Worksheet,
     removed: &[bool],
     retained_outline: Option<&ironcalc::base::outline::WorksheetOutline>,
+    remove_subtotal_breaks_at: Option<i32>,
 ) -> Result<(RowEdit, usize)> {
     let saved = book.saved_filters.get(&sheet);
     let active = saved.filter(|filter| filter.column.is_some());
@@ -239,6 +240,10 @@ pub(super) fn delete_row_mask(
     let deleted = DeletedRows::new(sheet, removed, &offsets, count);
     let transform = GridTransform::Delete(&deleted);
     let mut cell_ranges = book.remapped_cell_ranges(sheet, &transform)?;
+    if let Some(header) = remove_subtotal_breaks_at {
+        cell_ranges.breaks =
+            book.prepare_subtotal_page_breaks(sheet, Some(header), None, Some(&transform))?;
+    }
     if let Some(outline) = retained_outline {
         cell_ranges.outline = Some(
             super::outline::remap_outline(outline, &transform).unwrap_or_else(|| outline.clone()),

@@ -9,6 +9,7 @@ use zip::ZipArchive;
 mod page_breaks;
 mod ranges;
 pub use page_breaks::PageBreak;
+pub(super) use page_breaks::SUBTOTAL_BREAKS_NS;
 pub(crate) use page_breaks::{PageBreakAxisEdit, PageBreaks};
 pub(crate) use ranges::{PrintRanges, is_print_name};
 
@@ -49,6 +50,7 @@ impl SavedPrintLayout {
             "headerFooter",
             "rowBreaks",
             "colBreaks",
+            SUBTOTAL_BREAKS_NS,
         ]
         .iter()
         .any(|element| xml.contains(element))
@@ -69,6 +71,15 @@ impl SavedPrintLayout {
                 }
                 Event::End(ref tag) if tag.local_name().as_ref() == "sheetPr" => {
                     inside_sheet_properties = false;
+                }
+                Event::Start(ref tag)
+                    if tag.local_name().as_ref() == "extLst" && !inside_sheet_properties =>
+                {
+                    reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
+                    let extension = &xml[start..reader.buffer_position() as usize];
+                    if extension.contains(SUBTOTAL_BREAKS_NS) {
+                        layout.breaks.rows.read_tracking(extension)?;
+                    }
                 }
                 Event::Start(ref tag) | Event::Empty(ref tag)
                     if !inside_sheet_properties

@@ -1,4 +1,4 @@
-use super::{Result, attr, coordinate};
+use super::{Result, attr, coordinate, printing::SUBTOTAL_BREAKS_NS};
 use crate::{
     book::{GridRange, ValidationCriteria, ValidationKind, ValidationLimit, ValidationOperator},
     formula_rows::{GridTransform, rewrite_validation_formulas},
@@ -210,7 +210,10 @@ impl DataValidations {
             match reader.read_event().map_err(|e| e.to_string())? {
                 Event::Start(tag)
                     if tag.local_name().as_ref() == "ext"
-                        && attr(&tag, "uri")?.as_deref() == Some(WORKSHEET_OUTLINE_EXTENSION) =>
+                        && matches!(
+                            attr(&tag, "uri")?.as_deref(),
+                            Some(WORKSHEET_OUTLINE_EXTENSION | SUBTOTAL_BREAKS_NS)
+                        ) =>
                 {
                     reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
                 }

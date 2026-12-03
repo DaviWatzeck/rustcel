@@ -137,6 +137,8 @@ Ao salvar pelo RUSTCEL, linhas e colunas ocultadas manualmente continuam ocultas
 
 Selecione uma lista com cabeçalhos e abra **Dados → Estrutura de Tópicos → Subtotal**. Escolha a coluna que muda a cada grupo, a função e as colunas que recebem os cálculos. Você pode indicar uma segunda categoria e colocar os resumos acima ou abaixo dos detalhes.
 
+Marque **Quebra de página entre grupos** para iniciar uma nova página em cada grupo principal. Os subgrupos continuam na mesma seção do grupo principal. O XLSX guarda as quebras de forma nativa, e o RUSTCEL identifica as que adicionou para atualizar ou remover somente essas quebras ao refazer os subtotais.
+
 Para remover os subtotais, selecione uma célula dentro da lista e abra **Dados → Estrutura de Tópicos → Subtotal → Remover todos**. O comando conserva as linhas de detalhe e pode ser desfeito com **Ctrl+Z**. Funciona também após salvar e reabrir o XLSX.
 
 Para mudar os cálculos ou reorganizar os grupos, abra **Subtotal** na lista existente, ajuste as opções e escolha **Substituir subtotais**. **Ctrl+Z** restaura os resumos anteriores em uma única etapa.
