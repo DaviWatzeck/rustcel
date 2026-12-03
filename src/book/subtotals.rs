@@ -1,5 +1,6 @@
 use super::{
-    Book, GridRange, Result, RowDataEdit, RowEdit, address, sheet_rows, sort::current_region,
+    BlockEdit, Book, GridRange, Result, RowDataEdit, RowEdit, address, sheet_rows,
+    sort::current_region,
 };
 use crate::formula_rows::{GridTransform, LAST_ROW};
 use ironcalc::base::{
@@ -125,6 +126,16 @@ struct ResultRow {
 
 pub struct SubtotalEdit {
     sheet: u32,
+    count: usize,
+    change: SubtotalChange,
+}
+
+enum SubtotalChange {
+    Rows(Box<SubtotalRowsEdit>),
+    Formulas(BlockEdit),
+}
+
+struct SubtotalRowsEdit {
     previous: Option<Box<RowEdit>>,
     rows: RowEdit,
     summaries: Vec<ResultRow>,
@@ -138,22 +149,34 @@ impl SubtotalEdit {
     }
 
     pub fn subtotal_count(&self) -> usize {
-        self.summaries.len() - 1
+        self.count
     }
 
     pub fn swap(&mut self, book: &mut Book) -> Result<()> {
+        match &mut self.change {
+            SubtotalChange::Rows(edit) => edit.swap(book, self.sheet),
+            SubtotalChange::Formulas(edit) => {
+                edit.swap(book);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl SubtotalRowsEdit {
+    fn swap(&mut self, book: &mut Book, sheet: u32) -> Result<()> {
         if self.previous.is_none() {
-            return self.swap_insertion(book);
+            return self.swap_insertion(book, sheet);
         }
         if self.rows.applied {
-            self.swap_insertion(book)?;
+            self.swap_insertion(book, sheet)?;
             if let Err(error) = self.previous.as_mut().unwrap().swap(book) {
-                self.swap_insertion(book)?;
+                self.swap_insertion(book, sheet)?;
                 return Err(error);
             }
         } else {
             self.previous.as_mut().unwrap().swap(book)?;
-            if let Err(error) = self.swap_insertion(book) {
+            if let Err(error) = self.swap_insertion(book, sheet) {
                 self.previous.as_mut().unwrap().swap(book)?;
                 return Err(error);
             }
@@ -161,10 +184,10 @@ impl SubtotalEdit {
         Ok(())
     }
 
-    fn swap_insertion(&mut self, book: &mut Book) -> Result<()> {
+    fn swap_insertion(&mut self, book: &mut Book, sheet: u32) -> Result<()> {
         let undo = self.rows.applied;
         self.rows.swap(book)?;
-        if !undo && let Err(error) = self.write_summaries(book) {
+        if !undo && let Err(error) = self.write_summaries(book, sheet) {
             self.rows.swap(book)?;
             book.evaluate();
             return Err(error);
@@ -173,7 +196,7 @@ impl SubtotalEdit {
         Ok(())
     }
 
-    fn write_summaries(&self, book: &mut Book) -> Result<()> {
+    fn write_summaries(&self, book: &mut Book, sheet: u32) -> Result<()> {
         for summary in &self.summaries {
             let ResultRow {
                 row,
@@ -182,16 +205,16 @@ impl SubtotalEdit {
                 label_column,
                 ref label,
             } = *summary;
-            book.update_cell_with_text(self.sheet, row, label_column, label)?;
-            let mut name_style = book.get_style_for_cell(self.sheet, row, label_column)?;
+            book.update_cell_with_text(sheet, row, label_column, label)?;
+            let mut name_style = book.get_style_for_cell(sheet, row, label_column)?;
             name_style.font.b = true;
-            book.set_cell_style(self.sheet, row, label_column, &name_style)?;
+            book.set_cell_style(sheet, row, label_column, &name_style)?;
             for (column, letter) in &self.columns {
-                let mut style = book.get_style_for_cell(self.sheet, detail_first, *column)?;
+                let mut style = book.get_style_for_cell(sheet, detail_first, *column)?;
                 style.font.b = true;
                 style.quote_prefix = false;
                 book.update_cell_with_formula(
-                    self.sheet,
+                    sheet,
                     row,
                     *column,
                     format!(
@@ -199,7 +222,7 @@ impl SubtotalEdit {
                         self.function.code()
                     ),
                 )?;
-                book.set_cell_style(self.sheet, row, *column, &style)?;
+                book.set_cell_style(sheet, row, *column, &style)?;
             }
         }
         Ok(())
@@ -300,7 +323,7 @@ fn prepare(book: &Book, sheet: u32, options: SubtotalOptions) -> Result<Subtotal
         );
     }
 
-    let mut summaries = find_summaries(book, sheet, area, &group_columns)?;
+    let mut summaries = find_summaries(book, sheet, area.top + 1..=area.bottom, &group_columns)?;
     let original_position = |summary: &Summary| {
         if summary_below {
             summary.detail_last + 1
@@ -446,24 +469,28 @@ fn prepare(book: &Book, sheet: u32, options: SubtotalOptions) -> Result<Subtotal
     };
     Ok(SubtotalEdit {
         sheet,
-        previous: None,
-        rows,
-        summaries: result_rows,
-        columns: columns
-            .into_iter()
-            .map(|column| (column, number_to_column(column).expect("validated column")))
-            .collect(),
-        function,
+        count: result_rows.len() - 1,
+        change: SubtotalChange::Rows(Box::new(SubtotalRowsEdit {
+            previous: None,
+            rows,
+            summaries: result_rows,
+            columns: columns
+                .into_iter()
+                .map(|column| (column, number_to_column(column).expect("validated column")))
+                .collect(),
+            function,
+        })),
     })
 }
 
 fn find_summaries(
     book: &Book,
     sheet: u32,
-    area: GridRange,
+    mut rows: impl Iterator<Item = i32>,
     group_columns: &[i32],
 ) -> Result<Vec<Summary>> {
-    let start = area.top + 1;
+    let start = rows.next().ok_or("A lista não contém linhas de detalhe.")?;
+    let mut last = start;
     let mut result = Vec::new();
     let mut first = vec![start; group_columns.len()];
     let mut previous = Vec::with_capacity(group_columns.len());
@@ -484,7 +511,7 @@ fn find_summaries(
             label,
         })
     };
-    for row in start..=area.bottom {
+    for row in std::iter::once(start).chain(rows) {
         for &column in group_columns {
             let key = match book.get_cell_value_by_index(sheet, row, column)? {
                 CellValue::String(text) => CellValue::String(text.to_lowercase()),
@@ -499,19 +526,20 @@ fn find_summaries(
                 .take_while(|(old, new)| old == new)
                 .count();
             for (depth, first) in first.iter_mut().enumerate().skip(shared) {
-                result.push(summary(depth, *first, row - 1)?);
+                result.push(summary(depth, *first, last)?);
                 *first = row;
             }
         }
         std::mem::swap(&mut previous, &mut current);
         current.clear();
+        last = row;
     }
     for (depth, first) in first.into_iter().enumerate() {
-        result.push(summary(depth, first, area.bottom)?);
+        result.push(summary(depth, first, last)?);
     }
     result.push(Summary {
         detail_first: start,
-        detail_last: area.bottom,
+        detail_last: last,
         depth: 0,
         label_column: group_columns[0],
         label: "Total geral".into(),
@@ -526,6 +554,110 @@ mod tests {
 
     fn value(book: &Book, row: i32, column: i32) -> CellValue {
         book.get_cell_value_by_index(0, row, column).unwrap()
+    }
+
+    #[test]
+    fn changing_function_keeps_cross_sheet_references_styles_and_collapse_after_reopening() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Grupo\tValor\nA\t10\nA\t20\nB\t90")
+            .unwrap();
+        book.insert_subtotals(
+            0,
+            SubtotalOptions {
+                area: GridRange::between((1, 1), (4, 2)),
+                group_by: 1,
+                subgroup_by: None,
+                columns: vec![2],
+                function: SubtotalFunction::Sum,
+                summary_below: true,
+            },
+        )
+        .unwrap();
+        book.update_cell_with_formula(0, 4, 2, "=SUBTOTAL(109;$B$2:$B$3)".into())
+            .unwrap();
+        let mut style = book.get_style_for_cell(0, 4, 2).unwrap();
+        style.num_fmt = "0.00".into();
+        book.set_cell_style(0, 4, 2, &style).unwrap();
+        let group = book.workbook.worksheets[0]
+            .outline
+            .rows
+            .group_near(5, 2, true)
+            .unwrap();
+        book.edit_outline(0, OutlineAxis::Rows, OutlineAction::Toggle(group))
+            .unwrap();
+        book.add_sheet("Resumo").unwrap();
+        book.new_defined_name("TotalDaLista", None, "Planilha1!$B$7")
+            .unwrap();
+        book.update_cell_with_formula(0, 1, 4, "=B4".into())
+            .unwrap();
+        book.update_cell_with_formula(1, 1, 1, "=Planilha1!$B$7".into())
+            .unwrap();
+        book.update_cell_with_formula(1, 1, 2, "=TotalDaLista".into())
+            .unwrap();
+        book.evaluate();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("referencias.xlsx");
+        save(&book, &path).unwrap();
+        let (mut book, limitations) = open(&path).unwrap();
+        assert!(limitations.is_empty());
+        let outline = book.workbook.worksheets[0].outline.clone();
+        assert!(outline.rows.hides(5));
+        let mut options = book.existing_subtotals(0, (4, 2)).unwrap().unwrap();
+        options.function = SubtotalFunction::Average;
+        let mut edit = book.replace_subtotals(0, (4, 2), options).unwrap();
+        assert_eq!(edit.subtotal_count(), 2);
+        assert_eq!(value(&book, 1, 4), CellValue::Number(15.));
+        for column in [1, 2] {
+            assert_eq!(
+                book.get_cell_value_by_index(1, 1, column).unwrap(),
+                CellValue::Number(40.)
+            );
+        }
+        assert_eq!(
+            book.get_cell_formula(1, 1, 1).unwrap().as_deref(),
+            Some("=Planilha1!$B$7")
+        );
+        assert_eq!(
+            book.get_cell_formula(0, 4, 2).unwrap().as_deref(),
+            Some("=SUBTOTAL(101;$B$2:$B$3)")
+        );
+        assert_eq!(book.get_style_for_cell(0, 4, 2).unwrap(), style);
+        assert_eq!(book.workbook.worksheets[0].outline, outline);
+        edit.swap(&mut book).unwrap();
+        assert_eq!(value(&book, 1, 4), CellValue::Number(30.));
+        assert_eq!(book.get_formatted_cell_value(1, 1, 2).unwrap(), "120");
+        edit.swap(&mut book).unwrap();
+        save(&book, &path).unwrap();
+        let (reopened, _) = open(&path).unwrap();
+        assert_eq!(reopened.get_formatted_cell_value(1, 1, 1).unwrap(), "40");
+        assert_eq!(reopened.get_formatted_cell_value(1, 1, 2).unwrap(), "40");
+        assert_eq!(reopened.workbook.worksheets[0].outline, outline);
+    }
+
+    #[test]
+    fn replacement_regroups_when_a_detail_category_changes() {
+        let mut book = blank();
+        book.paste_text(0, (1, 1), "Grupo\tValor\nA\t10\nA\t20\nB\t90")
+            .unwrap();
+        book.insert_subtotals(
+            0,
+            SubtotalOptions {
+                area: GridRange::between((1, 1), (4, 2)),
+                group_by: 1,
+                subgroup_by: None,
+                columns: vec![2],
+                function: SubtotalFunction::Sum,
+                summary_below: true,
+            },
+        )
+        .unwrap();
+        book.update_cell_with_text(0, 3, 1, "B").unwrap();
+        let mut options = book.existing_subtotals(0, (1, 1)).unwrap().unwrap();
+        options.function = SubtotalFunction::Average;
+        book.replace_subtotals(0, (1, 1), options).unwrap();
+        assert_eq!(value(&book, 3, 1), CellValue::String("A Total".into()));
+        assert_eq!(value(&book, 3, 2), CellValue::Number(10.));
+        assert_eq!(value(&book, 6, 2), CellValue::Number(55.));
     }
 
     #[test]

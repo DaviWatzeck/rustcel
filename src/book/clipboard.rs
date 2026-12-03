@@ -363,6 +363,7 @@ impl ClipboardBlock {
 enum WriteValue<'a> {
     Input(String),
     Replacement(String),
+    Formula(Node),
     LinkedFormula(String),
     Calculated(FormulaValue),
     TableHeading(String),
@@ -1431,6 +1432,21 @@ impl Book {
         )
     }
 
+    pub(super) fn write_formula_changes(
+        &mut self,
+        sheet: u32,
+        changes: Vec<(i32, i32, Node)>,
+    ) -> Result<BlockEdit> {
+        self.write_cells(
+            sheet,
+            changes
+                .into_iter()
+                .map(|(row, column, node)| (row, column, WriteValue::Formula(node))),
+            &[],
+            &[],
+        )
+    }
+
     pub(super) fn write_table_headings(
         &mut self,
         sheet: u32,
@@ -1661,6 +1677,16 @@ impl Book {
                         {
                             return Err("A substituição produziria uma fórmula inválida.".into());
                         }
+                        self.mark_table_data(table);
+                    }
+                    WriteValue::Formula(node) => {
+                        let table = self.table_destination(sheet, row, column, true)?;
+                        let style = self.model.get_cell_style_index(sheet, row, column)?;
+                        let index = self.model.register_shared_formula(sheet, node)?;
+                        self.model
+                            .workbook
+                            .worksheet_mut(sheet)?
+                            .set_cell_with_formula(row, column, index, style)?;
                         self.mark_table_data(table);
                     }
                     WriteValue::Copied(source, formatting) => {

@@ -135,6 +135,8 @@ Para remover os subtotais, selecione uma célula dentro da lista e abra **Dados 
 
 Para mudar os cálculos ou reorganizar os grupos, abra **Subtotal** na lista existente, ajuste as opções e escolha **Substituir subtotais**. **Ctrl+Z** restaura os resumos anteriores em uma única etapa.
 
+Ao trocar a função com os mesmos grupos, colunas de cálculo e posição do resumo, o RUSTCEL atualiza as fórmulas nas próprias células. As referências a essas células e o estado recolhido dos grupos são preservados.
+
 O RUSTCEL insere fórmulas `SUBTOTAL`, um total geral e grupos recolhíveis. O total geral usa os registros de detalhe. O comando opera em listas fora de tabelas e sem grupos de linhas existentes na seleção. **Ctrl+Z** desfaz toda a inserção.
 
 ## Classificar da esquerda para a direita
