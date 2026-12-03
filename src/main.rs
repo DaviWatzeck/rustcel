@@ -8881,6 +8881,9 @@ mod tests {
             for (section, tab) in Commands::SECTIONS {
                 app.commands = section;
                 let output = frame_at(&mut app, &ctx, size, vec![]);
+                if section == Commands::Formulas {
+                    assert!(visible_label(&output, "Mostrar fórmulas").is_some());
+                }
                 for (label, expected) in ["fx", "A"].into_iter().zip(baseline) {
                     let actual = visible_label(&output, label).unwrap().y;
                     assert!((actual - expected).abs() < 0.5, "{tab}: {label}");

@@ -3440,16 +3440,24 @@ impl App {
         editable: bool,
         use_name: bool,
     ) {
-        ribbon_group(ui, "Biblioteca de funções", 229., Some(189.), |ui| {
-            let insert = ribbon_tile(ui, editable, Icon::Formula, "Inserir função", ACCENT);
-            self.show_insert_function_menu(ctx, &insert);
-            if ribbon_tile(ui, editable, Icon::Function, "AutoSoma", ACCENT)
-                .on_hover_text("Alt+=")
-                .clicked()
-            {
-                self.autosum(ctx);
-            }
-        });
+        let compact = ui.ctx().content_rect().width() < 1100.;
+        let library_width = if compact { 199. } else { 229. };
+        ribbon_group(
+            ui,
+            "Biblioteca de funções",
+            library_width,
+            Some(185.),
+            |ui| {
+                let insert = ribbon_tile(ui, editable, Icon::Formula, "Inserir função", ACCENT);
+                self.show_insert_function_menu(ctx, &insert);
+                if ribbon_tile(ui, editable, Icon::Function, "AutoSoma", ACCENT)
+                    .on_hover_text("Alt+=")
+                    .clicked()
+                {
+                    self.autosum(ctx);
+                }
+            },
+        );
         ribbon_group(ui, "Nomes definidos", 318., None, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -3498,14 +3506,31 @@ impl App {
                 }
             });
         });
-        ribbon_group(ui, "Edição de fórmulas", 211., Some(178.), |ui| {
-            if ribbon_tile(ui, editable, Icon::Formula, "Editar fórmula", ACCENT)
+        let (edit_width, centering) = if compact {
+            (151., None)
+        } else {
+            (211., Some(178.))
+        };
+        ribbon_group(ui, "Edição de fórmulas", edit_width, centering, |ui| {
+            let action = |ui: &mut egui::Ui, enabled, icon, label| {
+                if compact {
+                    inline_action(ui, enabled, icon, label, false)
+                } else {
+                    let color = if matches!(icon, Icon::Formula) {
+                        ACCENT
+                    } else {
+                        INK
+                    };
+                    ribbon_tile(ui, enabled, icon, label, color)
+                }
+            };
+            if action(ui, editable, Icon::Formula, "Editar fórmula")
                 .on_hover_text("F2")
                 .clicked()
             {
                 self.begin_cell_editor(ctx, super::EditorStart::Existing(None));
             }
-            if ribbon_tile(ui, enabled, Icon::GoTo, "Ir para…", INK)
+            if action(ui, enabled, Icon::GoTo, "Ir para…")
                 .on_hover_text("Endereços e nomes definidos · Ctrl+G")
                 .clicked()
             {
