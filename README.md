@@ -28,6 +28,8 @@ Em **Layout da Página → Configurar Página**, escolha orientação e tamanho 
 
 As escolhas são gravadas por aba no XLSX e podem ser desfeitas com **Ctrl+Z**. A configuração de impressão é independente da exibição das linhas de grade e dos cabeçalhos na tela.
 
+Em **Dimensionamento**, escolha **Percentual** para imprimir de 10% a 400% do tamanho original ou **Ajustar a páginas** para limitar a largura e a altura. Por exemplo, informe `1` na largura e deixe a altura em branco para imprimir todas as colunas juntas e usar quantas páginas forem necessárias na vertical. Quando o ajuste por páginas está ativo, as quebras manuais ficam guardadas para a escala percentual.
+
 ## Importar texto ou CSV
 
 Em **Dados → De Texto/CSV…**, escolha um arquivo CSV, TSV ou TXT delimitado. A prévia sugere a codificação e o separador. Você pode alterar os dois, indicar se a primeira linha contém cabeçalhos e informar se números e datas no arquivo seguem o padrão brasileiro ou americano.

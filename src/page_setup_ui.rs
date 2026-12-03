@@ -1,5 +1,7 @@
 use eframe::egui;
-use rustcel::book::{PageMargins, PageOrientation, PagePaper, PageSettings};
+use rustcel::book::{
+    PageMargins, PageOrientation, PagePaper, PageSettings, PrintScale, PrintScaleMode,
+};
 
 const CENTIMETERS_PER_INCH: f64 = 2.54;
 const MARGIN_LABELS: [&str; 6] = [
@@ -25,6 +27,9 @@ pub(super) struct Dialog {
     pub(super) settings: PageSettings,
     pub(super) error: Option<String>,
     margin_fields: [String; 6],
+    percentage: String,
+    pages_wide: String,
+    pages_tall: String,
 }
 
 pub(super) enum Action {
@@ -39,6 +44,9 @@ impl Dialog {
             settings,
             error: None,
             margin_fields: margin_values(settings.margins).map(centimeters_label),
+            percentage: settings.scale.percentage.to_string(),
+            pages_wide: page_count_label(settings.scale.width),
+            pages_tall: page_count_label(settings.scale.height),
         }
     }
 
@@ -63,6 +71,73 @@ impl Dialog {
             header,
             footer,
         })
+    }
+
+    fn scale(&self) -> Result<PrintScale, String> {
+        let mut scale = self.settings.scale;
+        match scale.mode {
+            PrintScaleMode::Percentage => {
+                scale.percentage = self
+                    .percentage
+                    .trim()
+                    .parse()
+                    .ok()
+                    .filter(|value| PrintScale::valid_percentage(*value))
+                    .ok_or("Informe uma escala de 10% a 400%.")?;
+            }
+            PrintScaleMode::FitPages => {
+                scale.width = page_count(&self.pages_wide)
+                    .ok_or("Informe a largura em páginas ou deixe em branco para automático.")?;
+                scale.height = page_count(&self.pages_tall)
+                    .ok_or("Informe a altura em páginas ou deixe em branco para automático.")?;
+            }
+        }
+        Ok(scale)
+    }
+
+    fn show_scale(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Dimensionamento");
+        ui.horizontal(|ui| {
+            for (mode, label) in [
+                (PrintScaleMode::Percentage, "Percentual"),
+                (PrintScaleMode::FitPages, "Ajustar a páginas"),
+            ] {
+                if ui
+                    .radio_value(&mut self.settings.scale.mode, mode, label)
+                    .changed()
+                {
+                    self.error = None;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let fields = match self.settings.scale.mode {
+                PrintScaleMode::Percentage => {
+                    &mut [("Escala (%)", &mut self.percentage, "100")][..]
+                }
+                PrintScaleMode::FitPages => &mut [
+                    ("Largura (páginas)", &mut self.pages_wide, "Automático"),
+                    ("Altura (páginas)", &mut self.pages_tall, "Automático"),
+                ][..],
+            };
+            for (label, value, placeholder) in fields {
+                let caption = ui.label(*label);
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(*value)
+                            .hint_text(*placeholder)
+                            .desired_width(74.),
+                    )
+                    .labelled_by(caption.id)
+                    .changed()
+                {
+                    self.error = None;
+                }
+            }
+        });
+        if self.settings.scale.mode == PrintScaleMode::FitPages {
+            ui.label("Deixe o campo vazio para usar a quantidade de páginas necessária.");
+        }
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context) -> Option<Action> {
@@ -110,6 +185,8 @@ impl Dialog {
                     });
             });
             ui.separator();
+            self.show_scale(ui);
+            ui.separator();
             ui.strong("Margens em cm");
             egui::Grid::new("page_margins")
                 .spacing(egui::vec2(11., 4.))
@@ -151,13 +228,14 @@ impl Dialog {
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("OK").clicked() {
-                    match self.margins() {
-                        Ok(margins) => {
-                            action = Some(Action::Apply(PageSettings {
-                                margins,
-                                ..self.settings
-                            }))
-                        }
+                    match self.scale().and_then(|scale| {
+                        self.margins().map(|margins| PageSettings {
+                            scale,
+                            margins,
+                            ..self.settings
+                        })
+                    }) {
+                        Ok(settings) => action = Some(Action::Apply(settings)),
                         Err(error) => self.error = Some(error),
                     }
                 }
@@ -171,6 +249,23 @@ impl Dialog {
         } else {
             action
         }
+    }
+}
+
+fn page_count_label(value: u32) -> String {
+    if value == 0 {
+        String::new()
+    } else {
+        value.to_string()
+    }
+}
+
+fn page_count(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if text.is_empty() {
+        Some(0)
+    } else {
+        text.parse().ok()
     }
 }
 
@@ -213,5 +308,28 @@ mod tests {
         assert!(dialog.margins().is_err());
         dialog.margin_fields[0] = "-0,01".into();
         assert!(dialog.margins().is_err());
+    }
+
+    #[test]
+    fn print_scale_validates_only_the_active_mode_and_accepts_automatic_axes() {
+        let mut dialog = Dialog::new(0, PageSettings::default());
+        dialog.percentage = "400".into();
+        dialog.pages_wide = "-1".into();
+        assert_eq!(dialog.scale().unwrap().percentage, 400);
+        dialog.percentage = "401".into();
+        assert!(dialog.scale().is_err());
+        dialog.settings.scale.mode = PrintScaleMode::FitPages;
+        assert!(dialog.scale().is_err());
+        dialog.pages_wide = "2".into();
+        dialog.pages_tall.clear();
+        assert_eq!(
+            dialog.scale().unwrap(),
+            PrintScale {
+                mode: PrintScaleMode::FitPages,
+                width: 2,
+                height: 0,
+                ..PrintScale::default()
+            }
+        );
     }
 }

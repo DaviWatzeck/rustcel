@@ -2698,6 +2698,53 @@ fn replay_page_settings() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_print_scale() -> book::Result<()> {
+    use book::{PageBreakAction, PrintScale, PrintScaleMode};
+    let mut book = book::blank();
+    book.edit_page_breaks(
+        0,
+        GridRange::between((4, 1), (4, 1)),
+        PageBreakAction::Insert,
+    )?;
+    let mut settings = book.page_settings(0);
+    settings.scale = PrintScale {
+        mode: PrintScaleMode::FitPages,
+        percentage: 85,
+        width: 1,
+        height: 0,
+    };
+    let mut edit = book
+        .edit_page_settings(0, settings)?
+        .ok_or("A escala não foi aplicada.")?;
+    edit.swap(&mut book)?;
+    let undone = !book.print_fits_to_pages(0);
+    edit.swap(&mut book)?;
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = dir.path().join("escala.xlsx");
+    book::save(&book, &path)?;
+    let (mut opened, limitations) = book::open(&path)?;
+    let fitted = opened.page_settings(0);
+    let mut fixed = fitted;
+    fixed.scale.mode = PrintScaleMode::Percentage;
+    opened.edit_page_settings(0, fixed)?;
+    book::save(&opened, &path)?;
+    let (reopened, fixed_limitations) = book::open(&path)?;
+    println!(
+        "{}",
+        json!({
+            "automatic_height": fitted.scale.height == 0,
+            "fit_reopened": fitted == settings,
+            "fixed_reopened": reopened.page_settings(0) == fixed,
+            "fixed_limitations": fixed_limitations,
+            "limitations": limitations,
+            "manual_break": reopened.page_breaks(0).0.first().filter(|entry| entry.manual).map(|entry| entry.before),
+            "screen_zoom": reopened.sheet_zoom(0),
+            "undone": undone,
+        })
+    );
+    Ok(())
+}
+
 fn replay_print_titles() -> book::Result<()> {
     let mut book = book::blank();
     book.paste_text(0, (1, 1), "Item\tTotal\nA\t10\nB\t20")?;
@@ -2787,6 +2834,9 @@ fn run() -> book::Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "page-settings") {
         return replay_page_settings();
+    }
+    if args.first().is_some_and(|arg| arg == "print-scale") {
+        return replay_print_scale();
     }
     if args.first().is_some_and(|arg| arg == "outline") {
         return replay_outline();

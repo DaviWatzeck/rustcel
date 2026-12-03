@@ -36,7 +36,9 @@ mod validation;
 mod watches;
 pub(crate) use ignored_errors::IgnoredErrors;
 use printing::{PRINTER_CONTENT_TYPE, printer_part, printer_relationship};
-pub use printing::{PageBreak, PageMargins, PageOrientation, PagePaper, PageSettings};
+pub use printing::{
+    PageBreak, PageMargins, PageOrientation, PagePaper, PageSettings, PrintScale, PrintScaleMode,
+};
 pub(crate) use printing::{
     PageBreakAxisEdit, PageBreaks, PrintElements, PrintRanges, SavedPrintLayout, is_print_name,
 };
@@ -2437,7 +2439,9 @@ pub(crate) fn write_workbook_with_parts(
             set_selected_tab(header, selected)?;
         }
         let active_filter = filter.is_some_and(|filter| filter.column.is_some());
-        let print_properties = print_layout.map_or("", |layout| layout.sheet_properties.as_str());
+        let print_properties = print_layout
+            .map(|layout| layout.elements.render_sheet_properties())
+            .unwrap_or_default();
         let xml = &mut sheet.tail;
         if let Some(list) = validations {
             let offset = xml
@@ -2525,7 +2529,7 @@ pub(crate) fn write_workbook_with_parts(
             xml.insert_str(0, &scenarios.render());
         }
         sheet
-            .write_to_with_properties(dest, active_filter, print_properties)
+            .write_to_with_properties(dest, active_filter, &print_properties)
             .map_err(|e| e.to_string())
     };
     export::write_xlsx_parts_streamed(source, &mut dest, |dest, name, part| {

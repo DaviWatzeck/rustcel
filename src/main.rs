@@ -7870,6 +7870,7 @@ impl App {
                 let sheet = self.sheet;
                 let draw_audit = self.formula_audit.visible_at(self.history.current) && !editing;
                 let breaks = model.page_breaks(sheet);
+                let show_manual_breaks = !model.print_fits_to_pages(sheet);
                 let draw_breaks = !breaks.0.is_empty() || !breaks.1.is_empty();
                 let mut visible_rows = Vec::new();
                 let formula_reference = self
@@ -8377,7 +8378,14 @@ impl App {
                         body.inner_rect.right_bottom(),
                     );
                     if draw_breaks {
-                        page_break_ui::draw(ui, clip, breaks, &visible_rows, &column_bounds);
+                        page_break_ui::draw(
+                            ui,
+                            clip,
+                            breaks,
+                            show_manual_breaks,
+                            &visible_rows,
+                            &column_bounds,
+                        );
                     }
                     if draw_audit {
                         self.formula_audit
@@ -9696,6 +9704,40 @@ mod tests {
         app.history(&ctx, true);
         finish_job(&mut app, &ctx);
         assert_eq!(titles(&app), ["$3:$3", "$B:$B"]);
+    }
+
+    #[test]
+    fn fitting_print_pages_hides_manual_guides_until_percentage_mode_is_restored() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Pagina;
+        app.select_cell((4, 3), false);
+        app.change_page_breaks(PageBreakAction::Insert);
+        let guides = |app: &mut App| {
+            frame(app, &ctx, vec![]).shapes.iter().any(|item|
+            matches!(&item.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == Color32::from_rgb(83, 104, 124)))
+        };
+        assert!(guides(&mut app));
+        let click = |app: &mut App, label: &str| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Configurar Página");
+        click(&mut app, "Ajustar a páginas");
+        click(&mut app, "OK");
+        assert!(app.model.as_ref().unwrap().print_fits_to_pages(0));
+        assert_eq!(app.model.as_ref().unwrap().page_breaks(0).0[0].before, 4);
+        assert!(!guides(&mut app));
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(guides(&mut app));
+        assert!(!app.model.as_ref().unwrap().print_fits_to_pages(0));
     }
 
     #[test]

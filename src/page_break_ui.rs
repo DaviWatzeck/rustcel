@@ -5,6 +5,7 @@ pub(super) fn draw(
     ui: &egui::Ui,
     clip: Rect,
     breaks: (&[PageBreak], &[PageBreak]),
+    show_manual: bool,
     rows: &[(i32, Rangef)],
     columns: &[(i32, Rangef)],
 ) {
@@ -17,6 +18,7 @@ pub(super) fn draw(
         for entry in records[start..]
             .iter()
             .take_while(|entry| entry.before <= last)
+            .filter(|entry| show_manual || !entry.manual)
         {
             let Ok(index) = geometry.binary_search_by_key(&entry.before, |&(number, _)| number)
             else {

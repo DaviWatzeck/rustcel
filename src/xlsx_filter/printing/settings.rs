@@ -18,6 +18,40 @@ pub enum PagePaper {
     Custom,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrintScaleMode {
+    #[default]
+    Percentage,
+    FitPages,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrintScale {
+    pub mode: PrintScaleMode,
+    pub percentage: u16,
+    /// Zero leaves the page count unconstrained on this axis.
+    pub width: u32,
+    /// Zero leaves the page count unconstrained on this axis.
+    pub height: u32,
+}
+
+impl Default for PrintScale {
+    fn default() -> Self {
+        Self {
+            mode: PrintScaleMode::Percentage,
+            percentage: 100,
+            width: 1,
+            height: 1,
+        }
+    }
+}
+
+impl PrintScale {
+    pub fn valid_percentage(value: u16) -> bool {
+        (10..=400).contains(&value)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageMargins {
     pub left: f64,
@@ -45,6 +79,7 @@ impl Default for PageMargins {
 pub struct PageSettings {
     pub orientation: PageOrientation,
     pub paper: PagePaper,
+    pub scale: PrintScale,
     pub margins: PageMargins,
     pub center_horizontally: bool,
     pub center_vertically: bool,
@@ -56,6 +91,7 @@ type Attributes = BTreeMap<String, String>;
 
 #[derive(Clone, Default)]
 pub(crate) struct PrintElements {
+    setup_properties: Attributes,
     options: Attributes,
     margins: Attributes,
     setup: Attributes,
@@ -64,7 +100,8 @@ pub(crate) struct PrintElements {
 
 impl PrintElements {
     pub fn is_empty(&self) -> bool {
-        self.options.is_empty()
+        self.setup_properties.is_empty()
+            && self.options.is_empty()
             && self.margins.is_empty()
             && self.setup.is_empty()
             && self.header_footer.is_empty()
@@ -76,6 +113,7 @@ impl PrintElements {
             return Ok(());
         }
         let attributes = match name {
+            "pageSetUpPr" => &mut self.setup_properties,
             "printOptions" => &mut self.options,
             "pageMargins" => &mut self.margins,
             "pageSetup" => &mut self.setup,
@@ -95,6 +133,38 @@ impl PrintElements {
             attributes.insert(attribute.key.as_ref().to_owned(), value.into_owned());
         }
         Ok(())
+    }
+
+    pub fn fits_to_pages(&self) -> bool {
+        matches!(
+            self.setup_properties.get("fitToPage").map(String::as_str),
+            Some("1" | "true")
+        )
+    }
+
+    fn scale(&self) -> PrintScale {
+        let default = PrintScale::default();
+        let page_count = |name: &str, fallback| {
+            self.setup
+                .get(name)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(fallback)
+        };
+        PrintScale {
+            mode: if self.fits_to_pages() {
+                PrintScaleMode::FitPages
+            } else {
+                PrintScaleMode::Percentage
+            },
+            percentage: self
+                .setup
+                .get("scale")
+                .and_then(|value| value.parse().ok())
+                .filter(|value| PrintScale::valid_percentage(*value))
+                .unwrap_or(default.percentage),
+            width: page_count("fitToWidth", default.width),
+            height: page_count("fitToHeight", default.height),
+        }
     }
 
     pub fn settings(&self) -> PageSettings {
@@ -129,6 +199,7 @@ impl PrintElements {
         PageSettings {
             orientation,
             paper,
+            scale: self.scale(),
             margins: PageMargins {
                 left: margin("left", defaults.left),
                 right: margin("right", defaults.right),
@@ -150,6 +221,7 @@ impl PrintElements {
             return Ok(None);
         }
         let mut next = self.clone();
+        next.set_scale(before.scale, settings.scale)?;
         if before.orientation != settings.orientation {
             let orientation = match settings.orientation {
                 PageOrientation::PrinterDefault => "default",
@@ -219,6 +291,38 @@ impl PrintElements {
         Ok(Some(next))
     }
 
+    fn set_scale(&mut self, before: PrintScale, next: PrintScale) -> Result<()> {
+        if !PrintScale::valid_percentage(next.percentage) {
+            return Err("Informe uma escala de 10% a 400%.".into());
+        }
+        if before.mode != next.mode {
+            if next.mode == PrintScaleMode::FitPages {
+                self.setup_properties.insert("fitToPage".into(), "1".into());
+            } else {
+                self.setup_properties.remove("fitToPage");
+            }
+        }
+        if before.percentage != next.percentage {
+            self.setup
+                .insert("scale".into(), next.percentage.to_string());
+        }
+        for (name, original, count) in [
+            ("fitToWidth", before.width, next.width),
+            ("fitToHeight", before.height, next.height),
+        ] {
+            if original != count {
+                self.setup.insert(name.into(), count.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn render_sheet_properties(&self) -> String {
+        let mut xml = String::new();
+        write_element(&mut xml, "pageSetUpPr", &self.setup_properties);
+        xml
+    }
+
     pub fn render(&self) -> String {
         let mut xml = String::new();
         for (name, attributes) in [
@@ -226,16 +330,20 @@ impl PrintElements {
             ("pageMargins", &self.margins),
             ("pageSetup", &self.setup),
         ] {
-            if attributes.is_empty() {
-                continue;
-            }
-            write!(xml, "<{name}").unwrap();
-            for (key, value) in attributes {
-                write!(xml, " {key}=\"{}\"", escape(value)).unwrap();
-            }
-            xml.push_str("/>");
+            write_element(&mut xml, name, attributes);
         }
         xml.push_str(&self.header_footer);
         xml
     }
+}
+
+fn write_element(xml: &mut String, name: &str, attributes: &Attributes) {
+    if attributes.is_empty() {
+        return;
+    }
+    write!(xml, "<{name}").unwrap();
+    for (key, value) in attributes {
+        write!(xml, " {key}=\"{}\"", escape(value)).unwrap();
+    }
+    xml.push_str("/>");
 }

@@ -1,4 +1,6 @@
-pub use crate::xlsx_filter::{PageMargins, PageOrientation, PagePaper, PageSettings};
+pub use crate::xlsx_filter::{
+    PageMargins, PageOrientation, PagePaper, PageSettings, PrintScale, PrintScaleMode,
+};
 use crate::{
     filter::{
         ColorFilterKind, Criterion, DateGroup, DynamicBounds, DynamicFilter, FilterCondition,
@@ -502,6 +504,12 @@ impl Book {
         self.print_layouts
             .get(&sheet)
             .map_or_else(PageSettings::default, |layout| layout.elements.settings())
+    }
+
+    pub fn print_fits_to_pages(&self, sheet: u32) -> bool {
+        self.print_layouts
+            .get(&sheet)
+            .is_some_and(|layout| layout.elements.fits_to_pages())
     }
 
     pub fn edit_page_settings(
@@ -5321,6 +5329,7 @@ mod tests {
         let settings = PageSettings {
             orientation: PageOrientation::Landscape,
             paper: PagePaper::Standard(9),
+            scale: original.scale,
             margins: PageMargins {
                 left: 0.5,
                 right: 0.4,
@@ -5378,6 +5387,87 @@ mod tests {
         };
         reopened.edit_page_settings(0, next).unwrap().unwrap();
         assert_eq!(reopened.page_settings(0), next);
+    }
+
+    #[test]
+    fn print_scaling_roundtrips_both_modes_without_losing_manual_breaks() {
+        let mut book = blank();
+        let location = GridRange::between((10, 1), (10, 1));
+        book.edit_page_breaks(0, location, PageBreakAction::Insert)
+            .unwrap();
+        book.edit_print_titles(0, "1", "").unwrap();
+        let layout = book.print_layouts.get_mut(&0).unwrap();
+        let fit_properties = r#"<pageSetUpPr autoPageBreaks="0" fitToPage="true"/>"#;
+        layout
+            .elements
+            .read("pageSetUpPr", fit_properties.into())
+            .unwrap();
+        layout
+            .elements
+            .read(
+                "pageSetup",
+                r#"<pageSetup scale="85" fitToHeight="0" orientation="landscape"/>"#.into(),
+            )
+            .unwrap();
+        let fitted = book.page_settings(0);
+        assert_eq!(
+            fitted.scale,
+            PrintScale {
+                mode: PrintScaleMode::FitPages,
+                percentage: 85,
+                width: 1,
+                height: 0
+            }
+        );
+        let fixed = PageSettings {
+            scale: PrintScale {
+                mode: PrintScaleMode::Percentage,
+                percentage: 125,
+                ..fitted.scale
+            },
+            ..fitted
+        };
+        let mut edit = book.edit_page_settings(0, fixed).unwrap().unwrap();
+        assert_eq!(book.page_settings(0), fixed);
+        assert_eq!(
+            book.print_layouts[&0].elements.render_sheet_properties(),
+            r#"<pageSetUpPr autoPageBreaks="0"/>"#
+        );
+        assert!(
+            book.edit_page_settings(
+                0,
+                PageSettings {
+                    scale: PrintScale {
+                        percentage: 9,
+                        ..fixed.scale
+                    },
+                    ..fixed
+                }
+            )
+            .is_err()
+        );
+        edit.swap(&mut book).unwrap();
+        assert!(book.print_fits_to_pages(0));
+        assert_eq!(
+            book.print_layouts[&0].elements.render_sheet_properties(),
+            fit_properties
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ajustar-a-paginas.xlsx");
+        for expected in [fitted, fixed] {
+            save(&book, &path).unwrap();
+            let (reopened, limits) = open(&path).unwrap();
+            assert!(limits.is_empty());
+            assert_eq!(reopened.page_settings(0), expected);
+            assert_eq!(reopened.page_breaks(0).0[0].before, 10);
+            assert!(reopened.page_breaks(0).0[0].manual);
+            assert_eq!(
+                reopened.print_title_references(0),
+                Some(["$1:$1".into(), "".into()])
+            );
+            edit.swap(&mut book).unwrap();
+        }
     }
 
     #[test]

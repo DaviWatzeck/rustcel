@@ -14,7 +14,9 @@ pub(super) use page_breaks::SUBTOTAL_BREAKS_NS;
 pub(crate) use page_breaks::{PageBreakAxisEdit, PageBreaks};
 pub(crate) use ranges::{PrintRanges, is_print_name};
 pub(crate) use settings::PrintElements;
-pub use settings::{PageMargins, PageOrientation, PagePaper, PageSettings};
+pub use settings::{
+    PageMargins, PageOrientation, PagePaper, PageSettings, PrintScale, PrintScaleMode,
+};
 
 pub(crate) const PRINTER_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings";
@@ -24,7 +26,6 @@ const PRINTER_ID: &str = "rIdRustcelPrinter";
 
 #[derive(Clone, Default)]
 pub(crate) struct SavedPrintLayout {
-    pub sheet_properties: String,
     pub elements: PrintElements,
     pub printer: Option<Vec<u8>>,
     pub ranges: PrintRanges,
@@ -33,8 +34,7 @@ pub(crate) struct SavedPrintLayout {
 
 impl SavedPrintLayout {
     pub fn is_empty(&self) -> bool {
-        self.sheet_properties.is_empty()
-            && self.elements.is_empty()
+        self.elements.is_empty()
             && self.printer.is_none()
             && self.ranges.is_empty()
             && self.breaks.is_empty()
@@ -114,11 +114,7 @@ impl SavedPrintLayout {
                     if let Some(id) = id {
                         relationship = Some(id);
                     }
-                    if inside_sheet_properties {
-                        layout.sheet_properties.push_str(&element);
-                    } else {
-                        layout.elements.read(tag.local_name().as_ref(), element)?;
-                    }
+                    layout.elements.read(tag.local_name().as_ref(), element)?;
                 }
                 Event::Start(tag) => {
                     reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
