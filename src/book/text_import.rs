@@ -343,13 +343,15 @@ impl DelimitedSource {
             }
             data.width = data.width.max(record.len());
             validate_width(data.width)?;
+            data.column_widths.resize(data.width, 0.);
             let record_number = row - i32::from(!options.has_headers);
             cells.clear();
             for (index, value) in record.iter().enumerate() {
                 if value.is_empty() {
                     continue;
                 }
-                if value.encode_utf16().count() > 32_767
+                let size = value.encode_utf16().count();
+                if size > 32_767
                     || (row == 1 && value.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n')))
                     || value.chars().any(|c| !matches!(c, '\t' | '\r' | '\n' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'))
                 {
@@ -365,6 +367,15 @@ impl DelimitedSource {
                         .unwrap_or(options.default_kind)
                 };
                 let cell = data.cell(value, kind, options.locale);
+                let width = if matches!(&cell, Cell::NumberCell { s: -1, .. }) {
+                    132.
+                } else if row <= 40 {
+                    let padding = if row == 1 { 28. } else { 12. };
+                    size.min(28) as f64 * 8. + padding
+                } else {
+                    0.
+                };
+                data.column_widths[index] = data.column_widths[index].max(width);
                 cells.push((index as i32 + 1, cell));
             }
             data.sheet.set_row(row, cells.drain(..));
@@ -401,6 +412,7 @@ struct ImportData {
     has_dates: bool,
     last_row: i32,
     width: usize,
+    column_widths: Vec<f64>,
     retained: usize,
 }
 
@@ -526,6 +538,14 @@ mod tests {
             assert_eq!(
                 book.get_formatted_cell_value(1, 2, 3).unwrap(),
                 "02/11/2026"
+            );
+            assert!(
+                book.workbook
+                    .worksheet(1)
+                    .unwrap()
+                    .get_column_width(3)
+                    .unwrap()
+                    >= 132.
             );
             assert_eq!(
                 cell(book, 2, 4),
@@ -690,6 +710,12 @@ impl Book {
         let tab = &mut self.model.workbook.worksheets[sheet as usize];
         let id = tab.sheet_id;
         tab.sheet_data = data.sheet;
+        for (offset, width) in data.column_widths.into_iter().enumerate() {
+            let column = offset as i32 + 1;
+            if width > tab.get_column_width(column)? {
+                tab.set_column_width(column, width)?;
+            }
+        }
         let range = GridRange::between((1, 1), (data.last_row, data.width as i32));
         let table = match self.create_table(sheet, range, &table_name, true) {
             Ok(table) => table,

@@ -10468,7 +10468,11 @@ mod tests {
         let mut app = App::new(&ctx, None, None);
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("Lançamentos.csv");
-        std::fs::write(&path, "Id;Nome;Valor\n0007;Ana;12,50\n0008;Bia;20,00\n").unwrap();
+        std::fs::write(
+            &path,
+            "Id;Nome;Valor;Data\n0007;Ana;12,50;02/12/2026\n0008;Bia;20,00;03/12/2026\n",
+        )
+        .unwrap();
         app.commands = Commands::Dados;
         frame(&mut app, &ctx, vec![]);
         let ribbon = frame(&mut app, &ctx, vec![]);
@@ -10484,6 +10488,8 @@ mod tests {
         assert_eq!(app.sheet, 1);
         assert!(app.text_import_dialog.is_none());
         assert!(app.status.starts_with("2 registros importados"));
+        let imported = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&imported, "02/12/2026").is_some());
         let book = app.model.as_ref().unwrap();
         assert_eq!(book.workbook.worksheet(1).unwrap().name, "Lançamentos");
         assert_eq!(book.get_formatted_cell_value(1, 2, 1).unwrap(), "0007");
