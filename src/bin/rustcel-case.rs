@@ -2807,6 +2807,106 @@ fn replay_print_preview(path: Option<&String>) -> book::Result<()> {
     report(&opened)
 }
 
+fn replay_native_print(args: &[String]) -> book::Result<()> {
+    use book::{PageOrientation, PagePaper, PageSettings, PrintScope};
+    use rustcel::native_print::{PrintMedia, page_interval, place_page};
+
+    let mut book = book::blank();
+    book.add_sheet("Fevereiro")?;
+    book.set_user_input(0, 1, 1, "Janeiro em retrato".into())?;
+    book.set_user_input(1, 1, 1, "Fevereiro em paisagem".into())?;
+    book.set_user_input(1, 3, 1, "Resultado".into())?;
+    book.set_user_input(1, 3, 3, "=6*7".into())?;
+    book.evaluate();
+    for sheet in [0, 1] {
+        book.edit_print_area(sheet, Some(GridRange::between((1, 1), (5, 4))))?;
+    }
+    book.edit_page_settings(
+        0,
+        PageSettings {
+            paper: PagePaper::Standard(9),
+            ..Default::default()
+        },
+    )?;
+    book.edit_page_settings(
+        1,
+        PageSettings {
+            paper: PagePaper::Standard(9),
+            orientation: PageOrientation::Landscape,
+            ..Default::default()
+        },
+    )?;
+    let document = book.print_document(PrintScope::Workbook, false)?;
+    if let [flag, path] = args
+        && flag == "--fixture"
+    {
+        return book::save(&book, Path::new(path));
+    }
+    #[cfg(windows)]
+    if let [flag, path, pages @ ..] = args
+        && flag == "--virtual-pdf"
+    {
+        use rustcel::native_print::{printer_for_test, submit};
+        let parse = |number: &str| number.parse::<usize>().map_err(|error| error.to_string());
+        let (first, last) = match pages {
+            [] => (1, document.page_count()),
+            [first, last] => (parse(first)?, parse(last)?),
+            _ => return Err("Informe a primeira e a última página.".into()),
+        };
+        let path = Path::new(path);
+        if path.exists()
+            || !path.is_absolute()
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        {
+            return Err("Escolha um novo arquivo PDF com caminho absoluto.".into());
+        }
+        let printer = printer_for_test(document.page_count(), first, last)?;
+        let report = submit(
+            &book,
+            &document,
+            "RUSTCEL impressão sintética",
+            None,
+            printer,
+            Some(path),
+            |_| {},
+        )?;
+        println!(
+            "{}",
+            json!({"pages":report.pages,"printer":report.printer,"job":report.job_id})
+        );
+        return Ok(());
+    }
+    if !args.is_empty() {
+        return Err(
+            "Use native-print [--fixture <arquivo XLSX> | --virtual-pdf <arquivo PDF> [primeira última]].".into(),
+        );
+    }
+
+    let range = page_interval(document.page_count(), 2, 2)?;
+    let pages = range
+        .map(|index| -> book::Result<_> {
+            let page = document.page(index).ok_or("Página de teste ausente.")?;
+            let media = PrintMedia::of(page)?;
+            let pdf = place_page(page.preview.paper_size, [7016, 4961], [600, 600], [34, 22])?;
+            Ok(json!({
+                "landscape": media.landscape, "paper": media.paper_code, "page": page.number,
+                "origin": pdf.origin, "raster": pdf.raster,
+            }))
+        })
+        .collect::<book::Result<Vec<_>>>()?;
+    println!(
+        "{}",
+        json!({
+            "invalid_interval": page_interval(document.page_count(), 3, 4).is_err(),
+            "pages": pages,
+            "preview_count": document.page_count(),
+        })
+    );
+    Ok(())
+}
+
 fn replay_print_scopes(args: &[String]) -> book::Result<()> {
     use book::{
         PageBreakAction, PageOrientation, PagePaper, PageSettings, PrintDocument, PrintScope,
@@ -3198,6 +3298,9 @@ fn replay_subtotal_page_breaks() -> book::Result<()> {
 
 fn run() -> book::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "native-print") {
+        return replay_native_print(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "print-scopes") {
         return replay_print_scopes(&args[1..]);
     }

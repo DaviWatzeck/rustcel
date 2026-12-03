@@ -84,27 +84,67 @@ fn export_pages<'a>(
         return Err("Escolha um intervalo válido de páginas.".into());
     }
     let mut temporary = create_export(path, expected)?;
-    let definitions = grid_style::font_definitions();
-    let mut fonts = vector::FontSet::new(&definitions)?;
-    let context = egui::Context::default();
-    context.set_fonts(definitions);
+    let mut renderer = PageRenderer::new(book, options.workbook_name, options.workbook_path)?;
     let mut document = Document::new();
-    let timestamp = chrono::Local::now();
     let count = last - first + 1;
     progress(0);
     for (done, number) in (first..=last).enumerate() {
         let page = page_at(number - 1).ok_or("A página solicitada não está disponível.")?;
-        book.workbook.worksheet(page.preview.sheet())?;
+        renderer.add_page(&mut document, page)?;
+        progress(((done + 1) * 94 / count) as u8);
+    }
+    let bytes = finish_document(document)?;
+    temporary
+        .as_file_mut()
+        .write_all(&bytes)
+        .map_err(|error| error.to_string())?;
+    progress(98);
+    publish_export(temporary, path, expected)?;
+    progress(100);
+    Ok(count)
+}
+
+pub(crate) struct PageRenderer<'a> {
+    book: &'a Book,
+    name: &'a str,
+    path: Option<&'a Path>,
+    context: egui::Context,
+    fonts: vector::FontSet,
+    timestamp: chrono::DateTime<chrono::Local>,
+}
+
+impl<'a> PageRenderer<'a> {
+    pub(crate) fn new(book: &'a Book, name: &'a str, path: Option<&'a Path>) -> Result<Self> {
+        let definitions = grid_style::font_definitions();
+        let fonts = vector::FontSet::new(&definitions)?;
+        let context = egui::Context::default();
+        context.set_fonts(definitions);
+        Ok(Self {
+            book,
+            name,
+            path,
+            context,
+            fonts,
+            timestamp: chrono::Local::now(),
+        })
+    }
+
+    pub(crate) fn add_page(
+        &mut self,
+        document: &mut Document,
+        page: DocumentPage<'_>,
+    ) -> Result<()> {
+        self.book.workbook.worksheet(page.preview.sheet())?;
         let [width, height] = page.preview.paper_size.map(|points| points as f32);
         let paper = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
         let drawing = PageDrawing {
-            book,
+            book: self.book,
             page,
-            title: options.workbook_name,
-            path: options.workbook_path,
-            timestamp: &timestamp,
+            title: self.name,
+            path: self.path,
+            timestamp: &self.timestamp,
         };
-        let output = context.run(
+        let output = self.context.run(
             egui::RawInput {
                 screen_rect: Some(paper),
                 ..Default::default()
@@ -118,22 +158,17 @@ fn export_pages<'a>(
         let settings = PageSettings::from_wh(width, height).ok_or("Tamanho de papel inválido.")?;
         let mut page = document.start_page_with(settings);
         let mut surface = page.surface();
-        vector::draw(&mut surface, &mut fonts, paper, output.shapes);
+        vector::draw(&mut surface, &mut self.fonts, paper, output.shapes);
         surface.finish();
         page.finish();
-        progress(((done + 1) * 94 / count) as u8);
+        Ok(())
     }
-    let bytes = document
+}
+
+pub(crate) fn finish_document(document: Document) -> Result<Vec<u8>> {
+    document
         .finish()
-        .map_err(|error| format!("Falha ao gerar o PDF. {error:?}"))?;
-    temporary
-        .as_file_mut()
-        .write_all(&bytes)
-        .map_err(|error| error.to_string())?;
-    progress(98);
-    publish_export(temporary, path, expected)?;
-    progress(100);
-    Ok(count)
+        .map_err(|error| format!("Falha ao renderizar as páginas. {error:?}"))
 }
 
 #[cfg(test)]

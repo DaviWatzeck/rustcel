@@ -167,10 +167,15 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | web-time 1.1.0 | MIT OR Apache-2.0 | LICENSE-APACHE (54a744942eb3fa63a74d), LICENSE-MIT (f428305bbf2e70fbd807) |
 | webbrowser 1.2.8 | MIT OR Apache-2.0 | LICENSE-APACHE (b0f7d40eaa9577d99132), LICENSE-MIT (7f0f4f8802c102d35110) |
 | weezl 0.1.12 | MIT OR Apache-2.0 | LICENSE-APACHE (769f80b5bcb42ed0af4e), LICENSE-MIT (573f5227db835cd30bbd) |
+| windows 0.62.2 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
+| windows-collections 0.3.2 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
+| windows-future 0.3.2 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | windows-link 0.2.1 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
+| windows-numerics 0.3.1 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | windows-sys 0.52.0 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | windows-sys 0.61.2 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | windows-targets 0.52.6 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
+| windows-threading 0.2.1 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | windows_x86_64_msvc 0.52.6 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | winit 0.30.13 | Apache-2.0 | LICENSE (6dc0e068dcf3a5bc8e05) |
 | write-fonts 0.48.1 | MIT OR Apache-2.0 | LICENSE-APACHE (a14f7d685a79c0f4fb64), LICENSE-MIT (8a62fa27ffdccc3df19d) |

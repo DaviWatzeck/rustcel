@@ -4,6 +4,7 @@ pub mod filter_picker;
 mod formula_rows;
 #[doc(hidden)]
 pub mod grid_style;
+pub mod native_print;
 pub mod pdf_export;
 #[doc(hidden)]
 pub mod print_render;

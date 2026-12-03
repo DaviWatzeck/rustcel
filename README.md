@@ -20,6 +20,8 @@ Clique em **Exportar PDF** na prévia para salvar todas as páginas da aba ativa
 
 Na prévia, escolha **Aba ativa**, **Seleção** ou **Pasta de trabalho inteira**. A seleção usa os intervalos escolhidos na grade. A pasta inteira segue a ordem das abas visíveis, mantém o papel e a orientação de cada uma e continua a numeração, salvo quando uma aba define um número inicial próprio. Use **Ignorar área de impressão** para abranger toda a área usada.
 
+No Windows, clique em **Imprimir…** na prévia para escolher a impressora, as páginas e as cópias no diálogo do sistema. O RUSTCEL monta as páginas em segundo plano e informa quando o trabalho é enviado à fila da impressora.
+
 ## Quebras de página
 
 Em **Layout da Página → Quebras**, escolha **Inserir quebra de página**, **Remover quebra de página** ou **Redefinir todas as quebras**. Selecione a linha abaixo ou a coluna à direita do ponto de corte para atuar em um só eixo. Ao selecionar uma célula no interior da grade, o comando atua nos dois eixos.

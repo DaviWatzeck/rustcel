@@ -142,6 +142,8 @@ enum Finished {
     TextExported(Book, PathBuf, book::Result<book::TextExportReport>),
     PrintDocumentPrepared(Book, book::Result<book::PrintDocument>),
     PdfExported(Book, PathBuf, book::Result<usize>),
+    #[cfg(windows)]
+    PrintSubmitted(Book, book::Result<rustcel::native_print::PrintReport>),
     ScenarioChanged(Book, book::Result<book::ScenarioEdit>, &'static str),
     ScenarioSummary(Book, book::Result<TabEdit>, u32),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
@@ -1396,6 +1398,23 @@ impl App {
                         format!("Uma página exportada · {file}")
                     } else {
                         format!("{count} páginas exportadas · {file}")
+                    }
+                });
+                if let Ok(status) = &notice {
+                    self.status = status.clone();
+                }
+                if let Some(dialog) = &mut self.print_preview {
+                    dialog.pdf_notice = Some(notice);
+                }
+            }
+            #[cfg(windows)]
+            Finished::PrintSubmitted(model, result) => {
+                self.model = Some(model);
+                let notice = result.map(|report| {
+                    if report.pages == 1 {
+                        format!("Uma página enviada para {}", report.printer)
+                    } else {
+                        format!("{} páginas enviadas para {}", report.pages, report.printer)
                     }
                 });
                 if let Ok(status) = &notice {

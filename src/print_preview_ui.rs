@@ -19,6 +19,8 @@ enum Action {
     Close,
     Rebuild,
     Export(RangeInclusive<usize>),
+    #[cfg(windows)]
+    Print,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,9 +86,57 @@ impl App {
                 Some(Action::Close) => self.print_preview = None,
                 Some(Action::Rebuild) => self.rebuild_print_document(ctx),
                 Some(Action::Export(pages)) => self.choose_pdf_destination(ctx, pages),
+                #[cfg(windows)]
+                Some(Action::Print) => self.choose_printer(ctx),
                 None => {}
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn choose_printer(&mut self, ctx: &egui::Context) {
+        use rustcel::native_print;
+        let Some(dialog) = &mut self.print_preview else {
+            return;
+        };
+        let Ok(document) = &dialog.result else { return };
+        let choice = match native_print::choose_printer(document.page_count()) {
+            Ok(Some(choice)) => choice,
+            Ok(None) => return,
+            Err(error) => {
+                dialog.pdf_notice = Some(Err(error));
+                return;
+            }
+        };
+        let Some(book) = self.model.take() else {
+            return;
+        };
+        let document = Arc::clone(document);
+        let title = self.title.clone();
+        let source = self.file.clone();
+        dialog.pdf_notice = None;
+        let progress = Arc::new(AtomicU8::new(0));
+        self.text_file_progress = Some(Arc::clone(&progress));
+        let repaint = ctx.clone();
+        self.start(ctx.clone(), "Enviando para a impressora…", move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                native_print::submit(
+                    &book,
+                    &document,
+                    &title,
+                    source.as_deref(),
+                    choice,
+                    None,
+                    |value| {
+                        if progress.swap(value, Ordering::Relaxed) != value {
+                            repaint.request_repaint();
+                        }
+                    },
+                )
+            }))
+            .unwrap_or_else(|_| Err("O envio para a impressora foi interrompido.".into()));
+            Finished::PrintSubmitted(book, result)
+        });
     }
 
     fn rebuild_print_document(&mut self, ctx: &egui::Context) {
@@ -221,6 +271,8 @@ impl Dialog {
         let mut close = false;
         let mut rebuild = false;
         let mut export = None;
+        #[cfg(windows)]
+        let mut print = false;
         let previous_page = self.page;
         let window = ctx.content_rect();
         let modal = egui::Modal::new(egui::Id::new("print_preview")).show(ctx, |ui| {
@@ -322,6 +374,10 @@ impl Dialog {
                     };
                     self.pdf_notice = None;
                 }
+                #[cfg(windows)]
+                if ui.button("Imprimir…").clicked() {
+                    print = true;
+                }
             });
 
             let Some(page) = document.page(self.page) else {
@@ -417,6 +473,10 @@ impl Dialog {
         } else if rebuild {
             Some(Action::Rebuild)
         } else {
+            #[cfg(windows)]
+            if print {
+                return Some(Action::Print);
+            }
             export.map(Action::Export)
         }
     }
@@ -439,6 +499,59 @@ mod tests {
             app.receive(ctx);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn print_button_routes_to_the_windows_printer_flow() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.model
+            .as_mut()
+            .unwrap()
+            .set_user_input(0, 1, 1, "Imprimir".into())
+            .unwrap();
+        app.open_print_preview();
+        let dialog = app.print_preview.as_mut().unwrap();
+        let book = app.model.as_ref().unwrap();
+        let mut frame = |events| {
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100., 730.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    action = dialog.show(ctx, book, "Teste", None);
+                },
+            );
+            (output, action)
+        };
+        frame(vec![]);
+        let (output, _) = frame(vec![]);
+        let position = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape
+                    && text.galley.text() == "Imprimir…"
+                {
+                    Some(text.pos + text.galley.size() * 0.5)
+                } else {
+                    None
+                }
+            })
+            .expect("comando de impressão visível");
+        let click = |pressed| egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(position), click(true)]);
+        let (_, action) = frame(vec![click(false)]);
+        assert!(matches!(action, Some(Action::Print)));
     }
 
     #[test]
