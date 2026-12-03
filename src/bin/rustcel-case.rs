@@ -2612,8 +2612,44 @@ fn replay_subtotal_move() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_page_breaks() -> book::Result<()> {
+    use book::PageBreakAction;
+    let mut sheet = book::blank();
+    sheet.paste_text(0, (1, 1), "Item\tValor\nA\t10\nB\t20\nC\t30")?;
+    let selection = GridRange::between((4, 3), (4, 3));
+    sheet.edit_page_breaks(0, selection, PageBreakAction::Insert)?;
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = dir.path().join("quebras.xlsx");
+    book::save(&sheet, &path)?;
+    let (mut sheet, limitations) = book::open(&path)?;
+    let (rows, columns) = sheet.page_breaks(0);
+    let row = rows.first().map(|entry| entry.before);
+    let column = columns.first().map(|entry| entry.before);
+    let mut edit = sheet
+        .edit_page_breaks(0, selection, PageBreakAction::Remove)?
+        .ok_or("Quebras não encontradas.")?;
+    let removed = sheet.page_breaks(0) == (&[], &[]);
+    edit.swap(&mut sheet)?;
+    let restored = sheet.page_breaks(0).0.first().map(|entry| entry.before);
+    println!(
+        "{}",
+        json!({
+            "column": column,
+            "data": sheet.get_formatted_cell_value(0, 4, 2)?,
+            "limitations": limitations,
+            "removed": removed,
+            "restored_row": restored,
+            "row": row,
+        })
+    );
+    Ok(())
+}
+
 fn run() -> book::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "page-breaks") {
+        return replay_page_breaks();
+    }
     if args.first().is_some_and(|arg| arg == "outline") {
         return replay_outline();
     }

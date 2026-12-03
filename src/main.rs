@@ -17,6 +17,7 @@ mod go_to;
 mod goal_seek_ui;
 mod grid_style;
 mod names_ui;
+mod page_break_ui;
 #[cfg(all(test, windows))]
 mod responsiveness_bench;
 mod save_dialog;
@@ -61,10 +62,10 @@ use rustcel::{
         self, BlockEdit, Book, ClipboardBlock, ColumnEdit, ConditionalEdit, CreateTableEdit,
         DefinedNameEdit, Dimension, DimensionEdit, FileRevision, FillDirection, Filter, FilterEdit,
         FilterTarget, FilterUpdate, GridRange, ListValidationEdit, MergeAction, MergeEdit,
-        MergeOutcome, PrintAreaEdit, RowEdit, RowVisibilityEdit, Scope, SearchAddress, SearchEdit,
-        SheetPosition, SortAppearance, SortEdit, SortLevel, SortTarget, StyleEdit, TabAction,
-        TabEdit, TextColumnsPlan, TotalFunction, TotalsEdit, TotalsInfo, ValidationConfirmation,
-        ValueEntry,
+        MergeOutcome, PageBreakAction, PageBreakEdit, PrintAreaEdit, RowEdit, RowVisibilityEdit,
+        Scope, SearchAddress, SearchEdit, SheetPosition, SortAppearance, SortEdit, SortLevel,
+        SortTarget, StyleEdit, TabAction, TabEdit, TextColumnsPlan, TotalFunction, TotalsEdit,
+        TotalsInfo, ValidationConfirmation, ValueEntry,
     },
     filter::{
         DynamicFilter, FilterCondition, FilterData, FilterOperator, FilterSelection, RankFilter,
@@ -297,6 +298,7 @@ enum SheetEdit {
     Dimension(DimensionEdit),
     Outline(book::OutlineEdit),
     PrintArea(PrintAreaEdit),
+    PageBreaks(PageBreakEdit),
     Names(DefinedNameEdit),
     Watches(book::WatchEdit),
     FormulaErrors(book::FormulaErrorEdit),
@@ -330,6 +332,7 @@ impl SheetEdit {
             Self::Outline(edit) => edit.swap(book),
             Self::Subtotals(edit) => edit.swap(book),
             Self::PrintArea(edit) => edit.swap(book),
+            Self::PageBreaks(edit) => edit.swap(book),
             Self::Names(edit) => {
                 edit.swap(book);
                 Ok(())
@@ -3222,6 +3225,33 @@ impl App {
                 .into();
             }
             Ok(None) => {}
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn change_page_breaks(&mut self, action: PageBreakAction) {
+        if !self.limitations.is_empty()
+            || (!matches!(action, PageBreakAction::Reset) && !self.require_single_area())
+        {
+            return;
+        }
+        let selection = self.selection();
+        let Some(book) = &mut self.model else { return };
+        match book.edit_page_breaks(self.sheet, selection, action) {
+            Ok(Some(edit)) => {
+                self.history.record(Some(SheetEdit::PageBreaks(edit)));
+                self.status = match action {
+                    PageBreakAction::Insert => "Quebra de página inserida.",
+                    PageBreakAction::Remove => "Quebra de página removida.",
+                    PageBreakAction::Reset => "Quebras manuais removidas da planilha.",
+                }
+                .into();
+            }
+            Ok(None) if matches!(action, PageBreakAction::Insert) => {
+                self.status =
+                    "Escolha uma posição de quebra ainda livre dentro da planilha.".into();
+            }
+            Ok(None) => self.status = "Nenhuma quebra manual na posição selecionada.".into(),
             Err(error) => self.status = error,
         }
     }
@@ -7745,7 +7775,9 @@ impl App {
                 }
                 let sheet = self.sheet;
                 let draw_audit = self.formula_audit.visible_at(self.history.current) && !editing;
-                let mut audit_rows = Vec::new();
+                let breaks = model.page_breaks(sheet);
+                let draw_breaks = !breaks.0.is_empty() || !breaks.1.is_empty();
+                let mut visible_rows = Vec::new();
                 let formula_reference = self
                     .cell_editor
                     .as_ref()
@@ -7771,14 +7803,14 @@ impl App {
                 let mut render_row = |ui: &mut egui::Ui, index: usize, merges: &VisibleMerges| {
                     let row = self.row_at(index);
                     let height = self.row_heights.height(index, ROW) * zoom;
-                    if draw_audit {
+                    if draw_audit || draw_breaks {
                         let top = ui.cursor().min.y;
                         let visible = egui::Rangef::new(
                             top.max(ui.clip_rect().top()),
                             (top + height).min(ui.clip_rect().bottom()),
                         );
                         if visible.min < visible.max {
-                            audit_rows.push((row, visible));
+                            visible_rows.push((row, visible));
                         }
                     }
                     let inherited = self.row_styles.get(&row).copied();
@@ -8244,14 +8276,19 @@ impl App {
                         Stroke::new(1.5_f32, ACCENT),
                     );
                 }
-                if draw_audit {
+                if draw_audit || draw_breaks {
                     let clip = egui::Rect::from_min_max(
                         grid_origin
                             + Vec2::new(row_header_width, header_size.y + column_outline.size()),
                         body.inner_rect.right_bottom(),
                     );
-                    self.formula_audit
-                        .draw(ui, sheet, clip, &audit_rows, &column_bounds);
+                    if draw_breaks {
+                        page_break_ui::draw(ui, clip, breaks, &visible_rows, &column_bounds);
+                    }
+                    if draw_audit {
+                        self.formula_audit
+                            .draw(ui, sheet, clip, &visible_rows, &column_bounds);
+                    }
                 }
                 if let Some(drag) = header_resize {
                     self.header_resize = Some(drag);
@@ -9475,6 +9512,52 @@ mod tests {
         app.history(&ctx, false);
         finish_job(&mut app, &ctx);
         assert_eq!(current(&app).as_deref(), Some("$B$2:$D$4"));
+    }
+
+    #[test]
+    fn page_break_menu_draws_both_axes_and_supports_undo() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Pagina;
+        app.select_cell((4, 3), false);
+        let click = |app: &mut App, label: &str| {
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+            frame(app, &ctx, vec![])
+        };
+        frame(&mut app, &ctx, vec![]);
+        click(&mut app, "Quebras");
+        click(&mut app, "Inserir quebra de página");
+        let state = |app: &App| {
+            let (rows, cols) = app.model.as_ref().unwrap().page_breaks(0);
+            (
+                rows.first().map(|r| r.before),
+                cols.first().map(|c| c.before),
+            )
+        };
+        assert_eq!(state(&app), (Some(4), Some(3)));
+        let output = frame(&mut app, &ctx, vec![]);
+        let mut axes = (false, false);
+        for item in output.shapes {
+            if let egui::Shape::LineSegment { points, stroke } = item.shape
+                && stroke.color == Color32::from_rgb(83, 104, 124)
+            {
+                axes.0 |= points[0].y == points[1].y;
+                axes.1 |= points[0].x == points[1].x;
+            }
+        }
+        assert_eq!(axes, (true, true));
+        click(&mut app, "Quebras");
+        click(&mut app, "Redefinir todas as quebras");
+        assert_eq!(state(&app), (None, None));
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(state(&app), (Some(4), Some(3)));
     }
 
     #[test]

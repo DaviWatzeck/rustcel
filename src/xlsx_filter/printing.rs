@@ -6,7 +6,10 @@ use quick_xml::{
 use std::{fs::File, io::Read};
 use zip::ZipArchive;
 
+mod page_breaks;
 mod ranges;
+pub use page_breaks::PageBreak;
+pub(crate) use page_breaks::{PageBreakAxisEdit, PageBreaks};
 pub(crate) use ranges::{PrintRanges, is_print_name};
 
 pub(crate) const PRINTER_CONTENT_TYPE: &str =
@@ -21,6 +24,7 @@ pub(crate) struct SavedPrintLayout {
     pub elements: String,
     pub printer: Option<Vec<u8>>,
     pub ranges: PrintRanges,
+    pub breaks: PageBreaks,
 }
 
 impl SavedPrintLayout {
@@ -29,6 +33,7 @@ impl SavedPrintLayout {
             && self.elements.is_empty()
             && self.printer.is_none()
             && self.ranges.is_empty()
+            && self.breaks.is_empty()
     }
 
     pub fn read(
@@ -42,6 +47,8 @@ impl SavedPrintLayout {
             "pageMargins",
             "pageSetup",
             "headerFooter",
+            "rowBreaks",
+            "colBreaks",
         ]
         .iter()
         .any(|element| xml.contains(element))
@@ -62,6 +69,18 @@ impl SavedPrintLayout {
                 }
                 Event::End(ref tag) if tag.local_name().as_ref() == "sheetPr" => {
                     inside_sheet_properties = false;
+                }
+                Event::Start(ref tag) | Event::Empty(ref tag)
+                    if !inside_sheet_properties
+                        && matches!(tag.local_name().as_ref(), "rowBreaks" | "colBreaks") =>
+                {
+                    if matches!(event, Event::Start(_)) {
+                        reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
+                    }
+                    let end = reader.buffer_position() as usize;
+                    layout
+                        .breaks
+                        .read(tag.local_name().as_ref(), &xml[start..end])?;
                 }
                 Event::Start(ref tag) | Event::Empty(ref tag)
                     if if inside_sheet_properties {
@@ -94,7 +113,7 @@ impl SavedPrintLayout {
                 _ => {}
             }
         }
-        if layout.sheet_properties.is_empty() && layout.elements.is_empty() {
+        if layout.is_empty() {
             return Ok(None);
         }
         let source = if let Some(id) = relationship {

@@ -9,7 +9,7 @@ use ironcalc::base::{
 };
 use rustcel::book::{
     CellBorders, DecimalPlaces, Dimension, FormatPatch, GridRange, MAX_ZOOM, MIN_ZOOM, MergeAction,
-    NumberFormat, NumberPreset, OutlineAction, OutlineAxis, SpecialSelection,
+    NumberFormat, NumberPreset, OutlineAction, OutlineAxis, PageBreakAction, SpecialSelection,
 };
 
 const BRAND: Color32 = Color32::from_rgb(26, 87, 61);
@@ -3538,6 +3538,30 @@ impl App {
                 {
                     self.change_print_area(None);
                     ui.close();
+                }
+            });
+            ribbon_menu(ui, editable, Icon::Print, "Quebras", |ui| {
+                let has_manual = self.model.as_ref().is_some_and(|book| {
+                    let (rows, columns) = book.page_breaks(self.sheet);
+                    rows.iter().chain(columns).any(|entry| entry.manual)
+                });
+                for (text, action, available) in [
+                    ("Inserir quebra de página", PageBreakAction::Insert, true),
+                    (
+                        "Remover quebra de página",
+                        PageBreakAction::Remove,
+                        has_manual,
+                    ),
+                    (
+                        "Redefinir todas as quebras",
+                        PageBreakAction::Reset,
+                        has_manual,
+                    ),
+                ] {
+                    if ui.add_enabled(available, egui::Button::new(text)).clicked() {
+                        self.change_page_breaks(action);
+                        ui.close();
+                    }
                 }
             });
             ribbon_menu(ui, true, Icon::Print, "Impressão salva", |ui| {

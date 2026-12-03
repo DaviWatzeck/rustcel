@@ -8,9 +8,9 @@ use crate::{
         DeletedRows, FormulaEdits, GridTransform, LAST_COLUMN, LAST_ROW, rewrite_table_templates,
     },
     xlsx_filter::{
-        self, DataValidations, IgnoredErrors, PackageMetadata, PrintRanges, SavedFilter,
-        SavedPrintLayout, SavedSort, SavedTable, ScenarioSet, SheetViewOptions, WatchCells,
-        is_print_name,
+        self, DataValidations, IgnoredErrors, PackageMetadata, PageBreakAxisEdit, PrintRanges,
+        SavedFilter, SavedPrintLayout, SavedSort, SavedTable, ScenarioSet, SheetViewOptions,
+        WatchCells, is_print_name,
     },
 };
 use chrono::{Local, NaiveDate};
@@ -50,6 +50,7 @@ mod formula_errors;
 mod names;
 mod navigation;
 mod outline;
+mod page_breaks;
 mod search;
 mod sheet_columns;
 mod sheet_rows;
@@ -62,6 +63,7 @@ mod text_import;
 mod totals;
 mod validation;
 mod watches;
+pub use crate::xlsx_filter::PageBreak;
 pub use crate::xlsx_filter::SheetPosition;
 pub use crate::xlsx_filter::{Scenario, ScenarioInput, ScenarioValue};
 pub use advanced_filter::{AdvancedFilterOptions, AdvancedFilterPlan};
@@ -92,6 +94,7 @@ pub use navigation::{
     CellAreas, CellKinds, CellScope, DifferenceAxis, SpecialCriteria, SpecialSelection,
 };
 pub use outline::{OutlineAction, OutlineAxis, OutlineEdit};
+pub use page_breaks::{PageBreakAction, PageBreakEdit};
 pub use search::{SearchAddress, SearchEdit, SearchIn, SearchOrder, SearchQuery, SearchScope};
 pub use sheet_columns::{ColumnEdit, column_edit};
 pub use sheet_rows::{insertion, selected_row_deletion};
@@ -337,6 +340,7 @@ impl DerefMut for Book {
 #[derive(Default)]
 struct CellRangeEdit {
     print: Option<PrintRanges>,
+    breaks: Option<PageBreakAxisEdit>,
     validations: Vec<(u32, DataValidations)>,
     links: Option<HashMap<(i32, i32), Link>>,
     merges: Option<Vec<MergedCell>>,
@@ -561,6 +565,10 @@ impl Book {
             });
         Ok(CellRangeEdit {
             print,
+            breaks: self
+                .print_layouts
+                .get(&sheet)
+                .and_then(|layout| layout.breaks.remap(transform)),
             validations,
             links,
             merges,
@@ -584,6 +592,10 @@ impl Book {
     }
 
     fn swap_cell_ranges(&mut self, sheet: u32, edit: &mut CellRangeEdit) {
+        if let Some(breaks) = &mut edit.breaks {
+            let layout = self.print_layouts.entry(sheet).or_default();
+            breaks.swap(&mut layout.breaks);
+        }
         if let Some(ranges) = &mut edit.print {
             std::mem::swap(
                 &mut self

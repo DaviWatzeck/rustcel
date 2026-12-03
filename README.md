@@ -10,6 +10,12 @@ Para excluir registros, aplique o filtro no cabeçalho e use **Excluir linhas vi
 
 O aplicativo sinaliza recursos de XLSX que limitam a gravação e pode abrir esses arquivos em modo de visualização.
 
+## Quebras de página
+
+Em **Layout da Página → Quebras**, escolha **Inserir quebra de página**, **Remover quebra de página** ou **Redefinir todas as quebras**. Selecione a linha abaixo ou a coluna à direita do ponto de corte para atuar em um só eixo. Ao selecionar uma célula no interior da grade, o comando atua nos dois eixos.
+
+As quebras aparecem como linhas tracejadas e são conservadas no XLSX. Ao redefinir, o RUSTCEL remove as quebras manuais e mantém as automáticas já gravadas no arquivo. **Ctrl+Z** desfaz a alteração.
+
 ## Importar texto ou CSV
 
 Em **Dados → De Texto/CSV…**, escolha um arquivo CSV, TSV ou TXT delimitado. A prévia sugere a codificação e o separador. Você pode alterar os dois, indicar se a primeira linha contém cabeçalhos e informar se números e datas no arquivo seguem o padrão brasileiro ou americano.
