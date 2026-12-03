@@ -101,7 +101,9 @@ pub use navigation::{
 };
 pub use outline::{OutlineAction, OutlineAxis, OutlineEdit};
 pub use page_breaks::{PageBreakAction, PageBreakEdit};
-pub use print_preview::{PreviewPage, PrintPreview, PrintedLine};
+pub use print_preview::{
+    DocumentPage, PreviewPage, PrintDocument, PrintPreview, PrintScope, PrintedLine,
+};
 pub use search::{SearchAddress, SearchEdit, SearchIn, SearchOrder, SearchQuery, SearchScope};
 pub use sheet_columns::{ColumnEdit, column_edit};
 pub use sheet_rows::{insertion, selected_row_deletion};

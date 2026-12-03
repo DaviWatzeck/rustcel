@@ -130,6 +130,14 @@ pub struct CellAppearance {
 }
 
 impl CellAppearance {
+    pub(crate) fn allows_text_overflow(&self) -> bool {
+        !self.alignment.wrap_text
+            && matches!(
+                self.alignment.horizontal,
+                HorizontalAlignment::General | HorizontalAlignment::Left
+            )
+    }
+
     pub fn for_monochrome_print(mut self) -> Self {
         self.fill = Color32::WHITE;
         self.has_fill = true;
@@ -427,6 +435,19 @@ impl GridCell<'_> {
             return;
         }
         let painter = ui.painter_at(rect);
+        let (leading_space, show_value) = self.paint_decoration(&painter, rect, grid_color, accent);
+        if show_value && !self.value.is_empty() {
+            painter.add(self.text_shape(rect, &painter, leading_space));
+        }
+    }
+
+    pub(crate) fn paint_decoration(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        grid_color: Color32,
+        accent: Color32,
+    ) -> (f32, bool) {
         let fill = if self.style.has_fill {
             self.style.fill
         } else {
@@ -434,7 +455,7 @@ impl GridCell<'_> {
         };
         painter.rect_filled(rect, 0., fill);
         let (leading_space, show_value) = self.conditional.map_or((0., true), |(style, theme)| {
-            conditional::draw(style, theme, &painter, rect)
+            conditional::draw(style, theme, painter, rect)
         });
         if self.in_selection && !self.active {
             painter.rect_filled(
@@ -521,12 +542,15 @@ impl GridCell<'_> {
                 );
             }
         }
-        if show_value && !self.value.is_empty() {
-            self.draw_text(rect, &painter, leading_space);
-        }
+        (leading_space, show_value)
     }
 
-    fn draw_text(self, rect: Rect, painter: &egui::Painter, leading_space: f32) {
+    pub(crate) fn text_shape(
+        self,
+        rect: Rect,
+        painter: &egui::Painter,
+        leading_space: f32,
+    ) -> egui::epaint::TextShape {
         let style = self.style;
         let mut area = rect.shrink2(Vec2::new(CELL_TEXT_INSET, 2.) * self.zoom);
         area.min.x = (area.min.x + leading_space).min(area.max.x);
@@ -592,11 +616,11 @@ impl GridCell<'_> {
             _ => area.bottom() - galley.size().y,
         };
         let last_fitting_y = (rect.bottom() - galley.size().y).max(rect.top());
-        painter.galley(
+        egui::epaint::TextShape::new(
             egui::pos2(x.max(area.left()), y.max(area.top()).min(last_fitting_y)),
             galley,
             color,
-        );
+        )
     }
 }
 

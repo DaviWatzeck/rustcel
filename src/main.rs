@@ -140,6 +140,7 @@ enum Finished {
     TextPreviewUpdated(Book, book::Result<book::TextPreview>),
     TextImported(Book, book::Result<book::ImportedTextEdit>, u32),
     TextExported(Book, PathBuf, book::Result<book::TextExportReport>),
+    PrintDocumentPrepared(Book, book::Result<book::PrintDocument>),
     PdfExported(Book, PathBuf, book::Result<usize>),
     ScenarioChanged(Book, book::Result<book::ScenarioEdit>, &'static str),
     ScenarioSummary(Book, book::Result<TabEdit>, u32),
@@ -1379,6 +1380,12 @@ impl App {
                             dialog.error = Some(error);
                         }
                     }
+                }
+            }
+            Finished::PrintDocumentPrepared(model, result) => {
+                self.model = Some(model);
+                if let Some(dialog) = &mut self.print_preview {
+                    dialog.set_document(result);
                 }
             }
             Finished::PdfExported(model, path, result) => {

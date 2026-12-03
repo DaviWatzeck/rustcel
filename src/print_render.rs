@@ -1,9 +1,10 @@
 use crate::{
-    book::{Book, HeaderFooterSections, PreviewPage, PrintPreview, PrintedLine},
+    book::{Book, DocumentPage, HeaderFooterSections, PreviewPage, PrintPreview, PrintedLine},
     grid_style::{self, CellAppearance, CellKind, GridCell},
 };
 use eframe::egui::{self, Align, Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
 use ironcalc::base::expressions::utils::number_to_column;
+use ironcalc::base::types::Cell;
 use std::{collections::HashMap, path::Path};
 
 const INK: Color32 = Color32::from_gray(36);
@@ -11,9 +12,7 @@ const ACCENT: Color32 = Color32::from_rgb(24, 103, 65);
 
 pub struct PageDrawing<'a> {
     pub book: &'a Book,
-    pub preview: &'a PrintPreview,
-    pub index: usize,
-    pub row_styles: &'a HashMap<i32, i32>,
+    pub page: DocumentPage<'a>,
     pub title: &'a str,
     pub path: Option<&'a Path>,
     pub timestamp: &'a chrono::DateTime<chrono::Local>,
@@ -21,38 +20,42 @@ pub struct PageDrawing<'a> {
 
 impl PageDrawing<'_> {
     pub fn paint(&self, ui: &mut egui::Ui, paper: Rect, zoom: f32) {
-        let Some(page) = self.preview.page(self.index) else {
+        let DocumentPage {
+            preview,
+            index,
+            number,
+            total,
+        } = self.page;
+        let Some(page) = preview.page(index) else {
             return;
         };
-        let sheet_index = self.preview.sheet();
+        let sheet_index = preview.sheet();
         let Ok(worksheet) = self.book.workbook.worksheet(sheet_index) else {
             return;
         };
         SheetPage {
             book: self.book,
             index: sheet_index,
-            row_styles: self.row_styles,
             paper,
             zoom,
         }
-        .paint(ui, self.preview, &page);
+        .paint(ui, preview, &page);
         let fields = HeaderFields {
-            number: page.number,
-            count: self.preview.page_count(),
+            number,
+            count: total,
             title: self.title,
             path: self.path,
             sheet: &worksheet.name,
             date: self.timestamp.format("%d/%m/%Y").to_string(),
             time: self.timestamp.format("%H:%M").to_string(),
         };
-        paint_header_footer(ui, self.preview, self.index, paper, zoom, &fields);
+        paint_header_footer(ui, preview, index, paper, zoom, &fields);
     }
 }
 
 struct SheetPage<'a> {
     book: &'a Book,
     index: u32,
-    row_styles: &'a HashMap<i32, i32>,
     paper: Rect,
     zoom: f32,
 }
@@ -143,8 +146,21 @@ impl SheetPage<'_> {
 
         let monochrome = preview.settings.black_and_white;
         let mut styles = HashMap::new();
+        let mut text_shapes = Vec::new();
+        let mut text_limits = vec![0.; columns.len()];
         for row in rows {
-            for col in &columns {
+            let mut limit = columns.last().map_or(0., |col| col.end);
+            for (index, col) in columns.iter().enumerate().rev() {
+                text_limits[index] = limit;
+                if merged.contains_key(&(row.index, col.index))
+                    || worksheet
+                        .cell(row.index, col.index)
+                        .is_some_and(|cell| !matches!(&*cell, Cell::EmptyCell { .. }))
+                {
+                    limit = col.start;
+                }
+            }
+            for (index, col) in columns.iter().enumerate() {
                 let (cell_rect, value_row, value_col, show_value) =
                     match merged.get(&(row.index, col.index)) {
                         Some(Some(part)) => *part,
@@ -158,7 +174,7 @@ impl SheetPage<'_> {
                 let style_index = cell
                     .as_deref()
                     .map(|cell| cell.get_style())
-                    .or_else(|| self.row_styles.get(&value_row).copied())
+                    .or_else(|| preview.row_styles.get(&value_row).copied())
                     .or_else(|| {
                         worksheet
                             .cols
@@ -215,7 +231,7 @@ impl SheetPage<'_> {
                                 )
                             }
                         });
-                GridCell {
+                let cell = GridCell {
                     zoom: points * 0.75,
                     value,
                     kind,
@@ -229,8 +245,27 @@ impl SheetPage<'_> {
                     grid_lines: preview.settings.print_grid_lines,
                     table_fill: None,
                     trailing_space: 0.,
+                };
+                let painter = ui.painter_at(cell_rect);
+                let (leading, shows_value) =
+                    cell.paint_decoration(&painter, cell_rect, Color32::from_gray(210), ACCENT);
+                if shows_value && !cell.value.is_empty() {
+                    let mut text_rect = cell_rect;
+                    if kind == CellKind::Text
+                        && style.allows_text_overflow()
+                        && !merged.contains_key(&(row.index, col.index))
+                    {
+                        text_rect.max.x = text_rect
+                            .max
+                            .x
+                            .max(origin.x + text_limits[index] as f32 * points);
+                    }
+                    let text = cell.text_shape(text_rect, &painter, leading);
+                    text_shapes.push((text_rect, text));
                 }
-                .paint(ui, cell_rect, Color32::from_gray(210), ACCENT);
+            }
+            for (text_rect, text) in text_shapes.drain(..) {
+                ui.painter_at(text_rect).add(text);
             }
         }
         ui.set_clip_rect(parent_clip);
@@ -418,6 +453,66 @@ fn header_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printed_text_can_extend_through_empty_cells_up_to_the_next_value() {
+        use crate::book::{GridRange, PrintScope, blank};
+        let mut book = blank();
+        let heading = "Relatório detalhado de fevereiro";
+        book.set_user_input(0, 1, 1, heading.into()).unwrap();
+        book.edit_print_area(0, Some(GridRange::between((1, 1), (1, 5))))
+            .unwrap();
+        let render = |book: &Book| {
+            let preview = book
+                .print_document(PrintScope::ActiveSheet(0), false)
+                .unwrap();
+            let page = preview.page(0).unwrap();
+            let [width, height] = page.preview.paper_size.map(|points| points as f32);
+            let paper = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            let ctx = egui::Context::default();
+            grid_style::configure_fonts(&ctx);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(paper),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            PageDrawing {
+                                book,
+                                page,
+                                title: "Pasta.xlsx",
+                                path: None,
+                                timestamp: &chrono::Local::now(),
+                            }
+                            .paint(ui, paper, 1.);
+                        });
+                },
+            );
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some(
+                        text.galley
+                            .rows
+                            .iter()
+                            .flat_map(|row| row.glyphs.iter().map(|glyph| glyph.chr))
+                            .collect::<String>(),
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(render(&book), [heading]);
+        book.set_user_input(0, 1, 2, "Limite".into()).unwrap();
+        let values = render(&book);
+        assert_eq!(values.len(), 2);
+        assert!(values[0].ends_with('…'), "{values:?}");
+        assert_eq!(values[1], "Limite");
+    }
 
     #[test]
     fn expands_header_fields_escapes_and_page_offsets() {

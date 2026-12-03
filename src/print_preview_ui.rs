@@ -1,12 +1,11 @@
 use super::{App, Finished, save_dialog};
 use eframe::egui::{self, Align, Color32, Key, Modifiers, Rect, Sense, Vec2};
 use rustcel::{
-    book::{Book, FileRevision, PrintPreview},
+    book::{Book, FileRevision, GridRange, PrintDocument, PrintScope},
     pdf_export::{self, PdfOptions},
     print_render::PageDrawing,
 };
 use std::{
-    collections::HashMap,
     fs, io,
     ops::RangeInclusive,
     path::{Path, PathBuf},
@@ -18,12 +17,33 @@ use std::{
 
 enum Action {
     Close,
+    Rebuild,
     Export(RangeInclusive<usize>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    ActiveSheet,
+    Selection,
+    Workbook,
+}
+
+impl Scope {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ActiveSheet => "Aba ativa",
+            Self::Selection => "Seleção",
+            Self::Workbook => "Pasta de trabalho inteira",
+        }
+    }
 }
 
 pub(super) struct Dialog {
     sheet: u32,
-    result: Result<Arc<PrintPreview>, String>,
+    selection: Arc<[GridRange]>,
+    scope: Scope,
+    ignore_area: bool,
+    result: Result<Arc<PrintDocument>, String>,
     page: usize,
     reading_zoom: bool,
     export_pages: Option<(usize, usize)>,
@@ -35,9 +55,18 @@ impl App {
         if self.task.is_none()
             && let Some(book) = &self.model
         {
+            let selection = self.selection_areas.as_ref().map_or_else(
+                || Arc::from([self.selection()]),
+                |areas| areas.rectangles().collect::<Arc<[_]>>(),
+            );
             self.print_preview = Some(Dialog {
                 sheet: self.sheet,
-                result: book.print_preview(self.sheet).map(Arc::new),
+                selection,
+                scope: Scope::ActiveSheet,
+                ignore_area: false,
+                result: book
+                    .print_document(PrintScope::ActiveSheet(self.sheet), false)
+                    .map(Arc::new),
                 page: 0,
                 reading_zoom: false,
                 export_pages: None,
@@ -51,18 +80,41 @@ impl App {
             return;
         }
         if let (Some(dialog), Some(book)) = (&mut self.print_preview, &self.model) {
-            match dialog.show(
-                ctx,
-                book,
-                &self.title,
-                self.file.as_deref(),
-                &self.row_styles,
-            ) {
+            match dialog.show(ctx, book, &self.title, self.file.as_deref()) {
                 Some(Action::Close) => self.print_preview = None,
+                Some(Action::Rebuild) => self.rebuild_print_document(ctx),
                 Some(Action::Export(pages)) => self.choose_pdf_destination(ctx, pages),
                 None => {}
             }
         }
+    }
+
+    fn rebuild_print_document(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &self.print_preview else {
+            return;
+        };
+        let Some(book) = self.model.take() else {
+            return;
+        };
+        let sheet = dialog.sheet;
+        let selection = Arc::clone(&dialog.selection);
+        let scope = dialog.scope;
+        let ignore_area = dialog.ignore_area;
+        self.start(ctx.clone(), "Preparando páginas…", move || {
+            let scope = match scope {
+                Scope::ActiveSheet => PrintScope::ActiveSheet(sheet),
+                Scope::Selection => PrintScope::Selection {
+                    sheet,
+                    areas: &selection,
+                },
+                Scope::Workbook => PrintScope::Workbook,
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                book.print_document(scope, ignore_area)
+            }))
+            .unwrap_or_else(|_| Err("A preparação das páginas foi interrompida.".into()));
+            Finished::PrintDocumentPrepared(book, result)
+        });
     }
 
     fn choose_pdf_destination(&mut self, ctx: &egui::Context, pages: RangeInclusive<usize>) {
@@ -76,9 +128,16 @@ impl App {
         else {
             return;
         };
-        let name = sheet
-            .name
-            .replace(['<', '>', ':', '"', '/', '\\', '|', '?', '*'], "_");
+        let name = if dialog.scope == Scope::Workbook {
+            self.file
+                .as_deref()
+                .and_then(Path::file_stem)
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(&self.title)
+        } else {
+            &sheet.name
+        }
+        .replace(['<', '>', ':', '"', '/', '\\', '|', '?', '*'], "_");
         let directory = self.file.as_deref().and_then(Path::parent);
         match save_dialog::select_pdf(&name, directory) {
             Ok(Some(path)) => self.start_pdf_export(ctx, path, pages),
@@ -121,7 +180,7 @@ impl App {
         let repaint = ctx.clone();
         self.start(ctx.clone(), "Exportando PDF…", move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                pdf_export::export(
+                pdf_export::export_document(
                     &book,
                     &preview,
                     PdfOptions {
@@ -145,18 +204,22 @@ impl App {
 }
 
 impl Dialog {
+    pub(super) fn set_document(&mut self, result: Result<PrintDocument, String>) {
+        self.result = result.map(Arc::new);
+        self.page = 0;
+        self.export_pages = None;
+        self.pdf_notice = None;
+    }
+
     fn show(
         &mut self,
         ctx: &egui::Context,
         book: &Book,
         title: &str,
         path: Option<&Path>,
-        row_styles: &HashMap<i32, i32>,
     ) -> Option<Action> {
-        let Ok(worksheet) = book.workbook.worksheet(self.sheet) else {
-            return Some(Action::Close);
-        };
         let mut close = false;
+        let mut rebuild = false;
         let mut export = None;
         let previous_page = self.page;
         let window = ctx.content_rect();
@@ -168,12 +231,31 @@ impl Dialog {
                     close = ui.button("Fechar").clicked();
                 });
             });
-            ui.label(&worksheet.name);
-            let preview = match &self.result {
-                Ok(preview) if preview.page_count() > 0 => preview,
+            let controls = ui.horizontal_wrapped(|ui| {
+                let previous = self.scope;
+                egui::ComboBox::from_id_salt("print_scope")
+                    .selected_text(self.scope.label())
+                    .show_ui(ui, |ui| {
+                        for scope in [Scope::ActiveSheet, Scope::Selection, Scope::Workbook] {
+                            ui.selectable_value(&mut self.scope, scope, scope.label());
+                        }
+                    });
+                rebuild |= self.scope != previous;
+                rebuild |= ui
+                    .add_enabled(
+                        self.scope != Scope::Selection,
+                        egui::Checkbox::new(&mut self.ignore_area, "Ignorar área de impressão"),
+                    )
+                    .changed();
+            });
+            if rebuild {
+                return;
+            }
+            let document = match &self.result {
+                Ok(document) if document.page_count() > 0 => document,
                 Ok(_) => {
                     ui.separator();
-                    ui.label("Nenhuma célula visível na área de impressão desta aba.");
+                    ui.label("Nenhuma página para imprimir neste escopo.");
                     return;
                 }
                 Err(error) => {
@@ -183,7 +265,7 @@ impl Dialog {
                 }
             };
 
-            let count = preview.page_count();
+            let count = document.page_count();
             if !ctx.wants_keyboard_input() {
                 let delta = ctx.input_mut(|input| {
                     if input.consume_key(Modifiers::NONE, Key::PageDown) {
@@ -222,12 +304,6 @@ impl Dialog {
                 {
                     self.page += 1;
                 }
-                ui.separator();
-                ui.weak(format!(
-                    "{}  ·  {:.0}%",
-                    preview.paper_name,
-                    preview.scale * 100.
-                ));
                 if ui
                     .button(if self.reading_zoom {
                         "Ajustar à página"
@@ -248,7 +324,20 @@ impl Dialog {
                 }
             });
 
-            let mut controls_height = 0.;
+            let Some(page) = document.page(self.page) else {
+                return;
+            };
+            let preview = page.preview;
+            let Ok(sheet) = book.workbook.worksheet(preview.sheet()) else {
+                return;
+            };
+            let paper_info = ui.label(format!(
+                "{}  ·  {}  ·  {:.0}%",
+                sheet.name,
+                preview.paper_name,
+                preview.scale * 100.
+            ));
+            let mut controls_height = controls.response.rect.height() + paper_info.rect.height();
             if let Some((first, last)) = &mut self.export_pages {
                 let controls = ui.horizontal_wrapped(|ui| {
                     ui.label("Páginas");
@@ -297,9 +386,7 @@ impl Dialog {
                 ui.painter().rect_filled(paper, 0., Color32::WHITE);
                 PageDrawing {
                     book,
-                    preview,
-                    index: self.page,
-                    row_styles,
+                    page,
                     title,
                     path,
                     timestamp: &chrono::Local::now(),
@@ -327,6 +414,8 @@ impl Dialog {
         });
         if close || modal.should_close() {
             Some(Action::Close)
+        } else if rebuild {
+            Some(Action::Rebuild)
         } else {
             export.map(Action::Export)
         }
@@ -338,6 +427,54 @@ mod tests {
     use super::*;
     use eframe::egui::Pos2;
     use std::time::{Duration, Instant};
+
+    fn finish_print_task(app: &mut App, ctx: &egui::Context) {
+        assert!(app.task.is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.task.is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "impressão de teste demorou demais"
+            );
+            app.receive(ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn switching_document_scope_rebuilds_only_the_preview_and_resets_the_page_interval() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let book = app.model.as_mut().unwrap();
+        book.set_user_input(0, 1, 1, "Primeira aba".into()).unwrap();
+        book.set_user_input(0, 3, 2, "Selecionada".into()).unwrap();
+        book.add_sheet("Segunda").unwrap();
+        book.set_user_input(1, 1, 1, "Outra aba".into()).unwrap();
+        app.active = (3, 2);
+        app.selection_end = (3, 2);
+        app.open_print_preview();
+        let dialog = app.print_preview.as_mut().unwrap();
+        dialog.scope = Scope::Workbook;
+        dialog.export_pages = Some((1, 1));
+        app.rebuild_print_document(&ctx);
+        finish_print_task(&mut app, &ctx);
+        let dialog = app.print_preview.as_mut().unwrap();
+        let document = dialog.result.as_ref().unwrap();
+        assert_eq!(document.page_count(), 2);
+        assert_eq!(document.page(1).unwrap().preview.sheet(), 1);
+        assert!(dialog.export_pages.is_none());
+        dialog.page = 1;
+        dialog.scope = Scope::Selection;
+        app.rebuild_print_document(&ctx);
+        finish_print_task(&mut app, &ctx);
+        let dialog = app.print_preview.as_ref().unwrap();
+        assert_eq!(dialog.page, 0);
+        let page = dialog.result.as_ref().unwrap().page(0).unwrap();
+        let body = page.preview.page(page.index).unwrap().body;
+        assert_eq!(body, GridRange::between((3, 2), (3, 2)));
+        assert_eq!(app.sheet, 0);
+        assert_eq!(app.active, (3, 2));
+    }
 
     #[test]
     fn pdf_background_job_returns_to_the_same_workbook_without_dirtying_it() {
@@ -353,13 +490,7 @@ mod tests {
         let path = dir.path().join("Saída.pdf");
         let revision = app.history.current;
         app.start_pdf_export(&ctx, path.clone(), 1..=1);
-        assert!(app.task.is_some());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while app.task.is_some() {
-            assert!(Instant::now() < deadline, "PDF de teste demorou demais");
-            app.receive(&ctx);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        finish_print_task(&mut app, &ctx);
         assert_eq!(app.history.current, revision);
         assert_eq!(
             app.model

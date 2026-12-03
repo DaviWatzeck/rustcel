@@ -18,6 +18,8 @@ Com o tamanho de papel definido como padrão da impressora, o RUSTCEL usa A4 na 
 
 Clique em **Exportar PDF** na prévia para salvar todas as páginas da aba ativa ou um intervalo. O PDF usa a paginação mostrada no RUSTCEL e preserva o texto selecionável e a numeração original das páginas escolhidas.
 
+Na prévia, escolha **Aba ativa**, **Seleção** ou **Pasta de trabalho inteira**. A seleção usa os intervalos escolhidos na grade. A pasta inteira segue a ordem das abas visíveis, mantém o papel e a orientação de cada uma e continua a numeração, salvo quando uma aba define um número inicial próprio. Use **Ignorar área de impressão** para abranger toda a área usada.
+
 ## Quebras de página
 
 Em **Layout da Página → Quebras**, escolha **Inserir quebra de página**, **Remover quebra de página** ou **Redefinir todas as quebras**. Selecione a linha abaixo ou a coluna à direita do ponto de corte para atuar em um só eixo. Ao selecionar uma célula no interior da grade, o comando atua nos dois eixos.

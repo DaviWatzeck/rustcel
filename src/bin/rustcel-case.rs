@@ -2807,6 +2807,156 @@ fn replay_print_preview(path: Option<&String>) -> book::Result<()> {
     report(&opened)
 }
 
+fn replay_print_scopes(args: &[String]) -> book::Result<()> {
+    use book::{
+        PageBreakAction, PageOrientation, PagePaper, PageSettings, PrintDocument, PrintScope,
+    };
+    use ironcalc::base::types::SheetState;
+    use rustcel::pdf_export::{PdfOptions, export_document};
+
+    let summarize = |document: &PrintDocument| {
+        (0..document.page_count().min(12))
+            .filter_map(|index| document.page(index))
+            .map(|page| {
+                json!({
+                    "landscape": page.preview.paper_size[0] > page.preview.paper_size[1],
+                    "number": page.number,
+                    "sheet": page.preview.sheet(),
+                    "total": page.total,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let write = |book: &book::Book, doc: &PrintDocument, input: Option<&Path>, path: &Path| {
+        let name = input
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or("Escopos.xlsx");
+        export_document(
+            book,
+            doc,
+            PdfOptions {
+                pages: 1..=doc.page_count(),
+                workbook_name: name,
+                workbook_path: input,
+            },
+            path,
+            None,
+            |_| {},
+        )
+    };
+
+    if let [input, output, scope, rest @ ..] = args {
+        let input = Path::new(input);
+        let (book, _) = book::open(input)?;
+        let selection = rest
+            .iter()
+            .filter(|arg| *arg != "--ignore-area")
+            .map(|range| {
+                let mut coordinates = range.split(',').map(|value| value.parse::<i32>());
+                match (
+                    coordinates.next(),
+                    coordinates.next(),
+                    coordinates.next(),
+                    coordinates.next(),
+                    coordinates.next(),
+                ) {
+                    (Some(Ok(top)), Some(Ok(left)), Some(Ok(bottom)), Some(Ok(right)), None) => {
+                        Ok(GridRange {
+                            top,
+                            bottom,
+                            left,
+                            right,
+                        })
+                    }
+                    _ => Err(
+                        "Use coordenadas início-linha,início-coluna,fim-linha,fim-coluna."
+                            .to_owned(),
+                    ),
+                }
+            })
+            .collect::<book::Result<Vec<_>>>()?;
+        let scope = match scope.as_str() {
+            "workbook" => PrintScope::Workbook,
+            "selection" => PrintScope::Selection {
+                sheet: 0,
+                areas: &selection,
+            },
+            "sheet" => PrintScope::ActiveSheet(0),
+            _ => return Err("Escopo inválido.".into()),
+        };
+        let doc = book.print_document(scope, rest.iter().any(|arg| arg == "--ignore-area"))?;
+        let pages = write(&book, &doc, Some(input), Path::new(output))?;
+        println!("{}", json!({ "exported": pages, "pages": summarize(&doc) }));
+        return Ok(());
+    }
+    if !args.is_empty() {
+        return Err("Use print-scopes <xlsx> <pdf> <workbook|selection|sheet> [intervalos] [--ignore-area].".into());
+    }
+    let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.add_sheet("Fevereiro")?;
+    book.add_sheet("Oculta")?;
+    book.add_sheet("Sem dados")?;
+    book.workbook.worksheets[2].state = SheetState::Hidden;
+    book.paste_text(0, (1, 1), "Título\nPrimeira parte\nSegunda parte")?;
+    book.set_user_input(0, 5, 3, "Escolha".into())?;
+    book.set_user_input(1, 1, 1, "Fevereiro".into())?;
+    book.set_user_input(2, 1, 1, "Dados ocultos".into())?;
+    book.edit_print_area(0, Some(GridRange::between((1, 1), (3, 1))))?;
+    book.edit_print_titles(0, "$1:$1", "$A:$A")?;
+    book.edit_page_breaks(
+        0,
+        GridRange::between((3, 1), (3, 1)),
+        PageBreakAction::Insert,
+    )?;
+    book.edit_page_settings(
+        0,
+        PageSettings {
+            first_page_number: Some(7),
+            ..Default::default()
+        },
+    )?;
+    book.edit_page_settings(
+        1,
+        PageSettings {
+            paper: PagePaper::Standard(9),
+            orientation: PageOrientation::Landscape,
+            ..Default::default()
+        },
+    )?;
+    let doc = book.print_document(PrintScope::Workbook, false)?;
+    let picked = [GridRange::between((5, 3), (5, 3))];
+    let selection = book.print_document(
+        PrintScope::Selection {
+            sheet: 0,
+            areas: &picked,
+        },
+        false,
+    )?;
+    let page = selection.page(0).ok_or("A seleção não foi paginada.")?;
+    let bounds = page
+        .preview
+        .page(page.index)
+        .ok_or("Página da seleção ausente.")?
+        .body;
+    let output = temp.path().join("Pasta.pdf");
+    let count = write(&book, &doc, None, &output)?;
+    let bytes = std::fs::read(&output).map_err(|error| error.to_string())?;
+    println!(
+        "{}",
+        json!({
+            "exported": count,
+            "pages": summarize(&doc),
+            "pdf": bytes.starts_with(b"%PDF-"),
+            "saved_area": book.print_area_reference(0),
+            "selection_exact": bounds == picked[0],
+            "selection_pages": selection.page_count(),
+        })
+    );
+    Ok(())
+}
+
 fn replay_pdf_export(args: &[String]) -> book::Result<()> {
     use book::{HeaderFooterSettings, PageBreakAction, PagePaper, PageSettings};
     use rustcel::pdf_export::{PdfOptions, export};
@@ -3048,6 +3198,9 @@ fn replay_subtotal_page_breaks() -> book::Result<()> {
 
 fn run() -> book::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "print-scopes") {
+        return replay_print_scopes(&args[1..]);
+    }
     if args.first().is_some_and(|arg| arg == "pdf-export") {
         return replay_pdf_export(&args[1..]);
     }

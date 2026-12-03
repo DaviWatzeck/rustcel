@@ -1,6 +1,6 @@
 use crate::{
     book::{
-        Book, FileRevision, PrintPreview, Result,
+        Book, DocumentPage, FileRevision, PrintDocument, PrintPreview, Result,
         export_file::{create_export, publish_export},
     },
     grid_style,
@@ -26,6 +26,45 @@ pub fn export(
     options: PdfOptions<'_>,
     path: &Path,
     expected: Option<FileRevision>,
+    progress: impl FnMut(u8),
+) -> Result<usize> {
+    export_pages(
+        book,
+        preview.page_count(),
+        |index| DocumentPage::single_sheet(preview, index),
+        options,
+        path,
+        expected,
+        progress,
+    )
+}
+
+pub fn export_document(
+    book: &Book,
+    document: &PrintDocument,
+    options: PdfOptions<'_>,
+    path: &Path,
+    expected: Option<FileRevision>,
+    progress: impl FnMut(u8),
+) -> Result<usize> {
+    export_pages(
+        book,
+        document.page_count(),
+        |index| document.page(index),
+        options,
+        path,
+        expected,
+        progress,
+    )
+}
+
+fn export_pages<'a>(
+    book: &Book,
+    page_count: usize,
+    page_at: impl Fn(usize) -> Option<DocumentPage<'a>>,
+    options: PdfOptions<'_>,
+    path: &Path,
+    expected: Option<FileRevision>,
     mut progress: impl FnMut(u8),
 ) -> Result<usize> {
     if !path
@@ -41,33 +80,26 @@ pub fn export(
         return Err("Escolha um arquivo diferente da pasta de trabalho aberta.".into());
     }
     let (first, last) = options.pages.into_inner();
-    if first == 0 || last < first || last > preview.page_count() {
+    if first == 0 || last < first || last > page_count {
         return Err("Escolha um intervalo válido de páginas.".into());
     }
     let mut temporary = create_export(path, expected)?;
-    let sheet = book.workbook.worksheet(preview.sheet())?;
-    let row_styles = sheet
-        .rows
-        .iter()
-        .filter(|row| row.custom_format)
-        .map(|row| (row.r, row.s))
-        .collect();
     let definitions = grid_style::font_definitions();
     let mut fonts = vector::FontSet::new(&definitions)?;
     let context = egui::Context::default();
     context.set_fonts(definitions);
-    let [width, height] = preview.paper_size.map(|points| points as f32);
-    let paper = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
     let mut document = Document::new();
     let timestamp = chrono::Local::now();
     let count = last - first + 1;
     progress(0);
     for (done, number) in (first..=last).enumerate() {
+        let page = page_at(number - 1).ok_or("A página solicitada não está disponível.")?;
+        book.workbook.worksheet(page.preview.sheet())?;
+        let [width, height] = page.preview.paper_size.map(|points| points as f32);
+        let paper = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
         let drawing = PageDrawing {
             book,
-            preview,
-            index: number - 1,
-            row_styles: &row_styles,
+            page,
             title: options.workbook_name,
             path: options.workbook_path,
             timestamp: &timestamp,

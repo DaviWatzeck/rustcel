@@ -3,12 +3,89 @@ use super::{
     PagePaper, PageSettings, PrintCellErrors, PrintPageOrder, PrintScaleMode, Result,
     evaluated_formula_error,
 };
-use ironcalc::base::types::{Cell, SpillValue};
-use std::ops::Range;
+use crate::formula_rows::{LAST_COLUMN, LAST_ROW};
+use ironcalc::base::types::{Cell, SheetState, SpillValue, Worksheet};
+use std::{collections::HashMap, ops::Range};
 
 const POINTS_PER_INCH: f64 = 72.;
 const ROW_HEADING_WIDTH: f64 = 24.;
 const COLUMN_HEADING_HEIGHT: f64 = 15.;
+
+pub enum PrintScope<'a> {
+    ActiveSheet(u32),
+    Selection { sheet: u32, areas: &'a [GridRange] },
+    Workbook,
+}
+
+#[derive(Default)]
+pub struct PrintDocument {
+    sheets: Vec<DocumentSheet>,
+}
+
+struct DocumentSheet {
+    preview: PrintPreview,
+    end: usize,
+    first_number: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct DocumentPage<'a> {
+    pub preview: &'a PrintPreview,
+    pub index: usize,
+    pub number: i64,
+    pub total: usize,
+}
+
+impl PrintDocument {
+    fn push(&mut self, preview: PrintPreview) {
+        let count = preview.page_count();
+        if count == 0 {
+            return;
+        }
+        let first_number = preview
+            .settings
+            .first_page_number
+            .map(i64::from)
+            .or_else(|| {
+                self.sheets
+                    .last()
+                    .map(|sheet| sheet.first_number + sheet.preview.page_count() as i64)
+            })
+            .unwrap_or(1);
+        self.sheets.push(DocumentSheet {
+            preview,
+            end: self.page_count() + count,
+            first_number,
+        });
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.sheets.last().map_or(0, |sheet| sheet.end)
+    }
+
+    pub fn page(&self, index: usize) -> Option<DocumentPage<'_>> {
+        let sheet_index = self.sheets.partition_point(|sheet| sheet.end <= index);
+        let sheet = self.sheets.get(sheet_index)?;
+        let index = index - (sheet.end - sheet.preview.page_count());
+        Some(DocumentPage {
+            preview: &sheet.preview,
+            index,
+            number: sheet.first_number + index as i64,
+            total: self.page_count(),
+        })
+    }
+}
+
+impl<'a> DocumentPage<'a> {
+    pub(crate) fn single_sheet(preview: &'a PrintPreview, index: usize) -> Option<Self> {
+        (index < preview.page_count()).then(|| Self {
+            preview,
+            index,
+            number: i64::from(preview.settings.first_page_number.unwrap_or(1)) + index as i64,
+            total: preview.page_count(),
+        })
+    }
+}
 
 pub struct PrintPreview {
     sheet: u32,
@@ -18,6 +95,7 @@ pub struct PrintPreview {
     pub scale: f64,
     header_footer: HeaderFooterSettings,
     rows: Axis,
+    pub(crate) row_styles: HashMap<i32, i32>,
     columns: Axis,
     areas: Vec<AreaPages>,
 }
@@ -39,9 +117,15 @@ pub struct PrintedLine {
     pub end: f64,
 }
 
-#[derive(Default)]
-struct Axis {
-    offsets: Vec<f64>,
+enum Axis {
+    Dense(Vec<f64>),
+    Runs(Vec<AxisRun>),
+}
+
+struct AxisRun {
+    start: i32,
+    offset: f64,
+    size: f64,
 }
 
 #[derive(Clone)]
@@ -58,7 +142,76 @@ struct AreaPages {
 
 impl Book {
     pub fn print_preview(&self, sheet: u32) -> Result<PrintPreview> {
+        self.print_sheet_preview(sheet, None, false)
+    }
+
+    pub fn print_document(
+        &self,
+        scope: PrintScope<'_>,
+        ignore_area: bool,
+    ) -> Result<PrintDocument> {
+        let mut document = PrintDocument::default();
+        match scope {
+            PrintScope::ActiveSheet(sheet) => {
+                document.push(self.print_sheet_preview(sheet, None, ignore_area)?);
+            }
+            PrintScope::Selection { sheet, areas } => {
+                document.push(self.print_sheet_preview(sheet, Some(areas), true)?);
+            }
+            PrintScope::Workbook => {
+                for (index, sheet) in self.workbook.worksheets.iter().enumerate() {
+                    let sheet_number = index as u32;
+                    let has_area = !ignore_area
+                        && self
+                            .print_layouts
+                            .get(&sheet_number)
+                            .is_some_and(|layout| layout.ranges.has("_xlnm.Print_Area"));
+                    if sheet.state == SheetState::Visible
+                        && (!sheet.sheet_data.is_empty() || has_area)
+                    {
+                        let preview = self
+                            .print_sheet_preview(sheet_number, None, ignore_area)
+                            .map_err(|error| format!("Aba «{}». {error}", sheet.name))?;
+                        document.push(preview);
+                    }
+                }
+            }
+        }
+        Ok(document)
+    }
+
+    fn print_sheet_preview(
+        &self,
+        sheet: u32,
+        selection: Option<&[GridRange]>,
+        ignore_area: bool,
+    ) -> Result<PrintPreview> {
         let worksheet = self.workbook.worksheet(sheet)?;
+        let ranges = self.print_layouts.get(&sheet).map(|layout| &layout.ranges);
+        let saved_areas = ranges.filter(|_| !ignore_area);
+        let [row_titles, column_titles] =
+            ranges.map_or([None; 2], |ranges| ranges.preview_titles());
+        let areas = if let Some(selection) = selection {
+            selection
+                .iter()
+                .copied()
+                .map(|area| selection_print_area(worksheet, area))
+                .collect::<Result<Vec<GridRange>>>()?
+        } else {
+            let used = (saved_areas.is_none_or(|ranges| ranges.preview_needs_used_size())
+                && !worksheet.sheet_data.is_empty())
+            .then(|| worksheet.dimension());
+            let last_row = used.as_ref().map_or(1, |size| size.max_row);
+            let last_column = used.as_ref().map_or(1, |size| size.max_column);
+            let mut areas = saved_areas
+                .map(|ranges| ranges.preview_areas(last_row, last_column))
+                .transpose()?
+                .unwrap_or_default();
+            if areas.is_empty() && used.is_some() {
+                areas.push(GridRange::between((1, 1), (last_row, last_column)));
+            }
+            areas
+        };
         let settings = self.page_settings(sheet);
         let paper = match settings.paper {
             PagePaper::PrinterDefault => ("A4 · padrão da prévia", 210. / 25.4, 297. / 25.4),
@@ -74,37 +227,18 @@ impl Book {
         if settings.orientation == PageOrientation::Landscape {
             paper_size.swap(0, 1);
         }
-        let ranges = self.print_layouts.get(&sheet).map(|layout| &layout.ranges);
-        let [row_titles, column_titles] =
-            ranges.map_or([None; 2], |ranges| ranges.preview_titles());
-        let used = (ranges.is_none_or(|ranges| ranges.preview_needs_used_size())
-            && !worksheet.sheet_data.is_empty())
-        .then(|| worksheet.dimension());
-        let last_row = used.as_ref().map_or(1, |size| size.max_row);
-        let last_column = used.as_ref().map_or(1, |size| size.max_column);
-        let mut areas = ranges
-            .map(|ranges| ranges.preview_areas(last_row, last_column))
-            .transpose()?
-            .unwrap_or_default();
-        if areas.is_empty()
-            && let Some(used) = used
-        {
-            areas.push(GridRange {
-                top: 1,
-                bottom: used.max_row,
-                left: 1,
-                right: used.max_column,
-            });
-        }
-
         let max_row = areas.iter().map(|area| area.bottom).max().unwrap_or(0);
         let max_column = areas.iter().map(|area| area.right).max().unwrap_or(0);
         let row_count = max_row.max(row_titles.map_or(0, |(_, last)| last)) as usize;
         let column_count = max_column.max(column_titles.map_or(0, |(_, last)| last)) as usize;
         let mut rows = vec![15.; row_count];
+        let mut row_styles = HashMap::new();
         for row in &worksheet.rows {
             if let Some(height) = rows.get_mut((row.r - 1) as usize) {
                 *height = if row.hidden { 0. } else { row.height };
+                if row.custom_format {
+                    row_styles.insert(row.r, row.s);
+                }
             }
         }
         hide_outlined(&mut rows, &worksheet.outline.rows);
@@ -133,6 +267,7 @@ impl Book {
             scale: f64::from(settings.scale.percentage) / 100.,
             header_footer: self.print_header_footer(sheet)?,
             rows: Axis::new(rows),
+            row_styles,
             columns: Axis::new(columns),
             areas: Vec::new(),
         };
@@ -238,6 +373,36 @@ impl Book {
         self.get_formatted_cell_value(sheet, row, column)
             .unwrap_or_default()
     }
+}
+
+fn selection_print_area(worksheet: &Worksheet, mut area: GridRange) -> Result<GridRange> {
+    area.validate()?;
+    let all_rows = (area.top, area.bottom) == (1, LAST_ROW);
+    let all_columns = (area.left, area.right) == (1, LAST_COLUMN);
+    match (all_rows, all_columns) {
+        (true, true) => {
+            let used = worksheet.dimension();
+            area.bottom = used.max_row;
+            area.right = used.max_column;
+        }
+        (true, false) => {
+            area.bottom = worksheet
+                .sheet_data
+                .row_indices_in_band(area.left, area.right)
+                .last()
+                .unwrap_or(1);
+        }
+        (false, true) => {
+            area.right = worksheet
+                .sheet_data
+                .cells_in_rectangle(area.top, 1, area.bottom, LAST_COLUMN)
+                .map(|(_, column, _)| column)
+                .max()
+                .unwrap_or(1);
+        }
+        (false, false) => {}
+    }
+    Ok(area)
 }
 
 fn hide_outlined(sizes: &mut [f64], outline: &ironcalc::base::outline::AxisOutline) {
@@ -362,18 +527,54 @@ impl PrintPreview {
 }
 
 impl Axis {
-    fn new(sizes: Vec<f64>) -> Self {
-        let mut offsets = Vec::with_capacity(sizes.len() + 1);
-        offsets.push(0.);
-        for size in sizes {
-            let size = if size.is_finite() { size.max(0.) } else { 0. };
-            offsets.push(offsets.last().unwrap() + size);
+    fn new(mut sizes: Vec<f64>) -> Self {
+        for size in &mut sizes {
+            *size = if size.is_finite() { size.max(0.) } else { 0. };
         }
-        Self { offsets }
+        // Uniform rows take very little space, while highly customized sheets
+        // keep direct indexing with a dense prefix array.
+        let max_runs = 1 + sizes.len() / 8;
+        let mut runs = vec![AxisRun {
+            start: 1,
+            offset: 0.,
+            size: 0.,
+        }];
+        let mut offset = 0.;
+        for (index, &size) in sizes.iter().enumerate() {
+            if runs.last().is_some_and(|run| run.size != size) {
+                let start = index as i32 + 1;
+                if start == 1 {
+                    runs[0].size = size;
+                } else if runs.len() >= max_runs {
+                    let mut offset = 0.;
+                    for size in &mut sizes {
+                        let next = offset + *size;
+                        *size = offset;
+                        offset = next;
+                    }
+                    sizes.push(offset);
+                    return Self::Dense(sizes);
+                } else {
+                    runs.push(AxisRun {
+                        start,
+                        offset,
+                        size,
+                    });
+                }
+            }
+            offset += size;
+        }
+        Self::Runs(runs)
     }
 
     fn offset(&self, index: i32) -> f64 {
-        self.offsets[(index - 1) as usize]
+        match self {
+            Self::Dense(offsets) => offsets[(index - 1) as usize],
+            Self::Runs(runs) => {
+                let run = &runs[runs.partition_point(|run| run.start <= index) - 1];
+                run.offset + run.size * f64::from(index - run.start)
+            }
+        }
     }
 
     fn length(&self, span: &Range<i32>) -> f64 {
@@ -381,12 +582,31 @@ impl Axis {
     }
 
     fn visible_from(&self, span: Range<i32>) -> i32 {
-        let start = (span.start - 1) as usize;
-        let end = (span.end - 1) as usize;
-        span.start
-            + self.offsets[start..end].partition_point(|&offset| offset == self.offsets[start])
-                as i32
-            - i32::from(start < end && self.length(&span) > 0.)
+        let origin = self.offset(span.start);
+        if self.offset(span.end) == origin {
+            return span.end;
+        }
+        if self.offset(span.start + 1) > origin {
+            return span.start;
+        }
+        self.first_past(span, origin) - 1
+    }
+
+    fn first_past(&self, span: Range<i32>, target: f64) -> i32 {
+        if let Self::Dense(offsets) = self {
+            let limits = (span.start - 1) as usize..(span.end - 1) as usize;
+            return span.start + offsets[limits].partition_point(|&offset| offset <= target) as i32;
+        }
+        let (mut first, mut end) = (span.start, span.end);
+        while first < end {
+            let mid = first + (end - first) / 2;
+            if self.offset(mid) <= target {
+                first = mid + 1;
+            } else {
+                end = mid;
+            }
+        }
+        first
     }
 
     fn pages(
@@ -418,11 +638,9 @@ impl Axis {
                 .peek()
                 .map_or(area.end, |entry| entry.before.min(area.end));
             let room = (capacity - self.length(&titles)).max(0.);
-            let first = start as usize;
             let target = self.offset(start) + room + 1e-7;
-            let fitting =
-                self.offsets[first..limit as usize].partition_point(|&offset| offset <= target);
-            let end = self.visible_from((start + (fitting as i32).max(1))..area.end);
+            let last_fitting = self.first_past(start + 1..limit + 1, target) - 1;
+            let end = self.visible_from(last_fitting.max(start + 1)..area.end);
             pages.push(AxisPage {
                 body: start..end,
                 titles,
@@ -452,6 +670,170 @@ impl Axis {
 mod tests {
     use super::*;
     use crate::book::{PageBreakAction, PrintScale, blank};
+
+    #[test]
+    fn workbook_keeps_sheet_order_paper_and_continuous_numbering_with_explicit_resets() {
+        let mut book = blank();
+        for name in ["Paisagem", "Oculta", "Vazia", "Final"] {
+            book.add_sheet(name).unwrap();
+        }
+        for sheet in [0, 1, 2, 4] {
+            book.set_user_input(sheet, 1, 1, format!("Dados {sheet}"))
+                .unwrap();
+        }
+        book.workbook.worksheets[2].state = SheetState::VeryHidden;
+        book.set_user_input(0, 8, 1, "Segunda página".into())
+            .unwrap();
+        book.edit_page_breaks(
+            0,
+            GridRange::between((5, 1), (5, 1)),
+            PageBreakAction::Insert,
+        )
+        .unwrap();
+        book.edit_page_settings(
+            0,
+            PageSettings {
+                first_page_number: Some(7),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        book.edit_page_settings(
+            1,
+            PageSettings {
+                orientation: PageOrientation::Landscape,
+                paper: PagePaper::Standard(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let document = book.print_document(PrintScope::Workbook, false).unwrap();
+        let pages: Vec<_> = (0..document.page_count())
+            .map(|index| document.page(index).unwrap())
+            .collect();
+        assert_eq!(
+            pages
+                .iter()
+                .map(|page| page.preview.sheet())
+                .collect::<Vec<_>>(),
+            [0, 0, 1, 4]
+        );
+        assert_eq!(
+            pages.iter().map(|page| page.number).collect::<Vec<_>>(),
+            [7, 8, 9, 10]
+        );
+        assert_eq!(pages[2].preview.paper_size, [1008., 612.]);
+        assert_eq!(pages[2].index, 0);
+        assert_eq!(pages[2].total, 4);
+        assert!(document.page(4).is_none());
+        book.edit_page_settings(
+            1,
+            PageSettings {
+                first_page_number: Some(20),
+                ..book.page_settings(1)
+            },
+        )
+        .unwrap();
+        let document = book.print_document(PrintScope::Workbook, false).unwrap();
+        assert_eq!(document.page(2).unwrap().number, 20);
+        assert_eq!(document.page(3).unwrap().number, 21);
+    }
+
+    #[test]
+    fn selection_respects_separate_areas_and_hidden_rows_with_saved_settings_intact() {
+        let mut book = blank();
+        book.set_user_input(0, 1, 1, "Título".into()).unwrap();
+        book.set_user_input(0, 10, 3, "Primeira escolha".into())
+            .unwrap();
+        book.set_user_input(0, 20, 3, "Segunda escolha".into())
+            .unwrap();
+        let saved = GridRange::between((1, 1), (5, 1));
+        book.edit_print_area(0, Some(saved)).unwrap();
+        book.edit_print_titles(0, "$1:$1", "$A:$A").unwrap();
+        book.edit_rows_hidden(0, 11, 11, true).unwrap();
+        let chosen = [
+            GridRange::between((10, 3), (11, 3)),
+            GridRange::between((20, 3), (20, 3)),
+        ];
+        let document = book
+            .print_document(
+                PrintScope::Selection {
+                    sheet: 0,
+                    areas: &chosen,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(document.page_count(), 2);
+        let area = document.page(0).unwrap();
+        let page = area.preview.page(area.index).unwrap();
+        assert_eq!(
+            page.rows.iter().map(|row| row.index).collect::<Vec<_>>(),
+            [1, 10]
+        );
+        assert_eq!(
+            page.columns.iter().map(|col| col.index).collect::<Vec<_>>(),
+            [1, 3]
+        );
+        let second = document.page(1).unwrap();
+        assert_eq!(second.preview.page(second.index).unwrap().body, chosen[1]);
+        assert_eq!(book.print_area_reference(0).as_deref(), Some("$A$1:$A$5"));
+        assert_eq!(book.print_title_references(0).unwrap(), ["$1:$1", "$A:$A"]);
+        let document = book
+            .print_document(PrintScope::ActiveSheet(0), true)
+            .unwrap();
+        let area = document.page(0).unwrap();
+        assert_eq!(area.preview.page(area.index).unwrap().body.bottom, 20);
+        let document = book
+            .print_document(PrintScope::ActiveSheet(0), false)
+            .unwrap();
+        let area = document.page(0).unwrap();
+        assert_eq!(area.preview.page(area.index).unwrap().body, saved);
+        book.set_user_input(0, 500_000, 1, "Fora da coluna escolhida".into())
+            .unwrap();
+        book.set_user_input(0, 4, LAST_COLUMN, "Fora da linha escolhida".into())
+            .unwrap();
+        let column = [GridRange::between((1, 3), (LAST_ROW, 3))];
+        let document = book
+            .print_document(
+                PrintScope::Selection {
+                    sheet: 0,
+                    areas: &column,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(document.page_count(), 1);
+        let area = document.page(0).unwrap();
+        assert_eq!(area.preview.page(area.index).unwrap().body.bottom, 20);
+        let row = [GridRange::between((10, 1), (10, LAST_COLUMN))];
+        let document = book
+            .print_document(
+                PrintScope::Selection {
+                    sheet: 0,
+                    areas: &row,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(document.page_count(), 1);
+        let area = document.page(0).unwrap();
+        assert_eq!(area.preview.page(area.index).unwrap().body.right, 3);
+    }
+
+    #[test]
+    fn long_uniform_and_hidden_runs_allocate_only_a_few_offsets() {
+        let mut heights = vec![15.; 1_000_000];
+        heights[2..800_000].fill(0.);
+        let axis = Axis::new(heights);
+        assert!(matches!(&axis, Axis::Runs(runs) if runs.len() == 3));
+        assert_eq!(axis.offset(1_000_001), 15. * 200_002.);
+        assert_eq!(axis.visible_from(3..1_000_001), 800_001);
+        let dense = Axis::new(vec![15., 0., 24., 0., 15., 0., 24., 0.]);
+        assert!(matches!(dense, Axis::Dense(_)));
+        assert_eq!(dense.visible_from(2..9), 3);
+        assert_eq!(dense.visible_from(8..9), 9);
+    }
 
     #[test]
     fn lays_out_pages_in_both_orders_with_repeated_titles_and_hidden_dimensions() {
