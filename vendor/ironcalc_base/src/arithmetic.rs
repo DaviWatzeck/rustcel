@@ -140,16 +140,16 @@ impl<'a> Model<'a> {
 
         enum Step<'node> {
             Evaluate(&'node Node),
-            Apply(ArithmeticOp),
+            Apply(&'node Node, ArithmeticOp),
         }
-        let mut pending = vec![Step::Apply(op), Step::Evaluate(right), Step::Evaluate(left)];
+        let mut pending = vec![Step::Apply(node, op), Step::Evaluate(right), Step::Evaluate(left)];
         let mut values = Vec::new();
         while let Some(step) = pending.pop() {
             match step {
                 Step::Evaluate(node) => {
                     if let Some((left, right, op)) = operands(node) {
                         pending.extend([
-                            Step::Apply(op),
+                            Step::Apply(node, op),
                             Step::Evaluate(right),
                             Step::Evaluate(left),
                         ]);
@@ -157,13 +157,14 @@ impl<'a> Model<'a> {
                         values.push(self.get_number_or_array(node, cell));
                     }
                 }
-                Step::Apply(op) => {
+                Step::Apply(node, op) => {
                     let right = values.pop().expect("evaluated right operand");
                     let left = values.pop().expect("evaluated left operand");
                     let result = self.arithmetic_on_values(left, right, cell, &op);
                     if pending.is_empty() {
                         return result;
                     }
+                    self.record_formula_step(node, cell, &result);
                     values.push(self.cast_to_number_or_array(result, cell));
                 }
             }

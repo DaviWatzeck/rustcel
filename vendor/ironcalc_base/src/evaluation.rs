@@ -935,7 +935,7 @@ impl<'a> Model<'a> {
         }
         let found = match self.fetch_cell(cell_reference).as_deref() {
             None | Some(Cell::EmptyCell { .. }) => Found::Nothing,
-            Some(Cell::SpillCell { a, .. }) => Found::Spill(*a),
+            Some(Cell::SpillCell { a, .. }) if self.formula_steps.is_none() => Found::Spill(*a),
             Some(cell) => {
                 if SKIP_SUBTOTAL
                     && cell.get_formula().is_some_and(|formula| {
@@ -954,11 +954,12 @@ impl<'a> Model<'a> {
                 }
                 match FormulaCell::of(cell) {
                     Some(_)
-                        if self
-                            .evaluation
-                            .subset
-                            .as_ref()
-                            .is_some_and(|subset| !subset.contains(&key(cell_reference))) =>
+                        if self.formula_steps.is_some()
+                            || self
+                                .evaluation
+                                .subset
+                                .as_ref()
+                                .is_some_and(|subset| !subset.contains(&key(cell_reference))) =>
                     {
                         Found::Constant(self.get_cell_value(cell, cell_reference))
                     }

@@ -148,6 +148,12 @@ Abra **Fórmulas → Auditoria de fórmulas → Verificar erros…** para encont
 
 **Ignorar erro** silencia o aviso daquela célula e grava a escolha no XLSX. **Restaurar erros de fórmula ignorados** volta a mostrar os avisos da pasta. Use **Verificar novamente** depois de editar as fórmulas.
 
+## Avaliar fórmula
+
+Selecione uma célula e abra **Fórmulas → Auditoria de fórmulas → Avaliar fórmula…**. Use **Avaliar** para percorrer as expressões na ordem em que o motor as calcula. A janela mostra o trecho avaliado, seu resultado e o próximo trecho. **Entrar na referência** abre a avaliação de uma célula que contém fórmula, inclusive de outra aba. **Sair da referência** retorna à fórmula anterior e **Reiniciar** volta à primeira etapa.
+
+A avaliação lê os valores atuais das referências sem alterar a pasta. Funções voláteis podem produzir outro resultado na avaliação. Para fórmulas matriciais, o resultado final mostra o valor da célula de origem.
+
 ## Compilar e testar
 
 No Windows, instale o Rust com o toolchain MSVC e as ferramentas de compilação C++ do Visual Studio. A CI usa Rust 1.100.0.

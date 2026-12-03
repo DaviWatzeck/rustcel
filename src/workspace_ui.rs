@@ -3502,8 +3502,11 @@ impl App {
                 );
                 ui.vertical(|ui| {
                     ui.spacing_mut().interact_size.y = height;
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    ui.spacing_mut().button_padding.y = 1.;
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    ui.spacing_mut().button_padding.y = 0.;
+                    if height == 13. {
+                        ui.style_mut().override_font_id = Some(egui::FontId::proportional(11.5));
+                    }
                     let mut show = self
                         .model
                         .as_ref()
@@ -3532,6 +3535,25 @@ impl App {
                         .clicked()
                     {
                         self.start_formula_check(ctx, self.sheet);
+                    }
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new("Avaliar fórmula…")
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .on_hover_text("Acompanhar o cálculo da fórmula da célula ativa")
+                        .clicked()
+                    {
+                        self.start_formula_evaluation(
+                            ctx,
+                            super::CellReferenceIndex {
+                                sheet: self.sheet,
+                                row: self.active.0,
+                                column: self.active.1,
+                            },
+                            false,
+                        );
                     }
                 });
             });

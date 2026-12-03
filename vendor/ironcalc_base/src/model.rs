@@ -221,6 +221,7 @@ pub struct Model<'a> {
     pub(crate) last_lambda_id: usize,
     /// Everything the evaluation algorithm needs besides the workbook. See `evaluation.rs`.
     pub(crate) evaluation: Evaluation,
+    pub(crate) formula_steps: Option<crate::formula_steps::Trace>,
     /// Evaluated CF results per cell, keyed by (sheet_index, row, column).
     /// Rebuilt from scratch on every call to evaluate_conditional_formatting().
     pub(crate) cf_cache: HashMap<(u32, i32, i32), Vec<CfCellResult>>,
@@ -699,6 +700,12 @@ impl<'a> Model<'a> {
         node: &Node,
         cell: CellReferenceIndex,
     ) -> CalcResult {
+        let value = self.evaluate_node(node, cell);
+        self.record_formula_step(node, cell, &value);
+        value
+    }
+
+    fn evaluate_node(&mut self, node: &Node, cell: CellReferenceIndex) -> CalcResult {
         use Node::*;
         match node {
             OpSumKind { .. } | OpProductKind { .. } | OpPowerKind { .. } => {
@@ -1924,6 +1931,7 @@ impl<'a> Model<'a> {
             lambdas: HashMap::new(),
             last_lambda_id: 0,
             evaluation: Evaluation::default(),
+            formula_steps: None,
             cf_cache: HashMap::new(),
             links: HashMap::new(),
             worksheet_filters: HashMap::new(),

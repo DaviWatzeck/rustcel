@@ -1,6 +1,7 @@
 use ironcalc::base::{
     cell::CellValue,
     cf_types::ExcelIconSet,
+    expressions::types::CellReferenceIndex,
     sheet_data::SheetData,
     types::{Cell, FormulaValue},
 };
@@ -1470,6 +1471,49 @@ fn replay_formula_errors() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_formula_evaluation() -> book::Result<()> {
+    let input: i32 =
+        serde_json::from_reader(std::io::stdin().lock()).map_err(|error| error.to_string())?;
+    let mut book = book::blank();
+    book.set_language("en")?;
+    book.set_locale("en")?;
+    book.paste_text(0, (1, 1), &format!("{input}\t=A1*2"))?;
+    book.update_cell_with_formula(0, 1, 3, "=IF(A1>0,B1+3*4,1/0)".into())?;
+    book.update_cell_with_formula(0, 1, 4, "=B1+B1".into())?;
+    book.evaluate();
+    let before = formula_snapshot(&book)?;
+    let address = |column| CellReferenceIndex {
+        sheet: 0,
+        row: 1,
+        column,
+    };
+    let trace = book.evaluate_formula_steps(address(3))?;
+    let target = trace
+        .steps
+        .iter()
+        .find_map(|step| step.reference)
+        .ok_or("Referência não encontrada.")?;
+    let reference = book.evaluate_formula_steps(target)?;
+    let repeated = book.evaluate_formula_steps(address(4))?;
+    let arithmetic = trace
+        .steps
+        .iter()
+        .find(|step| step.expression == "3*4")
+        .map(|step| &step.value);
+    println!(
+        "{}",
+        json!({
+            "arithmetic": arithmetic,
+            "repeated_reference": repeated.steps.iter().filter(|step| step.reference.is_some()).count(),
+            "reference": reference.result,
+            "result": trace.result,
+            "skipped_division": trace.steps.iter().all(|step| step.expression != "1/0"),
+            "unchanged": formula_snapshot(&book)? == before
+        })
+    );
+    Ok(())
+}
+
 fn cell(book: &book::Book, sheet: u32, row: i32, col: i32) -> Value {
     match book.get_cell_value_by_index(sheet, row, col).unwrap() {
         CellValue::None => Value::Null,
@@ -2224,6 +2268,7 @@ fn run() -> book::Result<()> {
         Some("show-formulas") => return replay_show_formulas(),
         Some("watch-window") => return replay_watches(),
         Some("formula-errors") => return replay_formula_errors(),
+        Some("formula-evaluation") => return replay_formula_evaluation(),
         _ => {}
     }
     if args.first().is_some_and(|arg| arg == "clipboard") {

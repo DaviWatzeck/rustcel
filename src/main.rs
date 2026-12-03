@@ -11,6 +11,7 @@ mod find_ui;
 mod format_ui;
 mod formula_audit_ui;
 mod formula_errors_ui;
+mod formula_evaluation_ui;
 mod formula_names_ui;
 mod go_to;
 mod goal_seek_ui;
@@ -46,7 +47,8 @@ use grid_style::{
     CellAppearance, CellKind, FILTER_ARROW_SPACE, GridCell, RowHeights, VisibleMerges,
 };
 use ironcalc::base::{
-    expressions::utils::number_to_column,
+    expressions::{types::CellReferenceIndex, utils::number_to_column},
+    formula_steps::FormulaSteps,
     types::{Color, SheetState},
     worksheet::NavigationDirection,
 };
@@ -117,6 +119,7 @@ enum Finished {
     DataTableChanged(Book, book::Result<(BlockEdit, GridRange)>, &'static str),
     FormulaAudited(Book, book::FormulaAudit, book::AuditStep),
     FormulaChecked(Book, u32, book::Result<Vec<SearchAddress>>),
+    FormulaEvaluated(Book, CellReferenceIndex, bool, book::Result<FormulaSteps>),
     ScenarioChanged(Book, book::Result<book::ScenarioEdit>, &'static str),
     ScenarioSummary(Book, book::Result<TabEdit>, u32),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
@@ -733,6 +736,7 @@ struct App {
     data_table_dialog: Option<data_table_ui::Dialog>,
     formula_audit: formula_audit_ui::AuditView,
     formula_checker: Option<formula_errors_ui::Checker>,
+    formula_evaluation: Option<formula_evaluation_ui::Dialog>,
     watch_window: watch_ui::WatchWindow,
     scenarios_dialog: Option<scenarios_ui::Dialog>,
     duplicates_dialog: Option<DuplicatesDialog>,
@@ -893,6 +897,7 @@ impl App {
             data_table_dialog: None,
             formula_audit: formula_audit_ui::AuditView::default(),
             formula_checker: None,
+            formula_evaluation: None,
             watch_window: watch_ui::WatchWindow::default(),
             scenarios_dialog: None,
             duplicates_dialog: None,
@@ -1243,6 +1248,10 @@ impl App {
             Finished::FormulaChecked(model, sheet, result) => {
                 self.model = Some(model);
                 self.finish_formula_check(sheet, result);
+            }
+            Finished::FormulaEvaluated(model, cell, enter, result) => {
+                self.model = Some(model);
+                self.finish_formula_evaluation(cell, enter, result);
             }
             Finished::ScenarioChanged(model, result, status) => {
                 let selected = model.selected_scenario(self.sheet);
@@ -1959,6 +1968,7 @@ impl App {
         self.data_table_dialog = None;
         self.formula_audit = formula_audit_ui::AuditView::default();
         self.formula_checker = None;
+        self.formula_evaluation = None;
         self.watch_window = watch_ui::WatchWindow::default();
         self.scenarios_dialog = None;
         self.duplicates_dialog = None;
@@ -7861,6 +7871,7 @@ impl App {
         self.show_formula_names(ctx);
         self.show_formula_audit(ctx);
         self.show_formula_checker(ctx);
+        self.show_formula_evaluation(ctx);
         self.show_watch_panel(ctx, false);
         self.show_add_watch(ctx);
         self.show_selection_names(ctx);
@@ -10282,6 +10293,60 @@ mod tests {
         app.history(&ctx, false);
         finish_job(&mut app, &ctx);
         assert_eq!(count_markers(&frame(&mut app, &ctx, vec![])), 1);
+    }
+
+    #[test]
+    fn evaluate_formula_opens_a_referenced_formula_and_keeps_the_workbook_unchanged() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.add_sheet("Resumo").unwrap();
+        book.paste_text(1, (1, 1), "=3*4").unwrap();
+        book.paste_text(0, (1, 1), "=Resumo!A1+2").unwrap();
+        app.load(book, "Avaliação".into());
+        app.commands = Commands::Formulas;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let pos = visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, pos, egui::PointerButton::Primary);
+        };
+        for width in [860., 1024., 1120.] {
+            frame_at(&mut app, &ctx, Vec2::new(width, 720.), vec![]);
+            let output = frame_at(&mut app, &ctx, Vec2::new(width, 720.), vec![]);
+            assert!(
+                visible_label(&output, "Avaliar fórmula…").is_some(),
+                "{width}"
+            );
+        }
+        click(&mut app, "Avaliar fórmula…");
+        finish_job(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&frame(&mut app, &ctx, vec![]), "Planilha1!A1").is_some());
+        click(&mut app, "Entrar na referência");
+        finish_job(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&frame(&mut app, &ctx, vec![]), "Resumo!A1").is_some());
+        click(&mut app, "Avaliar");
+        assert!(visible_label(&frame(&mut app, &ctx, vec![]), "Resultado").is_some());
+        click(&mut app, "Sair da referência");
+        click(&mut app, "Avaliar");
+        click(&mut app, "Avaliar");
+        assert!(visible_label(&frame(&mut app, &ctx, vec![]), "Resultado").is_some());
+        click(&mut app, "Reiniciar");
+        assert!(visible_label(&frame(&mut app, &ctx, vec![]), "Etapa 1 de 2").is_some());
+        click(&mut app, "Fechar");
+        assert!(app.formula_evaluation.is_none());
+        assert_eq!((app.sheet, app.active), (0, (1, 1)));
+        assert!(!app.history.is_dirty());
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 1, 1)
+                .unwrap(),
+            "14"
+        );
     }
 
     #[test]
