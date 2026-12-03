@@ -29,17 +29,24 @@ function Build-Test([string]$Root) {
 # Compile the exact same measurement harness against the two versions.
 $harness = Join-Path $Candidate 'src/responsiveness_bench.rs'
 Copy-Item -LiteralPath $harness -Destination (Join-Path $Baseline 'src/responsiveness_bench.rs')
-Add-Content -LiteralPath (Join-Path $Baseline 'src/main.rs') -Value "`n#[cfg(all(test, windows))]`nmod responsiveness_bench;" -Encoding utf8
+$baselineMain = (Resolve-Path -LiteralPath (Join-Path $Baseline 'src/main.rs')).Path
+$baselineText = [IO.File]::ReadAllText($baselineMain)
+$baselineText = $baselineText.Replace('#![windows_subsystem = "windows"]', '#![cfg_attr(not(test), windows_subsystem = "windows")]')
+[IO.File]::WriteAllText($baselineMain, $baselineText + "`n#[cfg(all(test, windows))]`nmod responsiveness_bench;`n")
 $binaries = @{baseline = (Build-Test $Baseline); candidate = (Build-Test $Candidate)}
 
 function Measure-Version([string]$Version, [int]$Rows) {
     $env:RUSTCEL_BENCH_VISIBLE_ROWS = [string]$Rows
     $exe = $binaries[$Version]
-    $result = & $exe --ignored --exact responsiveness_bench::paired_case --nocapture
-    $code = $LASTEXITCODE
+    $stdout = "$Report.stdout"
+    $stderr = "$Report.stderr"
+    $process = Start-Process -FilePath $exe -ArgumentList @('--ignored','--exact','responsiveness_bench::paired_case','--nocapture') `
+        -RedirectStandardOutput $stdout -RedirectStandardError $stderr -WindowStyle Hidden -Wait -PassThru
+    $result = Get-Content -LiteralPath $stdout
+    Get-Content -LiteralPath $stderr | ForEach-Object { Write-Host $_ }
     $result | ForEach-Object { Write-Host $_ }
     $line = $result | Where-Object { $_ -like 'RUSTCEL_RESPONSIVENESS *' } | Select-Object -Last 1
-    if (!$line -or $code -ne 0) { throw "Medição incompleta na versão $Version." }
+    if (!$line -or $process.ExitCode -ne 0) { throw "Medição incompleta na versão $Version." }
     return ($line.Substring('RUSTCEL_RESPONSIVENESS '.Length) | ConvertFrom-Json)
 }
 

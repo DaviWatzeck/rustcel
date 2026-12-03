@@ -1,4 +1,4 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 mod advanced_filter_ui;
 mod busy_view;
 mod cell_editor;
@@ -996,6 +996,7 @@ impl App {
         self.task = Some(recv);
         self.busy = label;
         self.busy_started = Some(Instant::now());
+        ctx.request_repaint();
         std::thread::spawn(move || {
             if let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
                 let _ = send.send(result);

@@ -293,18 +293,22 @@ impl StyleEdit {
     pub fn swap(&mut self, book: &mut Book) {
         let data = &mut book.model.workbook.worksheets[self.sheet as usize].sheet_data;
         for entry in &mut self.cells {
-            let current = data
-                .cell(entry.row, entry.column)
-                .map(|cell| cell.get_style());
-            if let Some(index) = std::mem::replace(&mut entry.alternate, current) {
-                if let Some(cell) = data.cell_mut(entry.row, entry.column) {
-                    cell.set_style(index);
-                } else {
-                    data.set_cell(entry.row, entry.column, Cell::EmptyCell { s: index });
-                }
-            } else {
-                data.remove_cell(entry.row, entry.column);
-            }
+            entry.alternate = match entry.alternate {
+                Some(index) => match data.cell_mut(entry.row, entry.column) {
+                    Some(cell) => {
+                        let previous = cell.get_style();
+                        cell.set_style(index);
+                        Some(previous)
+                    }
+                    None => {
+                        data.set_cell(entry.row, entry.column, Cell::EmptyCell { s: index });
+                        None
+                    }
+                },
+                None => data
+                    .remove_cell(entry.row, entry.column)
+                    .map(|cell| cell.get_style()),
+            };
         }
         if self.applied {
             for &row in &self.originally_empty_rows {
@@ -438,15 +442,9 @@ impl Book {
         let styles = GridStyles::new(worksheet, range, range.left..=range.right)?;
         edit.originally_empty_rows = worksheet
             .sheet_data
-            .rows()
-            .into_iter()
+            .row_indices()
             .filter(|row| {
-                (range.top..=range.bottom).contains(row)
-                    && worksheet
-                        .sheet_data
-                        .cells_in_row_between(*row, 1, 16_384)
-                        .next()
-                        .is_none()
+                (range.top..=range.bottom).contains(row) && worksheet.sheet_data.has_empty_row(*row)
             })
             .collect();
         for (row, column) in cells {
