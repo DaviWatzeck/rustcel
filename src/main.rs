@@ -16,6 +16,7 @@ mod formula_names_ui;
 mod go_to;
 mod goal_seek_ui;
 mod header_footer_ui;
+mod mascot;
 mod names_ui;
 mod page_break_ui;
 mod page_setup_ui;
@@ -29,6 +30,7 @@ mod selection_names_ui;
 mod selection_summary;
 mod series_ui;
 mod sort_ui;
+mod startup;
 mod subtotal_ui;
 mod text_columns_ui;
 mod text_export_ui;
@@ -84,7 +86,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Receiver, TryRecvError},
     },
     time::Instant,
@@ -100,8 +102,8 @@ use workspace_ui::{
 };
 
 const INK: Color32 = Color32::from_gray(36);
-const ACCENT: Color32 = Color32::from_rgb(24, 103, 65);
-const ACCENT_BG: Color32 = Color32::from_rgb(229, 239, 232);
+const ACCENT: Color32 = Color32::from_rgb(167, 68, 18);
+const ACCENT_BG: Color32 = Color32::from_rgb(250, 231, 218);
 const LINE: Color32 = Color32::from_gray(219);
 const PAPER: Color32 = Color32::from_gray(244);
 const ROW: f32 = grid_style::DEFAULT_ROW_PIXELS;
@@ -761,6 +763,7 @@ struct App {
     file: Option<PathBuf>,
     file_revision: Option<FileRevision>,
     title: String,
+    brand_icon: egui::TextureHandle,
     commands: Commands,
     ribbon: Ribbon,
     preferences: Preferences,
@@ -773,6 +776,7 @@ struct App {
     selection_areas: Option<Arc<book::CellAreas>>,
     selection_end: (i32, i32),
     dragging_selection: bool,
+    grid_focused: bool,
     selection_summary: Option<((u32, GridRange), selection_summary::SummaryScan)>,
     header_resize: Option<workspace_ui::HeaderResize>,
     clipboard: Option<(u32, Arc<ClipboardBlock>)>,
@@ -929,14 +933,29 @@ fn grid_heading_size(zoom: f32, headings: bool) -> Vec2 {
 }
 
 impl App {
+    #[cfg(test)]
     fn new(ctx: &egui::Context, path: Option<PathBuf>, measurement: Option<PathBuf>) -> Self {
         grid_style::configure_fonts(ctx);
+        let mut app = Self::from_workspace(ctx, brand_texture(ctx), blank_workspace(), measurement);
+        if let Some(path) = path {
+            app.open(ctx.clone(), path);
+        }
+        app
+    }
+
+    fn from_workspace(
+        ctx: &egui::Context,
+        brand_icon: egui::TextureHandle,
+        book: Book,
+        measurement: Option<PathBuf>,
+    ) -> Self {
         workspace_ui::configure(ctx);
-        let mut app = Self {
-            model: Some(blank_workspace()),
+        Self {
+            model: Some(book),
             file: None,
             file_revision: None,
             title: "Pasta nova".into(),
+            brand_icon,
             commands: Commands::default(),
             ribbon: Ribbon::default(),
             preferences: Preferences::default(),
@@ -949,6 +968,7 @@ impl App {
             selection_areas: None,
             selection_end: (1, 1),
             dragging_selection: false,
+            grid_focused: true,
             selection_summary: None,
             header_resize: None,
             clipboard: None,
@@ -1035,15 +1055,18 @@ impl App {
             last_tabs: busy_view::PanelView::default(),
             last_grid_zoom: book::DEFAULT_ZOOM,
             measurement: None,
-        };
-        if let Some(path) = path {
-            app.open(ctx.clone(), path);
         }
-        app
     }
 
+    #[cfg(test)]
     fn load_preferences(&mut self, path: PathBuf) {
-        let (store, preferences, recent_files) = ui_preferences::Store::open(path);
+        self.apply_preferences(ui_preferences::Store::open(path));
+    }
+
+    fn apply_preferences(
+        &mut self,
+        (store, preferences, recent_files): (ui_preferences::Store, Preferences, Vec<PathBuf>),
+    ) {
         self.ribbon = if preferences.ribbon_collapsed {
             Ribbon::Collapsed
         } else {
@@ -1142,13 +1165,13 @@ impl App {
         });
     }
 
-    fn receive(&mut self, ctx: &egui::Context) {
+    fn receive(&mut self, ctx: &egui::Context) -> bool {
         let Some(task) = &self.task else {
-            return;
+            return false;
         };
         let result = match task.try_recv() {
             Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => {
                 Finished::Error("A operação foi interrompida.".into())
             }
@@ -1159,6 +1182,7 @@ impl App {
         self.text_file_progress = None;
         self.saving_workbook = None;
         self.selection_summary = None;
+        let opened_workbook = matches!(result, Finished::Opened(..));
         match result {
             Finished::Opened(model, path, limits, revision) => {
                 let title = path
@@ -2255,6 +2279,7 @@ impl App {
                 };
             }
         }
+        opened_workbook
     }
 
     fn load(&mut self, model: Book, title: String) {
@@ -4570,7 +4595,7 @@ impl App {
         if !self.limitations.is_empty() {
             return false;
         }
-        match book.prepare_value_entry(self.sheet, self.active.0, self.active.1, value) {
+        match book.prepare_calculated_value_entry(self.sheet, self.active.0, self.active.1, value) {
             Ok(ValueEntry::Unchanged) => {
                 self.status = "O valor da célula foi mantido.".into();
                 self.load_active();
@@ -4822,8 +4847,7 @@ impl App {
 
     fn finish_value_entry(&mut self, edit: Option<BlockEdit>) {
         self.selection_summary = None;
-        let book = self.model.as_mut().expect("editable workbook");
-        book.evaluate();
+        let book = self.model.as_ref().expect("editable workbook");
         if let Some(edit) = &edit {
             if edit.changed_table_view() {
                 self.filter = book.saved_view(self.sheet);
@@ -5126,9 +5150,9 @@ impl App {
             });
             if accept {
                 let pending = self.validation_confirmation.take().unwrap();
-                let edit = pending
-                    .confirmation
-                    .accept(self.model.as_mut().expect("editable workbook"));
+                let book = self.model.as_mut().expect("editable workbook");
+                let edit = pending.confirmation.accept(book);
+                book.evaluate();
                 self.finish_value_entry(Some(edit));
                 if let Some(after) = pending.inline {
                     self.after_cell_edit(after);
@@ -6858,6 +6882,7 @@ impl App {
                         let book = self.model.as_mut().unwrap();
                         match book.append_blank_table_row(self.sheet, (row, column)) {
                             Ok(Some(edit)) => {
+                                book.evaluate();
                                 self.finish_value_entry(Some(edit));
                                 self.move_selection_to((added_row, first), false);
                                 return;
@@ -7811,20 +7836,6 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::WHITE))
             .show(ctx, |ui| {
-                if let Some(opening) = &self.opening_workbook {
-                    let progress = *opening
-                        .progress
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    workspace_ui::show_workbook_opening(
-                        ui,
-                        &opening.filename,
-                        progress,
-                        opening.started.elapsed().as_secs(),
-                    );
-                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
-                    return;
-                }
                 if let Some(saving) = &self.saving_workbook {
                     let progress = *saving
                         .progress
@@ -7871,6 +7882,7 @@ impl App {
                 let outside_ribbon = |position: &egui::Pos2| {
                     ribbon_overlay.is_none_or(|overlay| !overlay.contains(*position))
                 };
+                let raw_press = ctx.input(primary_pointer_press);
                 let (pointer, down, released, was_click, extend, mouse_press) = ctx.input(|i| {
                     (
                         i.pointer.interact_pos().filter(outside_ribbon),
@@ -7878,7 +7890,7 @@ impl App {
                         i.pointer.primary_released(),
                         i.pointer.primary_clicked(),
                         i.modifiers.shift,
-                        primary_pointer_press(i).filter(outside_ribbon),
+                        raw_press.filter(outside_ribbon),
                     )
                 });
                 let range = self.selection();
@@ -8078,6 +8090,11 @@ impl App {
                 let has_conditional_formats = !worksheet.conditional_formatting.is_empty();
                 let selection_rows = self.row_index(range.top)..self.row_index(range.bottom + 1);
                 let mut drawn_rows = 0..0;
+                let mut active_corner = None;
+                let mut range_corner = None;
+                let mut cell_pressed = false;
+                let mut cell_clicked = false;
+                let track_mascot = !editing && !picking_print_titles;
                 let mut inline = self.cell_editor.take();
                 let mut editor_cell = None;
                 let visible_merges = |rows, top| {
@@ -8201,6 +8218,34 @@ impl App {
                                     Vec2::new(width, height),
                                     Sense::click_and_drag(),
                                 );
+                                if track_mascot {
+                                    let clip = ui.clip_rect();
+                                    if (row, col) == self.active {
+                                        let top_clip = egui::Rect::from_min_max(
+                                            clip.min - Vec2::new(0., 8.),
+                                            clip.max,
+                                        );
+                                        // The mascot may overlap the edge above the cell, but
+                                        // its corner must belong to the visible pane.
+                                        if clip.expand(0.5).contains(slot.left_top()) {
+                                            active_corner = Some(mascot::Corner {
+                                                point: slot.left_top(),
+                                                clip: top_clip,
+                                            });
+                                        }
+                                    }
+                                    if col == range.right && index + 1 == selection_rows.end {
+                                        range_corner = Some(mascot::Corner {
+                                            point: slot.right_bottom(),
+                                            clip,
+                                        });
+                                    }
+                                }
+                                cell_pressed |= mouse_press.is_some_and(|p| {
+                                    slot.contains(p)
+                                        && ui.clip_rect().contains(p)
+                                        && ctx.layer_id_at(p) == Some(ui.layer_id())
+                                });
                                 let mut formula_error = false;
                                 if fragment.is_none_or(|(_, first)| first) {
                                     let rect = fragment.map_or(slot, |(part, _)| part.rect);
@@ -8433,6 +8478,7 @@ impl App {
                                     }
                                 }
                                 if !arrow_clicked && response.clicked() {
+                                    cell_clicked = true;
                                     clicked = Some((row, col, response.double_clicked()));
                                     reference_click = Some(anchor);
                                 }
@@ -8651,6 +8697,29 @@ impl App {
                 };
                 let mut validation_arrow_clicked = false;
                 capture.finish(ui, &mut self.last_grid);
+                if raw_press.is_some() {
+                    self.grid_focused = cell_pressed;
+                }
+                if cell_clicked && !validation_arrow_clicked {
+                    self.grid_focused = true;
+                }
+                let pinching = down && self.dragging_selection;
+                if track_mascot
+                    && self.grid_focused
+                    && self.selection_areas.is_none()
+                    && ctx.input(|input| input.focused)
+                    && !ctx.wants_keyboard_input()
+                    && !egui::Popup::is_any_open(ctx)
+                {
+                    let lower_right = pinching || !self.single_selection();
+                    if let Some(corner) = if lower_right {
+                        range_corner
+                    } else {
+                        active_corner
+                    } {
+                        corner.paint(ui.painter(), lower_right, pinching);
+                    }
+                }
                 self.last_grid_zoom = model.sheet_zoom(sheet);
                 if let Some(anchor) = validation_anchor {
                     let response = anchor.arrow(ui, self.validation_choices.is_some());
@@ -8779,6 +8848,7 @@ impl App {
                     });
                     self.select_cell((r, c), extend && !edit);
                     self.load_active();
+                    ctx.request_repaint();
                     if edit && editable {
                         self.begin_cell_editor(ctx, EditorStart::Existing(pointer));
                     }
@@ -8786,6 +8856,7 @@ impl App {
                     if let Some(location) = drag_start {
                         self.select_cell(location, extend);
                         self.dragging_selection = true;
+                        ctx.request_repaint();
                     }
                     if self.dragging_selection
                         && let Some(location) = drag_end
@@ -8793,6 +8864,7 @@ impl App {
                     {
                         self.select_cell(location, true);
                         self.load_active();
+                        ctx.request_repaint();
                     }
                 }
             });
@@ -8881,19 +8953,12 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.update_view(ctx);
-        self.save_preferences(ctx);
-    }
-}
-
 fn draw_formula_reference(ui: &egui::Ui, rect: egui::Rect, range: GridRange, row: i32, col: i32) {
     if !(range.top..=range.bottom).contains(&row) || !(range.left..=range.right).contains(&col) {
         return;
     }
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0., Color32::from_rgba_unmultiplied(5, 122, 114, 25));
+    painter.rect_filled(rect, 0., REFERENCE_COLOR.gamma_multiply(0.10));
     let outline = Stroke::new(2_f32, REFERENCE_COLOR);
     for (edge, points) in [
         (row == range.top, [rect.left_top(), rect.right_top()]),
@@ -9045,6 +9110,28 @@ fn fit_initial_window(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder 
         .with_position(corner + (area - size) / 2.)
 }
 
+fn application_icon() -> &'static Arc<egui::IconData> {
+    static ICON: OnceLock<Arc<egui::IconData>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(
+            eframe::icon_data::from_png_bytes(include_bytes!("../assets/rustcel.png"))
+                .expect("the embedded RUSTCEL icon must be a PNG"),
+        )
+    })
+}
+
+fn brand_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let icon = application_icon();
+    ctx.load_texture(
+        "rustcel-brand-icon",
+        egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
+        ),
+        egui::TextureOptions::LINEAR,
+    )
+}
+
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
     let path = args.next().map(PathBuf::from);
@@ -9056,9 +9143,10 @@ fn main() -> eframe::Result {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280., 760.])
+            .with_inner_size(startup::SPLASH_SIZE)
+            .with_icon(application_icon().clone())
             .with_decorations(!workspace_ui::CUSTOM_WINDOW_CHROME)
-            .with_min_inner_size([620., 460.]),
+            .with_resizable(false),
         #[cfg(windows)]
         window_builder: Some(Box::new(fit_initial_window)),
         ..Default::default()
@@ -9067,11 +9155,11 @@ fn main() -> eframe::Result {
         concat!("RUSTCEL ", env!("CARGO_PKG_VERSION")),
         options,
         Box::new(|cc| {
-            let mut app = App::new(&cc.egui_ctx, path, measurement);
-            if let Some(path) = ui_preferences::profile_path() {
-                app.load_preferences(path);
-            }
-            Ok(Box::new(app))
+            Ok(Box::new(startup::Startup::new(
+                &cc.egui_ctx,
+                path,
+                measurement,
+            )))
         }),
     )
 }
@@ -9098,6 +9186,22 @@ mod tests {
             },
             |ctx| app.update_view(ctx),
         )
+    }
+
+    #[test]
+    fn title_bar_draws_the_embedded_application_icon() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let icon = application_icon();
+        assert_eq!([icon.width, icon.height], [256, 256]);
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+        assert_eq!(icon.rgba[3], 0);
+
+        let output = frame(&mut app, &ctx, vec![]);
+        let texture = app.brand_icon.id();
+        assert!(output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == texture)
+        }));
     }
 
     #[test]
@@ -9374,7 +9478,187 @@ mod tests {
 
     #[test]
     #[ignore = "requires RUSTCEL_DEADLINE_XLSX and an optimized build"]
+    fn workbook_edit_latency() {
+        use ironcalc::base::cell::CellValue;
+        use std::time::Duration;
+
+        let path = std::env::var_os("RUSTCEL_DEADLINE_XLSX").expect("reference workbook path");
+        let (mut workbook, limits) = book::open(Path::new(&path)).unwrap();
+        assert!(limits.is_empty());
+        let sheet = workbook.workbook.worksheets.len() as u32;
+        workbook.add_sheet("Latência").unwrap();
+        workbook.update_cell_with_number(sheet, 1, 1, 1.).unwrap();
+        workbook
+            .update_cell_with_formula(sheet, 1, 2, "=A1*2".into())
+            .unwrap();
+        workbook.update_cell_with_number(sheet, 1, 3, 1.).unwrap();
+        for row in 1..=6000 {
+            workbook
+                .update_cell_with_formula(sheet, row, 4, "=$C$1*3".into())
+                .unwrap();
+        }
+        workbook.evaluate();
+        workbook.prepare_scalar_formula_positions();
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.load(workbook, "Latência".into());
+        app.tab_request(&ctx, TabRequest::Select(sheet));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.sheet, sheet);
+
+        let value = |app: &App, row, column| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_cell_value_by_index(sheet, row, column)
+                .unwrap()
+        };
+        let number = CellValue::Number;
+        let measure = |app: &mut App, event, column, expected: Option<f64>| {
+            let start = Instant::now();
+            let mut output = frame_at(app, &ctx, Vec2::new(1600., 900.), vec![event]);
+            loop {
+                if app.task.is_none()
+                    && value(app, 1, column) == expected.map_or(CellValue::None, number)
+                {
+                    let label = app
+                        .model
+                        .as_ref()
+                        .unwrap()
+                        .get_formatted_cell_value(sheet, 1, column)
+                        .unwrap();
+                    let drawn = match expected {
+                        Some(_) => visible_label(&output, &label).is_some(),
+                        None => visible_label(&output, "87501").is_none(),
+                    };
+                    if drawn {
+                        return start.elapsed().as_secs_f64() * 1000.;
+                    }
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "result missing from the frame at column {column}, expected {expected:?}, active {:?}",
+                    app.active
+                );
+                std::thread::sleep(Duration::from_millis(1));
+                output = frame_at(app, &ctx, Vec2::new(1600., 900.), vec![]);
+            }
+        };
+        let row = ["87501"; 10].join("\t");
+        let text = vec![row.as_str(); 100].join("\n");
+        let mut actions = [
+            ("Enter", 50., Vec::new()),
+            ("Colar uma célula", 50., Vec::new()),
+            ("Desfazer uma célula", 50., Vec::new()),
+            ("Colar 1.000 células", 200., Vec::new()),
+            ("Desfazer 1.000 células", 200., Vec::new()),
+            ("Recalcular 6.000 fórmulas", 500., Vec::new()),
+        ];
+        for i in 0..100 {
+            let input = f64::from(1000 + i);
+            app.select_cell((1, 1), false);
+            app.begin_cell_editor(&ctx, EditorStart::Typed(input.to_string()));
+            actions[0].2.push(measure(
+                &mut app,
+                shortcut(Key::Enter, egui::Modifiers::NONE),
+                2,
+                Some(2. * input),
+            ));
+
+            app.select_cell((1, 1), false);
+            actions[1].2.push(measure(
+                &mut app,
+                egui::Event::Paste((input + 500.).to_string()),
+                2,
+                Some(2. * (input + 500.)),
+            ));
+            actions[2].2.push(measure(
+                &mut app,
+                shortcut(Key::Z, egui::Modifiers::CTRL),
+                2,
+                Some(2. * input),
+            ));
+
+            app.select_cell((1, 5), false);
+            actions[3].2.push(measure(
+                &mut app,
+                egui::Event::Paste(text.clone()),
+                5,
+                Some(87501.),
+            ));
+            assert_eq!(value(&app, 100, 14), number(87501.));
+            actions[4].2.push(measure(
+                &mut app,
+                shortcut(Key::Z, egui::Modifiers::CTRL),
+                5,
+                None,
+            ));
+            assert_eq!(value(&app, 100, 14), CellValue::None);
+
+            app.select_cell((1, 3), false);
+            app.begin_cell_editor(&ctx, EditorStart::Typed(input.to_string()));
+            actions[5].2.push(measure(
+                &mut app,
+                shortcut(Key::Enter, egui::Modifiers::NONE),
+                4,
+                Some(3. * input),
+            ));
+            for row in 1..=6000 {
+                assert_eq!(value(&app, row, 4), number(3. * input));
+            }
+        }
+        for (operation, limit, mut samples) in actions {
+            let first = samples[0];
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "operation": operation, "limit_ms": limit,
+                    "passed": samples.iter().filter(|&&v| v < limit).count(),
+                    "samples": samples.len(), "first_ms": first, "median_ms": samples[50],
+                    "p95_ms": samples[94], "max_ms": samples[99]
+                })
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires RUSTCEL_DEADLINE_XLSX and an optimized build"]
     fn reference_workbook_release_gate() {
+        let runs = std::env::var("RUSTCEL_DEADLINE_RUNS")
+            .ok()
+            .map(|value| value.parse::<usize>().expect("valid run count"))
+            .unwrap_or(1);
+        assert!(runs > 0, "test needs at least one run");
+        let mut filter = Vec::with_capacity(runs);
+        let mut delete = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let (f, d) = reference_workbook_trial();
+            filter.push(f);
+            delete.push(d);
+        }
+        if runs > 1 {
+            for (command, measured) in [("filter", &mut filter), ("delete", &mut delete)] {
+                measured.sort_by(f64::total_cmp);
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "command": command, "runs": runs, "under_500_ms": measured.iter().filter(|&&x| x < 0.5).count(),
+                        "median_ms": measured[runs / 2] * 1000., "worst_ms": measured[runs - 1] * 1000.,
+                    })
+                );
+            }
+            if std::env::var_os("RUSTCEL_ENFORCE_500_MS").is_some() {
+                assert!(
+                    filter[runs - 1] < 0.5 && delete[runs - 1] < 0.5,
+                    "500 ms gate exceeded"
+                );
+            }
+        }
+    }
+
+    fn reference_workbook_trial() -> (f64, f64) {
         use rustcel::filter_picker::FilterPickerRow;
         let path = std::env::var_os("RUSTCEL_DEADLINE_XLSX").expect("reference workbook path");
         let tab = std::env::var("RUSTCEL_DEADLINE_TAB").unwrap_or_else(|_| "02".into());
@@ -9432,8 +9716,11 @@ mod tests {
         picker.set_value(position, index, true);
         let (target, choices) = picker.into_choices();
         assert_eq!(choices.values, [value]);
+        let menu_seconds = started.elapsed().as_secs_f64();
+        let apply_started = Instant::now();
         app.apply_filter(&ctx, target, choices);
         finish_reference_stage(&mut app, &ctx);
+        let filter_apply_seconds = apply_started.elapsed().as_secs_f64();
         let filter = started.elapsed().as_secs_f64();
         #[cfg(windows)]
         let filter_end_use = rustcel::process_metrics::resource_use().unwrap();
@@ -9492,6 +9779,8 @@ mod tests {
             "tab": tab,
             "open_seconds": open,
             "filter_seconds": filter,
+            "filter_menu_seconds": menu_seconds,
+            "filter_apply_seconds": filter_apply_seconds,
             "delete_seconds": delete,
             "deleted_rows": expected,
             "from_header": from_header,
@@ -9525,6 +9814,7 @@ mod tests {
         }
         println!("{measured}");
         assert!(open < 10. && filter < 5. && delete <= 5.);
+        (filter_apply_seconds, delete)
     }
 
     #[cfg(windows)]
@@ -9740,7 +10030,74 @@ mod tests {
     }
 
     #[test]
-    fn the_first_frame_shows_a_blank_workbook_and_green_selection() {
+    fn the_mascot_moves_from_cell_to_range_and_leaves_when_the_grid_loses_focus() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        frame(&mut app, &ctx, vec![]);
+        let initial = frame(&mut app, &ctx, vec![]);
+        let column = visible_label(&initial, "A").unwrap();
+        let row = visible_label(&initial, "1").unwrap();
+        let from = egui::pos2(column.x, row.y);
+        let to = from + Vec2::new(78. * 2., ROW * 3.);
+        let crab = |output: &egui::FullOutput| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == mascot::SHELL => Some(rect.rect.center()),
+                _ => None,
+            })
+        };
+        let resting = crab(&initial).expect("mascot on the focused cell");
+        assert!(resting.x < from.x && resting.y < from.y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(from), button(from, true)],
+        );
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
+        let dragging = frame(&mut app, &ctx, vec![]);
+        let pinching = crab(&dragging).expect("mascot while dragging");
+        assert!(
+            pinching.x > to.x && pinching.y > to.y,
+            "{pinching:?} {to:?}"
+        );
+        assert!(app.dragging_selection);
+        let released = frame(&mut app, &ctx, vec![button(to, false)]);
+        assert_eq!(crab(&released), Some(pinching));
+        assert!(!app.dragging_selection);
+
+        let ribbon = visible_label(&initial, "Página Inicial").unwrap();
+        click_position(&mut app, &ctx, ribbon, egui::PointerButton::Primary);
+        assert!(crab(&frame(&mut app, &ctx, vec![])).is_none());
+        assert_eq!(app.selection(), GridRange::between((1, 1), (4, 3)));
+
+        let later = ctx.input(|input| input.time) + 1.;
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(later),
+                ..Default::default()
+            },
+            |ctx| app.update_view(ctx),
+        );
+        let target = to + Vec2::new(78. * 2., ROW * 2.);
+        click_position(&mut app, &ctx, target, egui::PointerButton::Primary);
+        let focused = frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.active, (6, 5));
+        assert!(app.grid_focused, "click should restore grid focus");
+        assert!(
+            app.cell_editor.is_none(),
+            "the cell should only be selected"
+        );
+        let resting = crab(&focused).expect("mascot on the new active cell");
+        assert!(resting.x < target.x && resting.y < target.y);
+    }
+
+    #[test]
+    fn the_first_frame_shows_a_blank_workbook_and_orange_selection() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
         frame_at(&mut app, &ctx, Vec2::new(1536., 908.), vec![]);
@@ -9769,7 +10126,7 @@ mod tests {
         assert!((cells_group.y - edit_group.y).abs() < 2.);
         assert!(visible_label(&output, "Pasta nova · RUSTCEL").is_some());
         assert_eq!(ctx.style().visuals.selection.stroke.color, ACCENT);
-        assert!(ACCENT.g() > ACCENT.r() && ACCENT.g() > ACCENT.b());
+        assert!(ACCENT.r() > ACCENT.g() && ACCENT.g() > ACCENT.b());
         let path = tempfile::tempdir().unwrap();
         let workbook = path.path().join("pasta-nova.xlsx");
         book::save(app.model.as_ref().unwrap(), &workbook).unwrap();
@@ -16449,47 +16806,6 @@ mod tests {
         assert!(app.history.is_dirty());
         assert_eq!(app.input, "Conferência");
         assert_eq!(app.status, "Falha de escrita.");
-    }
-
-    #[test]
-    fn opening_workbook_shows_live_progress_and_keeps_previous_book_on_failure() {
-        let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, None, None);
-        let (sender, receiver) = mpsc::channel();
-        app.task = Some(receiver);
-        let progress = Arc::new(Mutex::new(book::OpenProgress {
-            percent: 62,
-            stage: "Lendo os dados das planilhas",
-        }));
-        app.opening_workbook = Some(WorkbookProgress {
-            filename: "Registros.xlsx".into(),
-            progress: progress.clone(),
-            started: Instant::now(),
-        });
-        frame(&mut app, &ctx, vec![]);
-        let output = frame(&mut app, &ctx, vec![]);
-        for text in [
-            "Abrindo pasta de trabalho",
-            "Registros.xlsx",
-            "62%",
-            "Lendo os dados das planilhas",
-        ] {
-            assert!(visible_label(&output, text).is_some(), "{text}");
-        }
-        *progress.lock().unwrap() = book::OpenProgress {
-            percent: 97,
-            stage: "Calculando as fórmulas",
-        };
-        let output = frame(&mut app, &ctx, vec![]);
-        assert!(visible_label(&output, "97%").is_some());
-        sender
-            .send(Finished::Error("Arquivo inválido.".into()))
-            .unwrap();
-        let output = frame(&mut app, &ctx, vec![]);
-        assert!(app.opening_workbook.is_none());
-        assert!(app.model.is_some());
-        assert!(app.status.contains("Arquivo inválido."));
-        assert!(visible_label(&output, &app.status).is_some());
     }
 
     #[test]

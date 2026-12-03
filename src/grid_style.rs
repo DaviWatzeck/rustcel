@@ -38,7 +38,8 @@ pub fn configure_fonts(ctx: &egui::Context) {
     ctx.set_fonts(font_definitions());
 }
 
-pub(crate) fn font_definitions() -> egui::FontDefinitions {
+/// Load worksheet fonts, which can be prepared before the UI installs them.
+pub fn font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     #[cfg(windows)]
     let font_folder = std::env::var_os("SystemRoot")
@@ -719,24 +720,34 @@ pub struct RowHeights {
 
 impl RowHeights {
     pub fn new(sheet: &Worksheet, hidden_rows: &[i32], default: f32) -> Self {
-        let mut rows: Vec<_> = sheet
-            .rows
-            .iter()
-            .filter(|row| {
-                row.custom_height
-                    && !row.hidden
-                    && row.height.is_finite()
-                    && (1..=1_048_576).contains(&row.r)
-            })
-            .map(|row| {
-                (
-                    row.r as usize - 1 - hidden_rows.partition_point(|&hidden| hidden < row.r),
-                    (row.height as f32 * 4. / 3.).clamp(6., 546.),
-                    0.,
-                )
-            })
-            .collect();
-        rows.sort_unstable_by_key(|entry| entry.0);
+        let mut rows = Vec::new();
+        let mut hidden = 0;
+        let mut previous = 0;
+        let mut sorted = true;
+        for row in &sheet.rows {
+            if !row.custom_height
+                || row.hidden
+                || !row.height.is_finite()
+                || !(1..=1_048_576).contains(&row.r)
+            {
+                continue;
+            }
+            if row.r <= previous {
+                sorted = false;
+                hidden = hidden_rows.partition_point(|&index| index < row.r);
+            } else {
+                while hidden_rows.get(hidden).is_some_and(|&index| index < row.r) {
+                    hidden += 1;
+                }
+            }
+            let index = row.r as usize - 1 - hidden;
+            sorted &= rows.last().is_none_or(|&(previous, _, _)| previous < index);
+            rows.push((index, (row.height as f32 * 4. / 3.).clamp(6., 546.), 0.));
+            previous = row.r;
+        }
+        if !sorted {
+            rows.sort_unstable_by_key(|entry| entry.0);
+        }
         rows.dedup_by_key(|entry| entry.0);
         let mut delta = 0.;
         for (_, height, cumulative) in &mut rows {

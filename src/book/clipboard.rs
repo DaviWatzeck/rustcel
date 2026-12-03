@@ -196,8 +196,40 @@ impl BlockEdit {
     }
 
     pub fn swap(&mut self, book: &mut Book) {
+        let values_were_current = book.formula_values_current;
         self.swap_states(book);
-        book.evaluate();
+        self.recalculate(book, values_were_current);
+    }
+
+    fn recalculate(&self, book: &mut Book, values_were_current: bool) {
+        const SCALAR_BLOCK_LIMIT: usize = 1024;
+        let worksheet = &book.model.workbook.worksheets[self.sheet as usize];
+        if values_were_current
+            && book.calculation_mode() == super::CalculationMode::Automatic
+            && !self.changed_table_view()
+            && self.shift.is_none()
+            && self.cells.len() <= SCALAR_BLOCK_LIMIT
+            && self.cells.iter().all(|entry| {
+                let is_constant =
+                    |cell: &Cell| !cell.has_formula() && !matches!(cell, Cell::SpillCell { .. });
+                entry.previous.cell.as_ref().is_none_or(is_constant)
+                    && worksheet
+                        .cell(entry.row, entry.column)
+                        .as_deref()
+                        .is_none_or(is_constant)
+            })
+        {
+            let dirty: Vec<_> = self
+                .cells
+                .iter()
+                .map(|entry| (self.sheet, entry.row, entry.column))
+                .collect();
+            book.sync_worksheet_filters();
+            book.model.evaluate_cached_scalar_changes(&dirty);
+            book.formula_values_current = !book.model.calculation_pending();
+        } else {
+            book.evaluate();
+        }
     }
 
     pub(super) fn swap_states(&mut self, book: &mut Book) {
@@ -553,6 +585,25 @@ impl Book {
             ValueEntry::Applied(edit) => Ok(edit),
             ValueEntry::Confirm(confirm) => Ok(Some(confirm.accept(self))),
         }
+    }
+
+    /// Prepares a value entered in the grid and refreshes its formula dependents
+    /// once the edit has been applied.
+    pub fn prepare_calculated_value_entry(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        value: String,
+    ) -> Result<ValueEntry> {
+        let values_were_current = self.formula_values_current;
+        let result = self.prepare_value_entry(sheet, row, column, value)?;
+        match &result {
+            ValueEntry::Applied(Some(edit)) => edit.recalculate(self, values_were_current),
+            ValueEntry::Applied(None) => self.evaluate(),
+            _ => {}
+        }
+        Ok(result)
     }
 
     pub fn prepare_value_entry(
@@ -1363,7 +1414,7 @@ impl Book {
         let hidden: HashSet<_> = worksheet
             .rows
             .iter()
-            .filter(|row| skip_hidden && row.hidden)
+            .filter(|row| skip_hidden && row.hidden && (range.top..=range.bottom).contains(&row.r))
             .map(|row| row.r)
             .collect();
         let data = &worksheet.sheet_data;
@@ -1373,17 +1424,12 @@ impl Book {
                 && includes(row, column)
         };
         let mut targets: Vec<_> = data
-            .row_indices()
-            .skip_while(|&row| row < range.top)
-            .take_while(|&row| row <= range.bottom)
-            .filter(|row| !hidden.contains(row))
-            .flat_map(|row| {
-                data.cells_in_row_between(row, range.left, range.right)
-                    .map(move |(column, cell)| (row, column, cell))
-            })
+            .cells_in_rectangle(range.top, range.left, range.bottom, range.right)
             .filter_map(|(row, column, cell)| {
-                (!matches!(&*cell, Cell::EmptyCell { .. }) && includes(row, column))
-                    .then_some((row, column))
+                (!hidden.contains(&row)
+                    && !matches!(&*cell, Cell::EmptyCell { .. })
+                    && includes(row, column))
+                .then_some((row, column))
             })
             .collect();
         if !worksheet.links.is_empty() {
@@ -1410,9 +1456,10 @@ impl Book {
         appends: &[TableAppend],
         widths: &[TableWidth],
     ) -> Result<BlockEdit> {
+        let values_were_current = self.formula_values_current;
         let edit = self.write_cells(sheet, writes, appends, widths)?;
         if !edit.is_empty() {
-            self.evaluate();
+            edit.recalculate(self, values_were_current);
         }
         Ok(edit)
     }
@@ -1873,6 +1920,138 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_constant_edits_and_history_recalculate_only_dependent_formulas() {
+        let mut book = super::super::blank();
+        book.paste_text(0, (1, 1), "2\t=A1*3\t=B1+1\t=5+7").unwrap();
+        let (row, column) = (1, 4);
+        let worksheet = &mut book.model.workbook.worksheets[0];
+        let mut imported = worksheet.cell(row, column).unwrap().into_owned();
+        let Cell::CellFormula { v, .. } = &mut imported else {
+            panic!("expected a formula with a cached result");
+        };
+        // Like an imported XLSX cache, this result is current and independent
+        // of the input being changed. A workbook-wide calculation replaces it.
+        *v = FormulaValue::Number(99.);
+        worksheet.sheet_data.set_cell(row, column, imported);
+        let (mut pasted, _) = book.paste_text(0, (1, 1), "9").unwrap();
+        let value = |book: &Book, column| book.get_cell_value_by_index(0, 1, column).unwrap();
+        let number = ironcalc::base::cell::CellValue::Number;
+        assert_eq!(value(&book, 3), number(28.));
+        assert_eq!(value(&book, 4), number(99.));
+        pasted.swap(&mut book);
+        assert_eq!(value(&book, 3), number(7.));
+        assert_eq!(value(&book, 4), number(99.));
+        pasted.swap(&mut book);
+        assert_eq!(value(&book, 3), number(28.));
+        let mut cleared = book
+            .clear_grid(0, GridRange::between((1, 1), (1, 1)))
+            .unwrap();
+        assert_eq!(value(&book, 3), number(1.));
+        cleared.swap(&mut book);
+        assert_eq!(value(&book, 3), number(28.));
+        assert_eq!(value(&book, 4), number(99.));
+
+        let result = book
+            .prepare_calculated_value_entry(0, 1, 1, "4".into())
+            .unwrap();
+        assert!(matches!(result, ValueEntry::Applied(Some(_))));
+        assert_eq!(value(&book, 3), number(13.));
+        assert_eq!(value(&book, 4), number(99.));
+    }
+
+    #[test]
+    fn medium_value_paste_and_undo_keep_independent_cached_formulas_intact() {
+        let mut book = super::super::blank();
+        book.paste_text(0, (1, 1), "2\t=A1*3\t=5+7").unwrap();
+        let worksheet = &mut book.model.workbook.worksheets[0];
+        let mut cached = worksheet.cell(1, 3).unwrap().into_owned();
+        let Cell::CellFormula { v, .. } = &mut cached else {
+            panic!("expected formula")
+        };
+        *v = FormulaValue::Number(99.);
+        worksheet.sheet_data.set_cell(1, 3, cached);
+        book.model.prepare_scalar_formula_positions();
+
+        let row = ["7"; 10].join("\t");
+        let text = vec![row.as_str(); 100].join("\n");
+        let (mut edit, _) = book.paste_text(0, (100, 1), &text).unwrap();
+        let number = ironcalc::base::cell::CellValue::Number;
+        assert_eq!(
+            book.get_cell_value_by_index(0, 199, 10).unwrap(),
+            number(7.)
+        );
+        assert_eq!(book.get_cell_value_by_index(0, 1, 3).unwrap(), number(99.));
+        edit.swap(&mut book);
+        assert_eq!(
+            book.get_cell_value_by_index(0, 199, 10).unwrap(),
+            ironcalc::base::cell::CellValue::None
+        );
+        assert_eq!(book.get_cell_value_by_index(0, 1, 3).unwrap(), number(99.));
+    }
+
+    #[test]
+    fn formula_positions_follow_replaced_formulas_across_sheet_chunks() {
+        let mut book = super::super::blank();
+        book.add_sheet("Destino").unwrap();
+        book.paste_text(0, (1, 1), "3\t10").unwrap();
+        book.update_cell_with_formula(1, 1023, 3, "=Planilha1!A1*2".into())
+            .unwrap();
+        book.update_cell_with_formula(1, 1024, 3, "=Planilha1!A1*2".into())
+            .unwrap();
+        book.evaluate();
+        book.model.prepare_scalar_formula_positions();
+        book.update_cell_with_formula(1, 1024, 3, "=Planilha1!B1*2".into())
+            .unwrap();
+        book.evaluate();
+        book.paste_text(0, (1, 1), "7").unwrap();
+        let number = ironcalc::base::cell::CellValue::Number;
+        assert_eq!(
+            book.get_cell_value_by_index(1, 1023, 3).unwrap(),
+            number(14.)
+        );
+        assert_eq!(
+            book.get_cell_value_by_index(1, 1024, 3).unwrap(),
+            number(20.)
+        );
+        book.paste_text(0, (1, 2), "11").unwrap();
+        assert_eq!(
+            book.get_cell_value_by_index(1, 1024, 3).unwrap(),
+            number(22.)
+        );
+    }
+
+    #[test]
+    fn reused_sumifs_criteria_use_the_current_constant_on_edit_and_undo() {
+        let mut book = super::super::blank();
+        book.set_language("en").unwrap();
+        book.set_locale("en").unwrap();
+        book.paste_text(0, (5000, 1), "Sim\t3").unwrap();
+        book.paste_text(0, (1, 1), "Sim\t10").unwrap();
+        book.update_cell_with_formula(0, 1, 3, "=SUMIFS(B1:B5000,A1:A5000,\"Sim\")".into())
+            .unwrap();
+        book.evaluate();
+        let sum = |book: &Book| book.get_cell_value_by_index(0, 1, 3).unwrap();
+        let number = ironcalc::base::cell::CellValue::Number;
+        assert_eq!(sum(&book), number(13.));
+        let (mut edit, _) = book.paste_text(0, (1, 1), "Não").unwrap();
+        assert_eq!(sum(&book), number(3.));
+        edit.swap(&mut book);
+        assert_eq!(sum(&book), number(13.));
+    }
+
+    #[test]
+    fn reopening_with_no_outline_recovery_keeps_the_formula_cache_current() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cache.xlsx");
+        let mut book = super::super::blank();
+        book.paste_text(0, (1, 1), "2\t=A1*3").unwrap();
+        super::super::save(&book, &path).unwrap();
+        let (reopened, limits) = super::super::open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert!(reopened.formula_values_current);
+    }
 
     #[test]
     fn tsv_preserves_quoted_fields_and_blank_records() {

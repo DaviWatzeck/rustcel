@@ -6,6 +6,9 @@
 //! row, and every other element goes into a small tree (the worksheet without
 //! its cells) that the rest of the importer reads.
 
+#[path = "sheet_data_fast.rs"]
+mod fast;
+
 #[path = "sheet_data_parallel.rs"]
 pub(super) mod parallel;
 
@@ -17,14 +20,14 @@ use ironcalc_base::expressions::parser::Parser;
 use ironcalc_base::expressions::types::CellReferenceRC;
 use ironcalc_base::types::{Cell, Row, SheetData};
 use ironcalc_base::{DataTableDefinition, DataTableInput};
-use quick_xml::events::{BytesEnd, BytesStart, Event};
+use quick_xml::events::{attributes::Attribute, BytesEnd, BytesStart, Event};
 
 use crate::error::XlsxError;
 
 use super::shared_strings::SharedStringTable;
 use super::util::parse_bool_with_default;
 use super::worksheets::{
-    find_or_add_formula, from_a1_to_rc, get_cell_from_excel, parse_cell_reference, parse_range,
+    find_or_add_formula, from_a1_to_rc, get_cell_from_excel, parse_cell_number, parse_cell_reference, parse_range,
     CellArrayKind,
 };
 use super::xml::{attribute_value_of, reference_of, XmlNode, XmlTreeBuilder};
@@ -211,6 +214,72 @@ fn cell_type_of(value: &str) -> Cow<'static, str> {
     Cow::Owned(value.to_string())
 }
 
+fn cell_attribute_value<'a>(attribute: &'a Attribute<'_>) -> Result<Cow<'a, str>, XlsxError> {
+    let value = attribute.value.as_ref();
+    if value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'$' | b'-' | b'+')) {
+        return Ok(Cow::Borrowed(value));
+    }
+    attribute_value_of(attribute)
+}
+
+// Ignore the general iterator's duplicate tracking allocation for the common
+// cell attributes. Unrecognized or repeated attributes use the XML validator.
+fn read_cell_attributes(element: &BytesStart, cell: &mut CellXml) -> Result<bool, XlsxError> {
+    let mut seen = 0;
+    for attribute in element.attributes().with_checks(false) {
+        let attribute = attribute?;
+        let bit = match attribute.key.as_ref() {
+            "r" => 1,
+            "s" => 2,
+            "t" => 4,
+            "cm" => 8,
+            "vm" => 16,
+            _ => return Ok(false),
+        };
+        if seen & bit != 0 {
+            return Ok(false);
+        }
+        seen |= bit;
+        read_cell_attribute(cell, &attribute)?;
+    }
+    Ok(true)
+}
+
+fn read_cell_attribute(cell: &mut CellXml, attribute: &Attribute<'_>) -> Result<(), XlsxError> {
+    let value = cell_attribute_value(attribute)?;
+    match attribute.key.as_ref() {
+        "r" => cell.position = parse_cell_reference(&value).map_err(XlsxError::Xml)?,
+        "s" => cell.style = value.parse::<i32>().unwrap_or(0),
+        "t" => cell.cell_type = Some(cell_type_of(&value)),
+        "cm" => cell.is_dynamic_array = &*value == "1",
+        "vm" => cell.value_metadata = Some(value.into_owned()),
+        _ => {}
+    }
+    Ok(())
+}
+
+// Excel emits this pair on every follower of a shared formula. The normal
+// path still validates and supports any other order or set of attributes.
+fn shared_formula_follower(element: &BytesStart) -> Option<FormulaXml> {
+    let mut attributes = element.attributes();
+    let attributes = attributes.with_checks(false);
+    let kind = attributes.next()?.ok()?;
+    let index = attributes.next()?.ok()?;
+    if kind.key.as_ref() != "t"
+        || kind.value.as_ref() != "shared"
+        || index.key.as_ref() != "si"
+        || attributes.next().is_some()
+    {
+        return None;
+    }
+    let index = cell_attribute_value(&index).ok()?;
+    Some(FormulaXml {
+        kind: Some(Cow::Borrowed("shared")),
+        shared_index: Some(index.parse()),
+        ..Default::default()
+    })
+}
+
 impl SheetDataReader<'_, '_> {
     fn process(&mut self, event: &Event) -> Result<(), XlsxError> {
         match event {
@@ -264,6 +333,10 @@ impl SheetDataReader<'_, '_> {
             }
             Tag::Formula => {
                 if let Some(cell) = self.cell.as_mut() {
+                    if let Some(formula) = shared_formula_follower(element) {
+                        cell.formula = Some(formula);
+                        return Ok(());
+                    }
                     let mut formula = FormulaXml::default();
                     for attribute in element.attributes() {
                         let attribute = attribute?;
@@ -425,16 +498,10 @@ impl SheetDataReader<'_, '_> {
         // vm: value metadata (used for #SPILL! and #CALC! errors)
         // ph: Show Phonetic, unused
         let mut cell = CellXml::default();
-        for attribute in element.attributes() {
-            let attribute = attribute?;
-            let value = attribute_value_of(&attribute)?;
-            match attribute.key.as_ref() {
-                "r" => cell.position = parse_cell_reference(&value).map_err(XlsxError::Xml)?,
-                "s" => cell.style = value.parse::<i32>().unwrap_or(0),
-                "t" => cell.cell_type = Some(cell_type_of(&value)),
-                "cm" => cell.is_dynamic_array = &*value == "1",
-                "vm" => cell.value_metadata = Some(value.into_owned()),
-                _ => {}
+        if !read_cell_attributes(element, &mut cell)? {
+            cell = CellXml::default();
+            for attribute in element.attributes() {
+                read_cell_attribute(&mut cell, &attribute?)?;
             }
         }
         if cell.position.0 == 0 {
@@ -469,6 +536,26 @@ impl SheetDataReader<'_, '_> {
                 }
             }
         };
+
+        // Most imported cells are scalars outside arrays. Keep them out of
+        // the formula and spill machinery while preserving the same parsing.
+        if cell.formula.is_none() && self.array_cell.is_empty() {
+            let value = cell.value.as_deref();
+            let s = cell.style;
+            let simple = match cell_type {
+                "n" => Some(Cell::NumberCell { v: parse_cell_number(value), s }),
+                "s" => Some(Cell::SharedString { si: value.unwrap_or("0").parse().unwrap_or(0), s }),
+                "empty" => Some(Cell::EmptyCell { s }),
+                _ => None,
+            };
+            if let Some(simple) = simple {
+                row.cells.push((column_index, simple));
+                if let Some(value) = cell.value {
+                    self.value_buffer = value;
+                }
+                return Ok(());
+            }
+        }
 
         // In Excel some formulas are shared and some are not, but in IronCalc all formulas are shared
         // A cell with a "non-shared" formula is like:

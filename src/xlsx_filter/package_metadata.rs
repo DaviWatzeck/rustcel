@@ -35,7 +35,10 @@ impl PackageMetadata {
         self.parts.is_empty()
     }
 
-    pub(crate) fn read(archive: &mut ZipArchive<File>, names: &[String]) -> Result<Self> {
+    pub(crate) fn read(
+        archive: &mut ZipArchive<impl std::io::Read + std::io::Seek>,
+        names: &[String],
+    ) -> Result<Self> {
         let mut metadata = Self::default();
         for name in names.iter().filter(|name| Self::preserves(name)) {
             let mut bytes = Vec::new();
@@ -99,7 +102,7 @@ impl PackageMetadata {
 
     fn relationships(
         &self,
-        archive: &mut ZipArchive<File>,
+        archive: &mut ZipArchive<impl std::io::Read + std::io::Seek>,
         path: &str,
         kind: &str,
     ) -> Result<String> {

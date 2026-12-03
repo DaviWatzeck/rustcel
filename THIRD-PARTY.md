@@ -41,6 +41,7 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | dpi 0.1.2 | Apache-2.0 AND MIT | LICENSE (6dc0e068dcf3a5bc8e05), LICENSE-LIBM-MIT (9eff396a99bafd208e71) |
 | ecolor 0.33.3 | MIT OR Apache-2.0 | Ver licença declarada |
 | eframe 0.33.3 | MIT OR Apache-2.0 | Ver licença declarada |
+| embed-resource 3.0.12 | MIT | LICENSE (c4be15bd543af19231ce) |
 | encoding_rs 0.8.35 | (Apache-2.0 OR MIT) AND BSD-3-Clause | LICENSE-APACHE (cfc7749b96f63bd31c3c), LICENSE-MIT (3fa4ca83dcc9237839b1), LICENSE-WHATWG (838118388fe5c2e7f1db) |
 | encoding_rs_io 0.1.8 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (0f96a83840e146e43c0e) |
 | egui 0.33.3 | MIT OR Apache-2.0 | Ver licença declarada |
@@ -135,6 +136,7 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | serde_core 1.0.229 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (23f18e03dc49df91622f) |
 | serde_derive 1.0.229 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (23f18e03dc49df91622f) |
 | serde_json 1.0.154 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (23f18e03dc49df91622f) |
+| serde_spanned 1.1.2 | MIT OR Apache-2.0 | LICENSE-APACHE (9b689eac99cd74074238), LICENSE-MIT (4498464c2864825d7bb4) |
 | simd-adler32 0.3.10 | MIT | LICENSE.md (42a35170233e83e18856) |
 | siphasher 1.0.4 | MIT OR Apache-2.0 | COPYING (c962ee4d1d05ddc138b2), LICENSE-APACHE (cfc7749b96f63bd31c3c), LICENSE-MIT (f9c4c77baa3828004ee5) |
 | skrifa 0.42.1 | MIT OR Apache-2.0 | LICENSE-APACHE (a14f7d685a79c0f4fb64), LICENSE-MIT (8a62fa27ffdccc3df19d) |
@@ -154,6 +156,8 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | tiff 0.11.3 | MIT | LICENSE (20c097d0de27e2adc179) |
 | tiny-skia-path 0.12.0 | BSD-3-Clause | LICENSE (6d41e05f1d54fe726997) |
 | tinystr 0.8.5 | Unicode-3.0 | LICENSE (f367c1b8e1aa26243525) |
+| toml 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | LICENSE-APACHE (9b689eac99cd74074238), LICENSE-MIT (4498464c2864825d7bb4) |
+| toml_writer 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | LICENSE-APACHE (9b689eac99cd74074238), LICENSE-MIT (4498464c2864825d7bb4) |
 | tracing 0.1.44 | MIT | LICENSE (898b1ae9821e98daf896) |
 | tracing-core 0.1.36 | MIT | LICENSE (898b1ae9821e98daf896) |
 | ttf-parser 0.25.1 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (f3c9fe731c701ed77fd5) |
@@ -164,6 +168,8 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | utf8_iter 1.1.0 | Apache-2.0 OR MIT | COPYRIGHT (c30152c94a6d75e021ad), LICENSE-APACHE (cfc7749b96f63bd31c3c), LICENSE-MIT (3fa4ca83dcc9237839b1) |
 | utf_types 1.0.0 | Apache-2.0 OR MIT | COPYRIGHT (3210be7332b5bdf48eb2), LICENSE-APACHE (cfc7749b96f63bd31c3c), LICENSE-MIT (3fa4ca83dcc9237839b1) |
 | version_check 0.9.5 | MIT/Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (b7e650f3fce5c53249d1) |
+| vswhom 0.1.0 | MIT | LICENSE (b9720ca7a91fb6bf9dba) |
+| vswhom-sys 0.1.3 | MIT | LICENSE (b9720ca7a91fb6bf9dba) |
 | web-time 1.1.0 | MIT OR Apache-2.0 | LICENSE-APACHE (54a744942eb3fa63a74d), LICENSE-MIT (f428305bbf2e70fbd807) |
 | webbrowser 1.2.8 | MIT OR Apache-2.0 | LICENSE-APACHE (b0f7d40eaa9577d99132), LICENSE-MIT (7f0f4f8802c102d35110) |
 | weezl 0.1.12 | MIT OR Apache-2.0 | LICENSE-APACHE (769f80b5bcb42ed0af4e), LICENSE-MIT (573f5227db835cd30bbd) |
@@ -178,6 +184,7 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | windows-threading 0.2.1 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | windows_x86_64_msvc 0.52.6 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | winit 0.30.13 | Apache-2.0 | LICENSE (6dc0e068dcf3a5bc8e05) |
+| winreg 0.56.0 | MIT | LICENSE (d9ba37d9bbdf711b0de6) |
 | write-fonts 0.48.1 | MIT OR Apache-2.0 | LICENSE-APACHE (a14f7d685a79c0f4fb64), LICENSE-MIT (8a62fa27ffdccc3df19d) |
 | writeable 0.6.4 | Unicode-3.0 | LICENSE (f367c1b8e1aa26243525) |
 | xml-rs 0.8.29 | MIT | LICENSE (0dc18d924dc0a5f41172) |

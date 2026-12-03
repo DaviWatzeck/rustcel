@@ -352,7 +352,7 @@ fn preview_grid(
                     let active =
                         column > 0 && formats.is_some_and(|(_, active)| active + 1 == column);
                     let background = if active {
-                        Color32::from_rgb(218, 235, 226)
+                        super::ACCENT_BG
                     } else if index == 0 {
                         super::workspace_ui::HEADER
                     } else if index % 2 == 0 {

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     calc_result::CalcResult,
+    constants::{LAST_COLUMN, LAST_ROW},
     expressions::{
         parser::{parse_range, Node},
         token::Error,
@@ -9,6 +10,8 @@ use crate::{
     },
     functions::Function,
     model::Model,
+    sheet_data::ProjectedNumber,
+    types::Cell,
 };
 
 /// Both modes skip filtered rows. The 101–111 variants also skip manually
@@ -21,7 +24,150 @@ enum SubTotalMode {
     SkipHidden,
 }
 
+/// A normal, bounded one-column reference. The general evaluator handles
+/// whole-column references, names, operators and dynamic ranges.
+fn bounded_column(node: &Node, origin: CellReferenceIndex) -> Option<(CellReferenceIndex, i32)> {
+    let Node::RangeKind {
+        sheet_index,
+        row1,
+        row2,
+        column1,
+        column2,
+        absolute_row1,
+        absolute_row2,
+        absolute_column1,
+        absolute_column2,
+        ..
+    } = node
+    else {
+        return None;
+    };
+    let resolve = |index: i32, absolute: bool, anchor: i32| {
+        if absolute {
+            Some(index)
+        } else {
+            anchor.checked_add(index)
+        }
+    };
+    let row = resolve(*row1, *absolute_row1, origin.row)?;
+    let last_row = resolve(*row2, *absolute_row2, origin.row)?;
+    let column = resolve(*column1, *absolute_column1, origin.column)?;
+    let right_column = resolve(*column2, *absolute_column2, origin.column)?;
+    if !(1..=LAST_COLUMN).contains(&column)
+        || column != right_column
+        || !(1..=LAST_ROW).contains(&row)
+        || !(row..=LAST_ROW).contains(&last_row)
+        || (row == 1 && last_row == LAST_ROW)
+    {
+        return None;
+    }
+    Some((
+        CellReferenceIndex {
+            sheet: *sheet_index,
+            row,
+            column,
+        },
+        last_row,
+    ))
+}
+
 impl<'a> Model<'a> {
+    /// Warm only bounded columns used by large static SUBTOTAL formulas.
+    /// The worksheet chunks own the projections, so structural and cell
+    /// edits automatically discard projections that they invalidate.
+    pub(crate) fn prepare_subtotal_numeric_columns(&self) {
+        const BUDGET: usize = 128 * 1024 * 1024;
+        const MAX_COLUMNS: usize = 16;
+        let worksheets = &self.workbook.worksheets;
+        let mut requested = vec![Vec::new(); worksheets.len()];
+        for (index, (sheet, templates)) in worksheets.iter().zip(&self.parsed_formulas).enumerate()
+        {
+            let eligible: Vec<_> = templates
+                .iter()
+                .map(|(node, _)| {
+                    let Node::FunctionKind {
+                        kind: Function::Subtotal,
+                        args,
+                    } = node.as_ref()
+                    else {
+                        return None;
+                    };
+                    let [Node::NumberKind(9.0 | 109.0), range] = args.as_slice() else {
+                        return None;
+                    };
+                    Some(range)
+                })
+                .collect();
+            if !eligible.iter().any(Option::is_some) {
+                continue;
+            }
+            for (base, spans) in sheet.sheet_data.scalar_formula_spans() {
+                let Some(spans) = spans else { continue };
+                for &span in spans {
+                    let Some(Some(range)) = eligible.get(span.template) else {
+                        continue;
+                    };
+                    let (row, _) = span.rows(base);
+                    let origin = CellReferenceIndex {
+                        sheet: index as u32,
+                        row,
+                        column: span.column,
+                    };
+                    if let Some((left, bottom)) = bounded_column(range, origin) {
+                        if bottom - left.row >= 4096 {
+                            if let Some(columns) = requested.get_mut(left.sheet as usize) {
+                                if columns.len() < MAX_COLUMNS && !columns.contains(&left.column) {
+                                    columns.push(left.column);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut remaining = BUDGET;
+        let mut tasks = Vec::new();
+        for ((sheet, columns), templates) in
+            worksheets.iter().zip(requested).zip(&self.parsed_formulas)
+        {
+            if columns.is_empty() {
+                continue;
+            }
+            let cost = sheet.sheet_data.numeric_projection_bytes(columns.len());
+            if cost > remaining {
+                continue;
+            }
+            remaining -= cost;
+            let nested = templates
+                .iter()
+                .map(|(node, _)| {
+                    matches!(
+                        node.as_ref(),
+                        Node::FunctionKind {
+                            kind: Function::Subtotal,
+                            ..
+                        }
+                    )
+                })
+                .collect::<Vec<_>>();
+            tasks.push((&sheet.sheet_data, columns, nested));
+        }
+        let prepare = |tasks: &[(&crate::types::SheetData, Vec<i32>, Vec<bool>)]| {
+            for (data, columns, nested) in tasks {
+                data.prepare_numeric_columns(columns, nested);
+            }
+        };
+        if tasks.len() > 1 && std::thread::available_parallelism().map_or(1, |n| n.get()) > 1 {
+            std::thread::scope(|scope| {
+                let (first, second) = tasks.split_at(tasks.len().div_ceil(2));
+                scope.spawn(|| prepare(first));
+                prepare(second);
+            });
+        } else {
+            prepare(&tasks);
+        }
+    }
+
     fn subtotal_hidden_rows(
         &mut self,
         left: CellReferenceIndex,
@@ -474,12 +620,254 @@ impl<'a> Model<'a> {
         CalcResult::Number(result / (l as f64))
     }
 
+    /// Adjacent SUBTOTAL formulas often sum the same visible rows in
+    /// different columns. Visit those rows once, preserving the summation
+    /// order and first error in each column.
+    fn cached_subtotal_sum(
+        &mut self,
+        left: CellReferenceIndex,
+        last_row: i32,
+        mode: &SubTotalMode,
+    ) -> Option<CalcResult> {
+        if self.evaluation.restart.is_some() || self.evaluation.unwinding {
+            return None;
+        }
+        if last_row - left.row < 4096 {
+            return None;
+        }
+        let skip_hidden = *mode == SubTotalMode::SkipHidden;
+        let key = |column| (left.sheet, left.row, last_row, column, skip_hidden);
+        if let Some(value) = self.evaluation.subtotal_sums.get(&key(left.column)) {
+            return Some(value.clone());
+        }
+        let subset = self.evaluation.subset.as_ref()?;
+        let target = self.workbook.worksheet(left.sheet).ok()?;
+        // Filtered Excel tables can give different columns different
+        // visibility for the same range. They keep the general path.
+        if !skip_hidden
+            && self
+                .workbook
+                .tables
+                .values()
+                .any(|table| table.has_filters && table.sheet_name == target.name)
+        {
+            return None;
+        }
+        let mut columns = vec![left.column];
+        for &(sheet, row, column) in subset {
+            let origin = CellReferenceIndex { sheet, row, column };
+            let Some(formula) = self.fetch_cell(origin).and_then(|cell| cell.get_formula()) else {
+                continue;
+            };
+            let Some((node, _)) = self
+                .parsed_formulas
+                .get(sheet as usize)
+                .and_then(|formulas| formulas.get(formula as usize))
+            else {
+                continue;
+            };
+            let Node::FunctionKind {
+                kind: Function::Subtotal,
+                args,
+            } = node.as_ref()
+            else {
+                continue;
+            };
+            let [Node::NumberKind(code), input] = args.as_slice() else {
+                continue;
+            };
+            if *code != if skip_hidden { 109. } else { 9. } {
+                continue;
+            }
+            if let Some((candidate, bottom)) = bounded_column(input, origin) {
+                if candidate.sheet == left.sheet && candidate.row == left.row && bottom == last_row
+                {
+                    columns.push(candidate.column);
+                }
+            }
+        }
+        columns.sort_unstable();
+        columns.dedup();
+        columns.retain(|column| {
+            !subset.iter().any(|&(sheet, row, col)| {
+                sheet == left.sheet && col == *column && (left.row..=last_row).contains(&row)
+            })
+        });
+        if !columns.contains(&left.column) {
+            return None;
+        }
+        if (*columns.last()? - columns[0] + 1) as usize > columns.len() * 4 {
+            columns.retain(|&column| column == left.column);
+        }
+        let hidden = self.subtotal_hidden_rows(left, last_row, mode).ok()?;
+        // Use contiguous values for imported columns when available. A cell
+        // outside a projected block or with an error uses the normal read.
+        let worksheet = self.workbook.worksheet(left.sheet).ok()?;
+        let packed = columns
+            .iter()
+            .map(|&column| worksheet.sheet_data.numeric_column(column))
+            .collect::<Option<Vec<_>>>();
+        if let Some(packed) = packed {
+            let mut complete = Vec::with_capacity(columns.len());
+            for (&column, packed) in columns.iter().zip(&packed) {
+                let mut total = Ok(0.0);
+                for row in left.row..=last_row {
+                    if hidden
+                        .as_ref()
+                        .is_some_and(|mask| mask[(row - left.row) as usize])
+                    {
+                        continue;
+                    }
+                    match packed.get(row) {
+                        ProjectedNumber::Value(v) => {
+                            if let Ok(sum) = &mut total {
+                                *sum += v;
+                            }
+                        }
+                        ProjectedNumber::NestedSubtotal(_) | ProjectedNumber::Ignored => {}
+                        ProjectedNumber::Lookup => {
+                            let position = CellReferenceIndex {
+                                sheet: left.sheet,
+                                row,
+                                column,
+                            };
+                            if let Some(value) = worksheet.sheet_data.cell(row, column) {
+                                if matches!(
+                                    *value,
+                                    Cell::ArrayFormula { .. } | Cell::SpillCell { .. }
+                                ) {
+                                    return None;
+                                }
+                                if let Some(f) = value.get_formula() {
+                                    let (node, _) = self
+                                        .parsed_formulas
+                                        .get(left.sheet as usize)?
+                                        .get(f as usize)?;
+                                    if matches!(
+                                        node.as_ref(),
+                                        Node::FunctionKind {
+                                            kind: Function::Subtotal,
+                                            ..
+                                        }
+                                    ) {
+                                        continue;
+                                    }
+                                }
+                                match self.stored_aggregate_number(&value, position) {
+                                    Ok(Some(v)) => {
+                                        if let Ok(sum) = &mut total {
+                                            *sum += v;
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        total = Err(err);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                complete.push((
+                    key(column),
+                    total.map_or_else(|error| error, CalcResult::Number),
+                ));
+            }
+            self.evaluation.subtotal_sums.extend(complete);
+            return self
+                .evaluation
+                .subtotal_sums
+                .get(&key(left.column))
+                .cloned();
+        }
+
+        let left_column = columns[0];
+        let right_column = *columns.last()?;
+        let mut sums = vec![None; (right_column - left_column + 1) as usize];
+        for column in columns {
+            sums[(column - left_column) as usize] = Some(Ok(0.0));
+        }
+        let templates = self.parsed_formulas.get(left.sheet as usize)?;
+        let nested: Vec<_> = templates
+            .iter()
+            .map(|(node, _)| {
+                matches!(
+                    node.as_ref(),
+                    Node::FunctionKind {
+                        kind: Function::Subtotal,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        for (row, column, cell) in worksheet.sheet_data.cells_in_rectangle_where(
+            left.row,
+            left_column,
+            last_row,
+            right_column,
+            |row| {
+                !hidden
+                    .as_ref()
+                    .is_some_and(|mask| mask[(row - left.row) as usize])
+            },
+        ) {
+            let Some(sum @ Ok(_)) = &mut sums[(column - left_column) as usize] else {
+                continue;
+            };
+            if matches!(
+                cell.as_ref(),
+                Cell::ArrayFormula { .. } | Cell::SpillCell { .. }
+            ) {
+                return None;
+            }
+            if let Some(template) = cell.get_formula() {
+                if *nested.get(template as usize)? {
+                    continue;
+                }
+            }
+            let position = CellReferenceIndex {
+                sheet: left.sheet,
+                row,
+                column,
+            };
+            match self.stored_aggregate_number(&cell, position) {
+                Ok(Some(v)) => {
+                    if let Ok(total) = sum {
+                        *total += v;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => *sum = Err(error),
+            }
+        }
+        for (offset, sum) in sums.into_iter().enumerate() {
+            if let Some(result) = sum {
+                self.evaluation.subtotal_sums.insert(
+                    key(left_column + offset as i32),
+                    result.map_or_else(|error| error, CalcResult::Number),
+                );
+            }
+        }
+        self.evaluation
+            .subtotal_sums
+            .get(&key(left.column))
+            .cloned()
+    }
+
     fn subtotal_sum(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
         mode: SubTotalMode,
     ) -> CalcResult {
+        if let [range] = args {
+            if let Some((left, last_row)) = bounded_column(range, cell) {
+                if let Some(result) = self.cached_subtotal_sum(left, last_row, &mode) {
+                    return result;
+                }
+            }
+        }
         let mut result = 0.0;
         match self.visit_subtotal_numbers(args, cell, mode, |value| result += value) {
             Ok(()) => CalcResult::Number(result),

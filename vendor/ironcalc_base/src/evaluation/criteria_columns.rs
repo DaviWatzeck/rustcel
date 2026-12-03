@@ -3,7 +3,7 @@
 //! criterion, sum range and order of addition.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     calc_result::CalcResult,
@@ -19,7 +19,7 @@ pub(super) struct CriterionColumn {
     last_row: i32,
 }
 
-pub(super) struct CriterionIndex(Vec<(CalcResult, Vec<i32>)>);
+pub(super) struct CriterionIndex(Vec<(CalcResult, Arc<[i32]>)>);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum StoredValue<'a> {
@@ -75,17 +75,38 @@ impl<'a> StoredValue<'a> {
 fn index_column(model: &Model<'_>, key: CriterionColumn) -> Option<CriterionIndex> {
     const MAX_DISTINCT_VALUES: usize = 8_192;
     let sheet = model.workbook.worksheet(key.start.sheet).ok()?;
-    let mut groups = HashMap::<StoredValue<'_>, Vec<i32>>::new();
+    let mut groups = Vec::<(StoredValue<'_>, Vec<i32>)>::new();
+    let mut indices = HashMap::new();
+    let mut recent = [(StoredValue::Empty, usize::MAX); 2];
     for row in key.start.row..=key.last_row {
         let value = StoredValue::from_cell(sheet.cell(row, key.start.column))?;
-        groups.entry(value).or_default().push(row);
-        if groups.len() > MAX_DISTINCT_VALUES {
-            return None;
-        }
+        let index = if recent[0].0 == value && recent[0].1 != usize::MAX {
+            recent[0].1
+        } else if recent[1].0 == value && recent[1].1 != usize::MAX {
+            recent.swap(0, 1);
+            recent[0].1
+        } else {
+            let index = *indices.entry(value).or_insert(groups.len());
+            if index == groups.len() {
+                if index == MAX_DISTINCT_VALUES {
+                    return None;
+                }
+                groups.push((value, Vec::new()));
+            }
+            recent[1] = recent[0];
+            recent[0] = (value, index);
+            index
+        };
+        groups[index].1.push(row);
     }
     groups
         .into_iter()
-        .map(|(value, rows)| Some((value.to_result(&model.workbook.shared_strings)?, rows)))
+        .map(|(value, rows)| {
+            Some((
+                value.to_result(&model.workbook.shared_strings)?,
+                Arc::from(rows),
+            ))
+        })
         .collect::<Option<Vec<_>>>()
         .map(CriterionIndex)
 }
@@ -98,7 +119,7 @@ impl Model<'_> {
         start: CellReferenceIndex,
         row_count: i32,
         criterion: &dyn Fn(&CalcResult) -> bool,
-    ) -> Option<Vec<i32>> {
+    ) -> Option<Arc<[i32]>> {
         const MIN_ROWS: i32 = 4_096;
         const MAX_COLUMNS: usize = 8;
         let last_row = start.row.checked_add(row_count.checked_sub(1)?)?;
@@ -108,11 +129,17 @@ impl Model<'_> {
         }
         let key = CriterionColumn { start, last_row };
         if !self.evaluation.criterion_columns.contains_key(&key) {
+            let sheet = self.workbook.worksheet(start.sheet).ok()?;
+            // Scalar inputs were already written before this pass. Only formulas
+            // or their spill cells can still change while the index is in use.
             if self.evaluation.criterion_columns.len() >= MAX_COLUMNS
-                || subset.iter().any(|&(sheet, row, column)| {
-                    sheet == start.sheet
+                || subset.iter().any(|&(sheet_index, row, column)| {
+                    sheet_index == start.sheet
                         && column == start.column
                         && (start.row..=last_row).contains(&row)
+                        && sheet.cell(row, column).is_some_and(|cell| {
+                            cell.has_formula() || matches!(*cell, Cell::SpillCell { .. })
+                        })
                 })
             {
                 return None;
@@ -121,13 +148,20 @@ impl Model<'_> {
             self.evaluation.criterion_columns.insert(key, index);
         }
         let index = self.evaluation.criterion_columns.get(&key)?.as_ref()?;
-        let mut rows = Vec::new();
-        for (value, positions) in &index.0 {
-            if criterion(value) {
-                rows.extend_from_slice(positions);
-            }
+        let mut matching = index.0.iter().filter(|(value, _)| criterion(value));
+        let Some((_, first)) = matching.next() else {
+            return Some(Arc::from([]));
+        };
+        let Some((_, second)) = matching.next() else {
+            return Some(Arc::clone(first));
+        };
+        let mut rows = Vec::with_capacity(first.len() + second.len());
+        rows.extend_from_slice(first);
+        rows.extend_from_slice(second);
+        for (_, positions) in matching {
+            rows.extend_from_slice(positions);
         }
         rows.sort_unstable();
-        Some(rows)
+        Some(Arc::from(rows))
     }
 }

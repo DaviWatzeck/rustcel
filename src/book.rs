@@ -25,7 +25,7 @@ use ironcalc::{
         cf_types::CellIcon,
         expressions::{parser::new_parser_english, utils::number_to_column},
         number_format::get_num_fmt,
-        sheet_data::DetachedRows,
+        sheet_data::{CompactedFormulaSpans, DetachedRows},
         types::{Cell, Color, Dxf, DxfFont, Fill, Link, MergedCell, Row, SheetData, Style, Theme},
     },
     export, import,
@@ -35,7 +35,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     hash::{DefaultHasher, Hash, Hasher},
-    io::{self, Read},
+    io::{self, Cursor, Read},
     ops::{Deref, DerefMut},
     path::Path,
     time::SystemTime,
@@ -54,6 +54,7 @@ mod formula_audit;
 mod formula_errors;
 mod names;
 mod navigation;
+mod open_cache;
 mod outline;
 mod page_breaks;
 mod print_preview;
@@ -2370,7 +2371,6 @@ pub fn open_with_progress(
         (&file).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         snapshot = Some(bytes);
     }
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     let name = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -2385,26 +2385,46 @@ pub fn open_with_progress(
         }
     };
     let time_zone = "America/Sao_Paulo";
-    let (mut workbook, metadata, cache_complete) = match snapshot.as_deref() {
-        Some(source) => import::load_workbook_snapshot_with_sheet_progress(
-            source,
-            name,
-            locale(),
-            time_zone,
-            read_progress,
-        ),
-        None => import::load_workbook_with_sheet_progress(
+    let ((mut workbook, _, cache_complete), mut parts) = if let Some(snapshot) = &snapshot {
+        let cache = open_cache::OpenCache::for_snapshot(snapshot);
+        let cached = cache.as_ref().and_then(open_cache::OpenCache::load);
+        let needs_cache = cached.is_none();
+        let imported = if let Some(mut imported) = cached {
+            report(90, "Restaurando a cópia local");
+            imported.0.name = name;
+            imported
+        } else {
+            import::load_workbook_snapshot_with_sheet_progress(
+                snapshot,
+                name,
+                locale(),
+                time_zone,
+                read_progress,
+            )
+            .map_err(|e| e.to_string())?
+        };
+        report(91, "Restaurando estrutura e filtros");
+        let mut archive = zip::ZipArchive::new(Cursor::new(snapshot)).map_err(|e| e.to_string())?;
+        let parts = xlsx_filter::inspect(&mut archive, &imported.1)?;
+        if needs_cache && let Some(cache) = cache {
+            cache.store_in_background(&imported.0, &imported.1, imported.2);
+        }
+        (imported, parts)
+    } else {
+        let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        let imported = import::load_workbook_with_sheet_progress(
             &mut archive,
             name,
             locale(),
             time_zone,
             read_progress,
-        ),
-    }
-    .map_err(|e| e.to_string())?;
+        )
+        .map_err(|e| e.to_string())?;
+        report(91, "Restaurando estrutura e filtros");
+        let parts = xlsx_filter::inspect(&mut archive, &imported.1)?;
+        (imported, parts)
+    };
     drop(snapshot);
-    report(91, "Restaurando estrutura e filtros");
-    let mut parts = xlsx_filter::inspect(&mut archive, &metadata)?;
     if workbook.worksheets.is_empty() {
         return Err("Arquivo sem planilhas.".into());
     }
@@ -2571,6 +2591,7 @@ pub fn open_with_progress(
         tab_strip_view,
     };
     book.restore_outline_filter_rows();
+    book.model.prepare_scalar_formula_positions();
     report(100, "Planilha aberta");
     Ok((book, parts.limitations))
 }
@@ -2900,6 +2921,7 @@ struct WholeRowsEdit {
     removed: Vec<i32>,
     backup: DetachedRows,
     moved: Vec<(i32, i32)>,
+    compacted_formulas: Option<CompactedFormulaSpans>,
 }
 
 impl WholeRowsEdit {
@@ -2920,6 +2942,9 @@ impl WholeRowsEdit {
             removed: deleted,
             backup: DetachedRows::default(),
             moved,
+            compacted_formulas: (count >= 4096)
+                .then(|| data.compacted_formula_spans(offsets))
+                .flatten(),
         }
     }
 
@@ -2933,8 +2958,9 @@ impl WholeRowsEdit {
         } else {
             data.detach_rows(&self.removed, &mut self.backup);
             // Moving upward in ascending order only writes to vacant rows.
-            for &(original, compacted) in &self.moved {
-                data.move_row(original, compacted);
+            data.move_rows_up(&self.moved);
+            if let Some(spans) = self.compacted_formulas.take() {
+                data.restore_compacted_formula_spans(spans);
             }
         }
     }
@@ -3416,37 +3442,47 @@ pub fn deletion_with_filter(
         }
         RowDataEdit::Snapshot(data)
     };
-    let mut rows = sheet.rows.clone();
-    if let Some(active) = active {
-        let body = active.top + 1..=active.bottom;
-        if !keep_filter {
-            for row in rows.iter_mut().filter(|row| body.contains(&row.r)) {
-                row.hidden = false;
-            }
-        } else if scope == Scope::Table {
-            let first = *body.start();
-            let mut hidden = vec![false; body.clone().count()];
-            for row in sheet
-                .rows
-                .iter()
-                .filter(|row| row.hidden && body.contains(&row.r))
-            {
-                if let Some(target) = transform.map_index(row.r) {
-                    hidden[(target - first) as usize] = true;
+    let clear_hidden = active
+        .filter(|_| !keep_filter)
+        .map(|active| active.top + 1..=active.bottom);
+    let rows = if scope == Scope::Sheet {
+        sheet
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let mut adjusted = row.clone();
+                adjusted.r = transform.map_index(row.r)?;
+                adjusted.hidden &= !clear_hidden
+                    .as_ref()
+                    .is_some_and(|body| body.contains(&row.r));
+                Some(adjusted)
+            })
+            .collect()
+    } else {
+        let mut rows = sheet.rows.clone();
+        if let Some(active) = active {
+            let body = active.top + 1..=active.bottom;
+            if !keep_filter {
+                for row in rows.iter_mut().filter(|row| body.contains(&row.r)) {
+                    row.hidden = false;
                 }
+            } else {
+                let first = *body.start();
+                let mut hidden = vec![false; body.clone().count()];
+                for row in sheet
+                    .rows
+                    .iter()
+                    .filter(|row| row.hidden && body.contains(&row.r))
+                {
+                    if let Some(target) = transform.map_index(row.r) {
+                        hidden[(target - first) as usize] = true;
+                    }
+                }
+                set_hidden_rows(&mut rows, first, hidden);
             }
-            set_hidden_rows(&mut rows, first, hidden);
         }
-    }
-    if scope == Scope::Sheet {
-        rows.retain_mut(|r| {
-            let Some(destination) = transform.map_index(r.r) else {
-                return false;
-            };
-            r.r = destination;
-            true
-        });
-    }
+        rows
+    };
     if let Some(table) = table {
         let TableLimits {
             name,
@@ -3823,6 +3859,95 @@ mod tests {
         assert_eq!(book.get_formatted_cell_value(0, 1, 6).unwrap(), "7");
         edit.swap(&mut book).unwrap();
         assert_eq!(book.get_formatted_cell_value(0, 1, 5).unwrap(), "52");
+    }
+
+    #[test]
+    fn batched_filtered_subtotals_preserve_nested_subtotal_and_error_rules() {
+        use ironcalc::base::cell::CellValue;
+        let mut book = super::blank();
+        book.set_language("en").unwrap();
+        book.set_locale("en").unwrap();
+        book.add_sheet("Aux").unwrap();
+        book.paste_text(1, (1, 1), "17").unwrap();
+        let records = (0..5000)
+            .map(|i| {
+                if i % 2 == 0 {
+                    "NÃO\t1\t2"
+                } else {
+                    "SIM\t1\t2"
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        book.paste_text(0, (3, 1), &format!("Grupo\tPrimeiro\tSegundo\n{records}"))
+            .unwrap();
+        book.update_cell_with_formula(0, 1, 2, "=SUBTOTAL(9,B4:B5003)".into())
+            .unwrap();
+        book.update_cell_with_formula(0, 1, 3, "=SUBTOTAL(9,C4:C5003)".into())
+            .unwrap();
+        book.update_cell_with_formula(0, 4, 3, "=SUBTOTAL(9,Aux!A1:A2)".into())
+            .unwrap();
+        book.update_cell_with_formula(0, 5, 2, "=1/0".into())
+            .unwrap();
+        book.evaluate();
+        book.prepare_scalar_formula_positions();
+        book.prepare_calculated_value_entry(0, 6, 3, "5".into())
+            .unwrap();
+
+        book.edit_toggle_range_auto_filter(0, GridRange::between((3, 1), (5003, 3)))
+            .unwrap();
+        let target = book.filter_target(0, 3, 1).unwrap();
+        let (view, undo) = book.edit_filter_values(target, vec!["NÃO".into()]).unwrap();
+        assert_eq!(view.unwrap().1.len(), 2500);
+        let value =
+            |book: &super::Book, column| book.get_cell_value_by_index(0, 1, column).unwrap();
+        assert_eq!(value(&book, 2), CellValue::Number(2500.));
+        assert_eq!(value(&book, 3), CellValue::Number(5001.));
+        let mut undo = undo.unwrap();
+        undo.swap(&mut book);
+        assert_eq!(value(&book, 2), CellValue::String("#DIV/0!".into()));
+        assert_eq!(value(&book, 3), CellValue::Number(10001.));
+    }
+
+    #[test]
+    fn large_filtered_delete_updates_shifted_formula_dependencies() {
+        let mut book = blank();
+        book.set_language("en").unwrap();
+        book.set_locale("en").unwrap();
+        let mut data = String::from("Estado\tValor\tDobro");
+        for row in 2..=6001 {
+            let (state, value) = if row % 4 == 0 {
+                ("SIM", 3)
+            } else {
+                ("NÃO", 1)
+            };
+            use std::fmt::Write as _;
+            write!(data, "\n{state}\t{value}\t=B{row}*2").unwrap();
+        }
+        book.paste_text(0, (1, 1), &data).unwrap();
+        book.update_cell_with_formula(0, 1, 4, "=SUM(C2:C6001)".into())
+            .unwrap();
+        book.evaluate();
+        book.prepare_scalar_formula_positions();
+        book.edit_toggle_range_auto_filter(0, GridRange::between((1, 1), (6001, 3)))
+            .unwrap();
+        let target = book.filter_target(0, 1, 1).unwrap();
+        let (filter, visible) = book
+            .apply_filter_values(target, vec!["NÃO".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(visible.len(), 4_500);
+
+        let mut edit = deletion(&book, &filter, &visible, Scope::Sheet).unwrap();
+        let total = |book: &Book| book.get_cell_value_by_index(0, 1, 4).unwrap();
+        edit.swap(&mut book).unwrap();
+        assert_eq!(total(&book), CellValue::Number(9000.));
+        edit.swap(&mut book).unwrap();
+        assert_eq!(total(&book), CellValue::Number(18000.));
+        edit.swap(&mut book).unwrap();
+        book.prepare_calculated_value_entry(0, 1200, 2, "5".into())
+            .unwrap();
+        assert_eq!(total(&book), CellValue::Number(9004.));
     }
 
     #[test]

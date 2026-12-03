@@ -42,4 +42,6 @@ mod saved;
 #[cfg(test)]
 mod test;
 
-pub use chunks::{DetachedRows, SheetData};
+pub use chunks::{CompactedFormulaSpans, DetachedRows, SheetData};
+
+pub(crate) use chunks::ProjectedNumber;
