@@ -25,6 +25,13 @@ pub struct PageBreak {
     owner: Option<i32>,
 }
 
+impl PageBreak {
+    pub(crate) fn intersects(&self, first: i32, last: i32) -> bool {
+        self.min.is_none_or(|min| min < last as u32)
+            && self.max.is_none_or(|max| max >= (first - 1) as u32)
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct PageBreaks {
     pub rows: RowPageBreaks,

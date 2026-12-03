@@ -10,6 +10,12 @@ Para excluir registros, aplique o filtro no cabeçalho e use **Excluir linhas vi
 
 O aplicativo sinaliza recursos de XLSX que limitam a gravação e pode abrir esses arquivos em modo de visualização.
 
+## Prévia de impressão
+
+Abra **Arquivo → Visualizar impressão** ou pressione **Ctrl+P** para conferir as páginas da aba ativa. Use **Anterior**, **Próxima** ou informe o número da página. A prévia considera a área de impressão, o tamanho e a orientação do papel, a escala, as margens, os títulos repetidos, as quebras e os cabeçalhos e rodapés. As linhas ocultadas por filtros e as colunas ocultas são omitidas.
+
+Com o tamanho de papel definido como padrão da impressora, o RUSTCEL usa A4 na prévia. A paginação é estimada e pode variar com fontes, tamanhos personalizados e o driver da impressora.
+
 ## Quebras de página
 
 Em **Layout da Página → Quebras**, escolha **Inserir quebra de página**, **Remover quebra de página** ou **Redefinir todas as quebras**. Selecione a linha abaixo ou a coluna à direita do ponto de corte para atuar em um só eixo. Ao selecionar uma célula no interior da grade, o comando atua nos dois eixos.

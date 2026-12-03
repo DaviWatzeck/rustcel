@@ -55,6 +55,48 @@ impl PrintRanges {
         true
     }
 
+    pub fn preview_areas(&self, last_row: i32, last_column: i32) -> Result<Vec<GridRange>> {
+        self.area
+            .iter()
+            .map(|range| match *range {
+                PrintRange::Cells(area) => Ok(area),
+                PrintRange::Rows(top, bottom) => Ok(GridRange {
+                    top,
+                    bottom,
+                    left: 1,
+                    right: last_column,
+                }),
+                PrintRange::Columns(left, right) => Ok(GridRange {
+                    top: 1,
+                    bottom: last_row,
+                    left,
+                    right,
+                }),
+                PrintRange::Invalid => Err("Redefina a área de impressão desta aba.".into()),
+            })
+            .collect()
+    }
+
+    pub fn preview_titles(&self) -> [Option<(i32, i32)>; 2] {
+        let mut titles = [None, None];
+        for &range in &self.titles {
+            match range {
+                PrintRange::Rows(first, last) => titles[0] = Some((first, last)),
+                PrintRange::Columns(first, last) => titles[1] = Some((first, last)),
+                _ => {}
+            }
+        }
+        titles
+    }
+
+    pub fn preview_needs_used_size(&self) -> bool {
+        self.area.is_empty()
+            || self
+                .area
+                .iter()
+                .any(|range| matches!(range, PrintRange::Rows(..) | PrintRange::Columns(..)))
+    }
+
     pub fn title_references(&self) -> Option<[String; 2]> {
         let mut references = [String::new(), String::new()];
         for &range in &self.titles {

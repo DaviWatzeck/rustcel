@@ -126,6 +126,19 @@ pub(crate) struct CellAppearance {
 }
 
 impl CellAppearance {
+    pub(crate) fn for_monochrome_print(mut self) -> Self {
+        self.fill = Color32::WHITE;
+        self.has_fill = true;
+        self.color = Color32::BLACK;
+        for stroke in self.borders.iter_mut().filter(|stroke| stroke.width > 0.) {
+            stroke.color = Color32::BLACK;
+        }
+        if let Some(diagonal) = &mut self.diagonal {
+            diagonal.stroke.color = Color32::BLACK;
+        }
+        self
+    }
+
     pub(crate) fn from_index(workbook: &Workbook, index: i32, ink: Color32) -> Self {
         let xf = workbook.styles.cell_xfs.get(index as usize);
         let font = xf.and_then(|xf| workbook.styles.fonts.get(xf.font_id as usize));

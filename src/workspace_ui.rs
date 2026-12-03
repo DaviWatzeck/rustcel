@@ -2709,6 +2709,19 @@ impl App {
                     self.open_text_export();
                     ui.close();
                 }
+                if inline_action(
+                    ui,
+                    self.task.is_none() && self.model.is_some(),
+                    Icon::Print,
+                    "Visualizar impressão",
+                    false,
+                )
+                .on_hover_text("Ctrl+P")
+                .clicked()
+                {
+                    self.open_print_preview();
+                    ui.close();
+                }
                 ui.separator();
             }
             if inline_action(ui, enabled, icon, label, false).clicked() {

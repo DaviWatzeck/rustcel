@@ -55,6 +55,7 @@ mod names;
 mod navigation;
 mod outline;
 mod page_breaks;
+mod print_preview;
 mod search;
 mod sheet_columns;
 mod sheet_rows;
@@ -99,6 +100,7 @@ pub use navigation::{
 };
 pub use outline::{OutlineAction, OutlineAxis, OutlineEdit};
 pub use page_breaks::{PageBreakAction, PageBreakEdit};
+pub use print_preview::{PreviewPage, PrintPreview, PrintedLine};
 pub use search::{SearchAddress, SearchEdit, SearchIn, SearchOrder, SearchQuery, SearchScope};
 pub use sheet_columns::{ColumnEdit, column_edit};
 pub use sheet_rows::{insertion, selected_row_deletion};

@@ -2739,6 +2739,74 @@ fn replay_print_output_options() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_print_preview(path: Option<&String>) -> book::Result<()> {
+    use book::{PageBreakAction, PagePaper, PageSettings, PrintCellErrors};
+
+    let report = |book: &book::Book| -> book::Result<()> {
+        let preview = book.print_preview(0)?;
+        let count = preview.page_count();
+        let pages: Vec<_> = (0..count.min(12))
+            .filter_map(|index| preview.page(index))
+            .map(|page| {
+                json!({
+                    "columns": page.columns.iter().map(|line| line.index).collect::<Vec<_>>(),
+                    "first_row": page.body.top,
+                    "last_row": page.body.bottom,
+                    "number": page.number,
+                    "rows_printed": page.rows.len(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({
+                "error_display": book.print_cell_text(0, 5, 1, preview.settings.cell_errors),
+                "page_count": count,
+                "pages": pages,
+                "scale": preview.scale,
+            })
+        );
+        Ok(())
+    };
+    if let Some(path) = path {
+        let (opened, _) = book::open(Path::new(path))?;
+        return report(&opened);
+    }
+
+    let mut book = book::blank();
+    book.set_user_input(0, 1, 1, "Relatório".into())?;
+    book.set_user_input(0, 5, 1, "=1/0".into())?;
+    book.set_user_input(0, 8, 4, "Última página".into())?;
+    book.evaluate();
+    book.edit_print_configuration(
+        0,
+        PageSettings {
+            paper: PagePaper::Standard(9),
+            first_page_number: Some(3),
+            cell_errors: PrintCellErrors::Dash,
+            ..PageSettings::default()
+        },
+        None,
+    )?;
+    book.edit_print_area(0, Some(GridRange::between((1, 1), (8, 4))))?;
+    book.edit_print_titles(0, "$1:$2", "$A:$A")?;
+    book.edit_rows_hidden(0, 4, 4, true)?;
+    book.edit_columns_hidden(0, 3, 3, true)?;
+    book.edit_page_breaks(
+        0,
+        GridRange::between((6, 1), (6, 1)),
+        PageBreakAction::Insert,
+    )?;
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = dir.path().join("previa.xlsx");
+    book::save(&book, &path)?;
+    let (opened, limitations) = book::open(&path)?;
+    if !limitations.is_empty() {
+        return Err("A pasta de teste abriu com limitações inesperadas.".into());
+    }
+    report(&opened)
+}
+
 fn replay_print_header_footer() -> book::Result<()> {
     let mut book = book::blank();
     let mut header_footer = book.print_header_footer(0)?;
@@ -2902,6 +2970,9 @@ fn replay_subtotal_page_breaks() -> book::Result<()> {
 
 fn run() -> book::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "print-preview") {
+        return replay_print_preview(args.get(1));
+    }
     if args.first().is_some_and(|arg| arg == "page-breaks") {
         return replay_page_breaks();
     }

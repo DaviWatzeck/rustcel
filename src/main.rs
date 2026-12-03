@@ -20,6 +20,7 @@ mod header_footer_ui;
 mod names_ui;
 mod page_break_ui;
 mod page_setup_ui;
+mod print_preview_ui;
 mod print_titles_ui;
 #[cfg(all(test, windows))]
 mod responsiveness_bench;
@@ -801,6 +802,7 @@ struct App {
     subtotal_dialog: Option<subtotal_ui::Dialog>,
     print_titles: Option<print_titles_ui::Dialog>,
     page_setup: Option<page_setup_ui::Dialog>,
+    print_preview: Option<print_preview_ui::Dialog>,
     tab_dialog: Option<TabDialog>,
     tab_drag: Option<u32>,
     tab_divider_drag: Option<(f32, f32)>,
@@ -975,6 +977,7 @@ impl App {
             subtotal_dialog: None,
             print_titles: None,
             page_setup: None,
+            print_preview: None,
             tab_dialog: None,
             tab_drag: None,
             tab_divider_drag: None,
@@ -2229,6 +2232,7 @@ impl App {
         self.subtotal_dialog = None;
         self.print_titles = None;
         self.page_setup = None;
+        self.print_preview = None;
         self.tab_dialog = None;
         self.tab_drag = None;
         self.tab_divider_drag = None;
@@ -6991,6 +6995,7 @@ impl App {
             && self.subtotal_dialog.is_none()
             && self.print_titles.is_none()
             && self.page_setup.is_none()
+            && self.print_preview.is_none()
             && self.tab_dialog.is_none()
             && self.structure_dialog.is_none()
             && self.pending_transition.is_none()
@@ -7060,6 +7065,11 @@ impl App {
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::O))
             {
                 self.choose_file(ctx);
+            }
+            if self.find_dialog.is_none()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::P))
+            {
+                self.open_print_preview();
             }
             if self.find_dialog.is_none() {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::S)) {
@@ -8636,6 +8646,7 @@ impl App {
             self.show_print_titles(ctx);
         }
         self.show_page_setup(ctx);
+        self.show_print_preview(ctx);
         self.show_structure_dialog(ctx);
         self.show_merge_confirmation(ctx);
 

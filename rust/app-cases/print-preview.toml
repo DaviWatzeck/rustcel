@@ -1,0 +1,4 @@
+bin.name = "rustcel-case"
+args = ["print-preview"]
+status.code = 0
+fs.sandbox = true
