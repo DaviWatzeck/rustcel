@@ -165,6 +165,12 @@ Selecione as células e abra **Página Inicial → Alinhamento → Orientação 
 
 **Ctrl+Z** desfaz a alteração. A orientação acompanha o formato da célula no XLSX, na prévia de impressão e no PDF.
 
+## AutoAjuste da altura da linha
+
+Selecione as linhas ou as células e abra **Página Inicial → Formatar → AutoAjuste da Altura da Linha**. O comando também está no menu do cabeçalho da linha e pode ser acionado com um duplo clique no limite inferior do cabeçalho.
+
+O RUSTCEL calcula a altura de cada linha visível usando a fonte, a largura da coluna, as quebras e a orientação do texto. Linhas e colunas ocultas ficam fora da medição. Em áreas mescladas, use **Altura da linha…** para ajustar o título manualmente. O XLSX guarda as alturas e **Ctrl+Z** desfaz o ajuste em lote.
+
 ## Formatação condicional
 
 Em **Página Inicial → Formatação Condicional → Valores Duplicados…**, escolha realçar valores duplicados ou exclusivos e selecione a cor. Em **Nova Regra por Fórmula…**, digite uma fórmula começando com `=`. Use referências relativas quando a comparação deve acompanhar cada linha ou coluna. Por exemplo, `=$A2>100` realça a linha correspondente quando o valor da coluna A passa de 100.

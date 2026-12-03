@@ -14,13 +14,16 @@ use unicode_segmentation::UnicodeSegmentation;
 
 mod conditional;
 mod merged;
+mod row_fit;
 pub use conditional::draw_icon;
 pub use merged::VisibleMerges;
+pub use row_fit::autofit_rows;
 
 const BOLD_FAMILY: &str = "spreadsheet-bold";
 const FALLBACK_SANS: &str = "spreadsheet-sans";
 const CELL_TEXT_INSET: f32 = 5.;
 pub const FILTER_ARROW_SPACE: f32 = 19.;
+pub const DEFAULT_ROW_PIXELS: f32 = 22.;
 pub const WORKSHEET_FONTS: [&str; 3] = ["Segoe UI", "Calibri", "Consolas"];
 
 fn worksheet_font_family(name: &str, bold: bool) -> FontFamily {

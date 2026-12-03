@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::{Book, Result, RowVisibilityEdit, set_hidden_rows};
 use crate::formula_rows::{LAST_COLUMN, LAST_ROW};
 use ironcalc::base::{
@@ -308,6 +310,46 @@ impl Book {
                 Ok(DimensionEdit::Column { sheet, other })
             }
         }
+    }
+
+    pub(crate) fn apply_fitted_row_heights(
+        &mut self,
+        sheet: u32,
+        mut heights: BTreeMap<i32, f32>,
+    ) -> Result<Option<(DimensionEdit, usize)>> {
+        let worksheet = self.workbook.worksheet_mut(sheet)?;
+        if heights.is_empty() {
+            return Ok(None);
+        }
+        let to_points = |pixels| f64::from(Dimension::Row(1).clamp_pixels(pixels)) * 0.75;
+        let mut updated = Vec::with_capacity(worksheet.rows.len());
+        let mut changed = 0;
+        for mut row in worksheet.rows.iter().cloned() {
+            if let Some(pixels) = heights.remove(&row.r)
+                && !row.hidden
+            {
+                let points = to_points(pixels);
+                if !row.custom_height || (row.height - points).abs() > 0.01 {
+                    row.height = points;
+                    row.custom_height = true;
+                    changed += 1;
+                }
+            }
+            updated.push(row);
+        }
+        changed += heights.len();
+        updated.extend(heights.into_iter().map(|(r, pixels)| Row {
+            r,
+            height: to_points(pixels),
+            custom_format: false,
+            custom_height: true,
+            s: 0,
+            hidden: false,
+        }));
+        Ok((changed > 0).then(|| {
+            let other = std::mem::replace(&mut worksheet.rows, updated);
+            (DimensionEdit::Rows { sheet, other }, changed)
+        }))
     }
 
     pub fn resize_dimension(

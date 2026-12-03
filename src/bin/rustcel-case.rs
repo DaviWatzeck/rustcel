@@ -2739,6 +2739,67 @@ fn replay_print_output_options() -> book::Result<()> {
     Ok(())
 }
 
+fn replay_row_autofit() -> book::Result<()> {
+    use book::{Dimension, TextOrientation};
+    use eframe::egui;
+    let mut model = book::blank();
+    model.set_user_input(0, 1, 1, "Cabeçalho vertical".into())?;
+    model.set_user_input(0, 3, 1, "Oculto".into())?;
+    model.set_user_input(0, 4, 1, "Fora da seleção".into())?;
+    model.format_grid(
+        0,
+        GridRange::between((1, 1), (1, 1)),
+        &FormatPatch {
+            orientation: Some(TextOrientation::Degrees(90)),
+            ..Default::default()
+        },
+    )?;
+    for row in 2..=4 {
+        model.resize_dimension(0, Dimension::Row(row), 85.)?;
+    }
+    model.workbook.worksheet_mut(0)?.set_row_hidden(3, true)?;
+    let row_height = |model: &book::Book, number| {
+        model.workbook.worksheets[0]
+            .rows
+            .iter()
+            .find(|row| row.r == number)
+            .map(|row| row.height)
+    };
+
+    let context = egui::Context::default();
+    rustcel::grid_style::configure_fonts(&context);
+    let mut fonts = None;
+    let _ = context.run(egui::RawInput::default(), |context| {
+        fonts = Some(context.fonts(|current| current.definitions().clone()));
+    });
+    let (mut edit, changed) =
+        rustcel::grid_style::autofit_rows(&mut model, 0, 1..=3, None, fonts.unwrap())?
+            .ok_or("Nenhuma linha ajustada.")?;
+    let fitted = [1, 2, 3, 4].map(|row| row_height(&model, row));
+    let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = temporary.path().join("autoajuste.xlsx");
+    book::save(&model, &path)?;
+    let (reopened, limitations) = book::open(&path)?;
+    let persisted = [1, 2, 3, 4].map(|row| row_height(&reopened, row)) == fitted;
+    edit.swap(&mut model)?;
+    let undone = row_height(&model, 1).is_none() && row_height(&model, 2) == Some(63.75);
+    edit.swap(&mut model)?;
+    println!(
+        "{}",
+        json!({
+            "adjusted": changed,
+            "hidden_preserved": fitted[2] == Some(63.75) && reopened.workbook.worksheet(0)?.is_row_hidden(3)?,
+            "limitations": limitations,
+            "outside_preserved": fitted[3] == Some(63.75),
+            "persisted": persisted,
+            "reset_blank": fitted[1] == Some(16.5),
+            "rotated_grew": fitted[0].is_some_and(|height| height > 42.),
+            "undo_redo": undone && [1, 2, 3, 4].map(|row| row_height(&model, row)) == fitted,
+        })
+    );
+    Ok(())
+}
+
 fn replay_text_orientation(pdf: Option<&String>) -> book::Result<()> {
     use book::{
         Dimension,
@@ -3434,6 +3495,9 @@ fn run() -> book::Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "print-preview") {
         return replay_print_preview(args.get(1));
+    }
+    if args.first().is_some_and(|arg| arg == "row-autofit") {
+        return replay_row_autofit();
     }
     if args.first().is_some_and(|arg| arg == "text-orientation") {
         return replay_text_orientation(args.get(1));

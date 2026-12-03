@@ -1,0 +1,4 @@
+bin.name = "rustcel-case"
+args = ["row-autofit"]
+status.code = 0
+fs.sandbox = true

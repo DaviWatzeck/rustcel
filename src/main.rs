@@ -104,7 +104,7 @@ const ACCENT: Color32 = Color32::from_rgb(24, 103, 65);
 const ACCENT_BG: Color32 = Color32::from_rgb(229, 239, 232);
 const LINE: Color32 = Color32::from_gray(219);
 const PAPER: Color32 = Color32::from_gray(244);
-const ROW: f32 = 22.;
+const ROW: f32 = grid_style::DEFAULT_ROW_PIXELS;
 const COL: f32 = 124.;
 const ROW_HEADER_WIDTH: f32 = 40.;
 const COLUMN_HEADER_HEIGHT: f32 = 22.;
@@ -176,6 +176,7 @@ enum Finished {
     ),
     Merged(Book, book::Result<MergeOutcome>, GridRange, MergeAction),
     ColumnFitted(Book, i32, book::Result<Option<f32>>),
+    RowsFitted(Book, book::Result<Option<(DimensionEdit, usize)>>),
     ColumnWidthsPasted(Book, book::Result<Option<DimensionEdit>>),
     RowVisibility(Book, book::Result<Option<RowVisibilityEdit>>, i32, bool),
     OutlineChanged(Book, book::Result<Option<book::OutlineEdit>>),
@@ -730,6 +731,7 @@ enum HeaderCommand {
     Edit(StructureAxis, i32, i32, StructureAction),
     Dimension(Dimension, i32),
     FitColumn(i32),
+    FitRows(i32),
     Visibility(StructureAxis, i32, i32, bool),
 }
 
@@ -2013,6 +2015,23 @@ impl App {
                     Err(error) => self.status = error,
                 }
             }
+            Finished::RowsFitted(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(Some((edit, count))) => {
+                        self.refresh_row_heights();
+                        self.keep_scroll_position();
+                        self.history.record(Some(SheetEdit::Dimension(edit)));
+                        self.status = if count == 1 {
+                            "Altura de 1 linha ajustada ao conteúdo.".into()
+                        } else {
+                            format!("Altura de {count} linhas ajustada ao conteúdo.")
+                        };
+                    }
+                    Ok(None) => self.status = "As alturas já estão ajustadas ao conteúdo.".into(),
+                    Err(error) => self.status = error,
+                }
+            }
             Finished::ColumnFitted(model, column, result) => {
                 let before = model
                     .get_column_width(self.sheet, column)
@@ -2937,6 +2956,38 @@ impl App {
             }
             Err(error) => self.status = error,
         }
+    }
+
+    fn fit_row_selection(&mut self, ctx: &egui::Context, header: Option<i32>) {
+        if self.cell_editor.is_some() || !self.limitations.is_empty() {
+            return;
+        }
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        let selection = self.selection_areas.clone();
+        let range = selection
+            .as_ref()
+            .map_or_else(|| self.selection(), |areas| areas.bounds());
+        let in_selection = header.is_none_or(|row| {
+            selection.as_ref().map_or_else(
+                || (range.top..=range.bottom).contains(&row),
+                |areas| areas.has_row(row),
+            )
+        });
+        let (rows, areas) = if in_selection {
+            (range.top..=range.bottom, selection)
+        } else {
+            let row = header.expect("a header outside the selection");
+            (row..=row, None)
+        };
+        let sheet = self.sheet;
+        let definitions = ctx.fonts(|fonts| fonts.definitions().clone());
+        self.start(ctx.clone(), "Ajustando altura ao conteúdo…", move || {
+            let result =
+                grid_style::autofit_rows(&mut model, sheet, rows, areas.as_deref(), definitions);
+            Finished::RowsFitted(model, result)
+        });
     }
 
     fn fit_column(&mut self, ctx: &egui::Context, column: i32) {
@@ -7816,6 +7867,7 @@ impl App {
                 let mut editor_bounds = None;
                 let mut header_resize = None;
                 let mut fit_column = None;
+                let mut fit_row = None;
                 let outside_ribbon = |position: &egui::Pos2| {
                     ribbon_overlay.is_none_or(|overlay| !overlay.contains(*position))
                 };
@@ -8076,17 +8128,22 @@ impl App {
                                     zoom,
                                 );
                                 if editable && !editing {
-                                    header_resize = workspace_ui::HeaderResize::interact(
+                                    let (drag, fit) = workspace_ui::HeaderResize::interact(
                                         ui,
                                         row_header.rect,
                                         Dimension::Row(row),
                                         zoom,
                                         mouse_press,
-                                    )
-                                    .0
-                                    .or(header_resize);
+                                    );
+                                    header_resize = drag.or(header_resize);
+                                    if fit {
+                                        fit_row = Some(row);
+                                    }
                                 }
-                                if row_header.clicked() {
+                                if row_header.clicked()
+                                    && self.header_resize.is_none()
+                                    && header_resize.is_none()
+                                {
                                     clicked = Some((row, self.active.1, false));
                                 }
                                 if editable && !editing {
@@ -8675,6 +8732,8 @@ impl App {
                     }
                 } else if let Some((dimension, pixels)) = resize {
                     self.resize_dimension(dimension, pixels);
+                } else if let Some(row) = fit_row {
+                    self.fit_row_selection(ctx, Some(row));
                 } else if let Some(column) = fit_column {
                     self.fit_column(ctx, column);
                 } else if let Some(anchor) = check_error_from_menu {
@@ -8700,6 +8759,7 @@ impl App {
                             self.open_dimension_dialog(dimension, last);
                         }
                         HeaderCommand::FitColumn(col) => self.fit_column(ctx, col),
+                        HeaderCommand::FitRows(row) => self.fit_row_selection(ctx, Some(row)),
                         HeaderCommand::Visibility(StructureAxis::Columns, first, last, hidden) => {
                             self.edit_column_visibility(first, last, hidden);
                         }
@@ -9038,6 +9098,94 @@ mod tests {
             },
             |ctx| app.update_view(ctx),
         )
+    }
+
+    #[test]
+    fn row_autofit_works_from_ribbon_header_menu_and_double_click() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut sheet = book::blank();
+        sheet.set_user_input(0, 1, 1, "Grande".into()).unwrap();
+        sheet
+            .set_user_input(0, 2, 1, "Título girado".into())
+            .unwrap();
+        sheet
+            .format_grid(
+                0,
+                GridRange::between((1, 1), (1, 1)),
+                &book::FormatPatch {
+                    font_size: Some(32),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        sheet
+            .format_grid(
+                0,
+                GridRange::between((2, 1), (2, 1)),
+                &book::FormatPatch {
+                    orientation: Some(book::TextOrientation::Degrees(90)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        app.load(sheet, "Autoajuste".into());
+        app.go_to("A1:A2").unwrap();
+        let selection = app.selection();
+        let heights = |app: &App| [0, 1].map(|row| app.row_heights.height(row, ROW));
+        let paint = |app: &mut App| {
+            frame(app, &ctx, vec![]);
+            frame(app, &ctx, vec![])
+        };
+        let confirm = |app: &mut App| {
+            let output = paint(app);
+            let item = visible_label(&output, "AutoAjuste da Altura da Linha").unwrap();
+            click_position(app, &ctx, item, egui::PointerButton::Primary);
+            finish_job(app, &ctx);
+        };
+        let output = paint(&mut app);
+        let format = visible_label(&output, "Formatar").unwrap();
+        click_position(&mut app, &ctx, format, egui::PointerButton::Primary);
+        confirm(&mut app);
+        let fitted = heights(&app);
+        assert!(fitted[0] >= 40. && fitted[1] > fitted[0], "{fitted:?}");
+        assert_eq!(app.history.undo.len(), 1);
+        assert_eq!(app.selection(), selection);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(heights(&app), [ROW, ROW]);
+
+        let output = paint(&mut app);
+        let center = visible_label(&output, "1").unwrap();
+        click_position(&mut app, &ctx, center, egui::PointerButton::Secondary);
+        confirm(&mut app);
+        assert_eq!(heights(&app), fitted);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+
+        // The ribbon and context-menu clicks happened in simulated time.
+        // Start an independent mouse gesture after their multi-click window.
+        let next_time = ctx.input(|input| input.time) + 1.;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1120., 720.),
+                )),
+                time: Some(next_time),
+                ..Default::default()
+            },
+            |ctx| app.update_view(ctx),
+        );
+        let output = paint(&mut app);
+        let edge = visible_label(&output, "1").unwrap() + Vec2::new(0., ROW / 2. - 2.);
+        click_position(&mut app, &ctx, edge, egui::PointerButton::Primary);
+        click_position(&mut app, &ctx, edge, egui::PointerButton::Primary);
+        if app.task.is_some() {
+            finish_job(&mut app, &ctx);
+        }
+        assert_eq!(heights(&app), fitted, "duplo clique em {edge:?}");
+        assert_eq!(app.selection(), selection);
     }
 
     #[test]

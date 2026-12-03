@@ -660,6 +660,13 @@ pub(super) fn header_menu(
                     return Some(command);
                 }
             }
+            if let Dimension::Row(row) = dimension
+                && inline_action(ui, true, Icon::Rows, "AutoAjuste da Altura da Linha", false)
+                    .clicked()
+            {
+                ui.close();
+                return Some(HeaderCommand::FitRows(row));
+            }
             if let Dimension::Column(column) = dimension
                 && first == last
                 && inline_action(
@@ -2125,32 +2132,31 @@ impl HeaderResize {
         if !ui.is_rect_visible(grip) {
             return (None, false);
         }
-        let fits_content = matches!(dimension, Dimension::Column(_));
         let response = ui.interact(
             grip,
             ui.id().with(("resize_grid_header", dimension)),
-            if fits_content {
-                egui::Sense::click_and_drag()
-            } else {
-                egui::Sense::drag()
-            },
+            egui::Sense::click_and_drag(),
         );
         if response.hovered() || response.dragged() {
             ui.ctx().set_cursor_icon(cursor);
         }
-        let fit = fits_content && response.double_clicked_by(egui::PointerButton::Primary);
-        if fits_content {
-            response.on_hover_text(
-                "Arraste para ajustar a largura. Clique duas vezes para caber o conteúdo.",
-            );
-        }
+        let inside_grip = |position| {
+            grip.contains(position)
+                && ui.clip_rect().contains(position)
+                && ui.ctx().layer_id_at(position) == Some(ui.layer_id())
+        };
+        let fit = response.double_clicked_by(egui::PointerButton::Primary);
+        response.on_hover_text(match dimension {
+            Dimension::Row(_) => {
+                "Arraste para ajustar a altura. Clique duas vezes para ajustar ao conteúdo."
+            }
+            Dimension::Column(_) => {
+                "Arraste para ajustar a largura. Clique duas vezes para ajustar ao conteúdo."
+            }
+        });
         // The press and release can reach the same frame on a fast drag.
         let start = press
-            .filter(|&position| {
-                grip.contains(position)
-                    && ui.clip_rect().contains(position)
-                    && ui.ctx().layer_id_at(position) == Some(ui.layer_id())
-            })
+            .filter(|&position| inside_grip(position))
             .map(|origin| Self {
                 dimension,
                 start_pointer: match dimension {
@@ -3175,6 +3181,10 @@ impl App {
                 ui.separator();
                 if ui.button("Altura da linha…").clicked() {
                     self.open_dimension_dialog(Dimension::Row(range.top), range.bottom);
+                    ui.close();
+                }
+                if ui.button("AutoAjuste da Altura da Linha").clicked() {
+                    self.fit_row_selection(ctx, None);
                     ui.close();
                 }
                 if ui.button("Largura da coluna…").clicked() {
