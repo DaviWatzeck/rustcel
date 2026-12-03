@@ -29,7 +29,9 @@ impl<'a> Model<'a> {
         mode: &SubTotalMode,
     ) -> Result<Option<Arc<Vec<bool>>>, String> {
         let worksheet = self.workbook.worksheet(left.sheet)?;
-        if worksheet.rows.is_empty() {
+        if worksheet.rows.is_empty()
+            && (*mode == SubTotalMode::Full || worksheet.outline.rows.hidden_spans().is_empty())
+        {
             return Ok(None);
         }
         let filtered_spans: Vec<_> = if *mode == SubTotalMode::Full {
@@ -76,6 +78,9 @@ impl<'a> Model<'a> {
             {
                 hidden[(row.r - left.row) as usize] = true;
             }
+        }
+        if *mode == SubTotalMode::SkipHidden {
+            worksheet.outline.rows.mark_hidden(left.row, &mut hidden);
         }
         let hidden = Arc::new(hidden);
         if reusable && self.evaluation.subtotal_visibility.len() < MAX_CACHED_RANGES {

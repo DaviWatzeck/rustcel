@@ -9,7 +9,8 @@ use ironcalc::base::{
 };
 use rustcel::book::{
     CellBorders, DecimalPlaces, Dimension, FormatPatch, GridRange, MAX_ZOOM, MIN_ZOOM, MergeAction,
-    NumberFormat, NumberPreset,
+    NumberFormat, NumberPreset, OutlineAction, OutlineAxis, PageBreakAction, SpecialSelection,
+    TextOrientation,
 };
 
 const BRAND: Color32 = Color32::from_rgb(26, 87, 61);
@@ -28,6 +29,131 @@ const COMPACT_RIBBON_HEIGHT: f32 = 79.;
 pub(super) const TABLE_HEADER: Color32 = Color32::from_rgb(225, 238, 229);
 pub(super) const TABLE_STRIPE: Color32 = Color32::from_rgb(245, 249, 245);
 pub(super) const CUSTOM_WINDOW_CHROME: bool = cfg!(windows);
+
+use ironcalc::base::outline::{AxisOutline, OutlineGroup, WorksheetOutline};
+
+pub(super) struct OutlineGutter<'a> {
+    axis: OutlineAxis,
+    list: &'a AxisOutline,
+    after: bool,
+    depth: u8,
+}
+
+impl<'a> OutlineGutter<'a> {
+    const SLOT: f32 = 17.;
+
+    pub(super) fn new(outline: &'a WorksheetOutline, axis: OutlineAxis, headings: bool) -> Self {
+        let list = axis.list(outline);
+        Self {
+            axis,
+            list,
+            after: axis.summary_after(outline),
+            depth: if headings && outline.show_symbols {
+                list.max_depth()
+            } else {
+                0
+            },
+        }
+    }
+
+    pub(super) fn size(&self) -> f32 {
+        Self::SLOT * f32::from(self.depth)
+    }
+
+    pub(super) fn show(
+        &self,
+        ui: &mut egui::Ui,
+        index: i32,
+        length: f32,
+        enabled: bool,
+    ) -> Option<OutlineGroup> {
+        let rows = self.axis == OutlineAxis::Rows;
+        let size = if rows {
+            Vec2::new(self.size(), length)
+        } else {
+            Vec2::new(length, self.size())
+        };
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        ui.painter().rect_filled(rect, 0., HEADER);
+        let mut click = None;
+        for depth in 1..=self.depth {
+            let lane = (f32::from(depth) - 0.5) * Self::SLOT;
+            let group = self.list.group_near(index, depth, self.after);
+            let center = if rows {
+                egui::pos2(rect.left() + lane, rect.center().y)
+            } else {
+                egui::pos2(rect.center().x, rect.top() + lane)
+            };
+            let Some(group) = group else { continue };
+            if group.summary(self.after) == index {
+                let button_size = length.min(13.);
+                if button_size < 7. {
+                    continue;
+                }
+                let button = egui::Rect::from_center_size(center, Vec2::splat(button_size));
+                let id = ui.id().with(("outline", rows, index, depth));
+                let label = if group.collapsed {
+                    "Expandir grupo"
+                } else {
+                    "Recolher grupo"
+                };
+                let response = ui.interact(
+                    button,
+                    id,
+                    if enabled {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                );
+                let fill = if response.hovered() && enabled {
+                    ACCENT_BG
+                } else {
+                    PAPER
+                };
+                let painter = ui.painter();
+                painter.rect(
+                    button,
+                    2.,
+                    fill,
+                    Stroke::new(1.0_f32, MUTED),
+                    egui::StrokeKind::Inside,
+                );
+                let half = button_size * 0.24;
+                painter.hline(
+                    center.x - half..=center.x + half,
+                    center.y,
+                    Stroke::new(1.0_f32, ACCENT),
+                );
+                if group.collapsed {
+                    painter.vline(
+                        center.x,
+                        center.y - half..=center.y + half,
+                        Stroke::new(1.0_f32, ACCENT),
+                    );
+                }
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
+                });
+                if response
+                    .on_hover_text(format!("{label} · nível {}", depth + 1))
+                    .clicked()
+                    && enabled
+                {
+                    click = Some(group);
+                }
+            } else {
+                let stroke = Stroke::new(1.0_f32, MUTED);
+                if rows {
+                    ui.painter().vline(center.x, rect.y_range(), stroke);
+                } else {
+                    ui.painter().hline(rect.x_range(), center.y, stroke);
+                }
+            }
+        }
+        click
+    }
+}
 
 fn tab_color_menu(
     ui: &mut egui::Ui,
@@ -120,6 +246,7 @@ pub(super) fn show_workbook_saving(
     use rustcel::book::SaveProgress;
     let (stage, count, fraction) = match progress {
         SaveProgress::Preparing => ("Preparando a gravação", String::new(), 0.),
+        SaveProgress::Recalculating => ("Recalculando fórmulas", String::new(), 0.),
         SaveProgress::Writing { completed, total } => {
             let stage = if completed < total {
                 "Processando as abas"
@@ -282,6 +409,7 @@ pub(super) enum Icon {
     AlignLeft,
     AlignCenter,
     AlignRight,
+    TextOrientation,
     Merge,
     Zoom100,
     ZoomSelection,
@@ -289,10 +417,14 @@ pub(super) enum Icon {
     Clipboard,
     Copy,
     Grid,
+    PageBreakView,
     Sort,
     Delete,
     Function,
     Formula,
+    TraceIn,
+    TraceOut,
+    TraceRemove,
     Names,
     Filter,
     Filtered,
@@ -309,6 +441,9 @@ pub(super) enum Icon {
     Conditional,
     Validation,
     TextColumns,
+    Consolidate,
+    WhatIf,
+    RemoveDuplicates,
     DecimalsMore,
     DecimalsLess,
     FontMore,
@@ -525,6 +660,13 @@ pub(super) fn header_menu(
                     return Some(command);
                 }
             }
+            if let Dimension::Row(row) = dimension
+                && inline_action(ui, true, Icon::Rows, "AutoAjuste da Altura da Linha", false)
+                    .clicked()
+            {
+                ui.close();
+                return Some(HeaderCommand::FitRows(row));
+            }
             if let Dimension::Column(column) = dimension
                 && first == last
                 && inline_action(
@@ -646,6 +788,17 @@ fn ribbon_action_row(
     } else {
         21.
     };
+    ribbon_action_row_at_height(ui, enabled, icon, label, dropdown, height)
+}
+
+fn ribbon_action_row_at_height(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    icon: Icon,
+    label: &str,
+    dropdown: bool,
+    height: f32,
+) -> egui::Response {
     let size = Vec2::new(ui.available_width(), height);
     let response = ui.add_enabled(
         enabled,
@@ -658,7 +811,7 @@ fn ribbon_action_row(
     });
     let color = if response.enabled() { INK } else { MUTED };
     let icon_color = match (response.enabled(), icon) {
-        (true, Icon::Delete) => DELETE_INK,
+        (true, Icon::Delete | Icon::RemoveDuplicates) => DELETE_INK,
         (true, Icon::Rows | Icon::Function | Icon::CellStyles | Icon::Conditional) => ACCENT,
         _ => color,
     };
@@ -916,6 +1069,17 @@ fn paint_icon_sized(
                 line(&[(left, y), (left + width, y)]);
             }
         }
+        Icon::TextOrientation => {
+            painter.text(
+                center + Vec2::new(-0.5, -2.5) * scale,
+                egui::Align2::CENTER_CENTER,
+                "ab",
+                egui::FontId::proportional(9. * scale),
+                color,
+            );
+            line(&[(-5., 6.), (6., 0.), (2., 0.)]);
+            line(&[(6., 0.), (5., 4.)]);
+        }
         Icon::Merge => {
             line(&[(-7., -5.), (7., -5.), (7., 5.), (-7., 5.), (-7., -5.)]);
             line(&[(-5., 0.), (-1., 0.), (-3., -2.)]);
@@ -949,6 +1113,13 @@ fn paint_icon_sized(
             line(&[(-6., -5.), (6., -5.), (6., 5.), (-6., 5.), (-6., -5.)]);
             line(&[(-6., -1.), (6., -1.)]);
             line(&[(0., -1.), (0., 5.)]);
+        }
+        Icon::PageBreakView => {
+            line(&[(-6., -6.), (6., -6.), (6., 6.), (-6., 6.), (-6., -6.)]);
+            line(&[(-6., -2.), (6., -2.)]);
+            line(&[(-3.6, 2.), (-1.8, 2.)]);
+            line(&[(-0.9, 2.), (0.9, 2.)]);
+            line(&[(1.8, 2.), (3.6, 2.)]);
         }
         Icon::Sort => {
             for (label, y) in [("A", -3.4), ("Z", 4.0)] {
@@ -1009,6 +1180,35 @@ fn paint_icon_sized(
                 line(&[(-6., -6.), (6., 6.)]);
             }
         }
+        Icon::TraceIn | Icon::TraceOut => {
+            let direction = if matches!(icon, Icon::TraceIn) {
+                1.
+            } else {
+                -1.
+            };
+            line(&[
+                (2. * direction, -5.),
+                (6. * direction, -5.),
+                (6. * direction, 5.),
+                (2. * direction, 5.),
+                (2. * direction, 3.),
+            ]);
+            line(&[
+                (-6. * direction, 2.),
+                (-4. * direction, -1.),
+                (4. * direction, -1.),
+            ]);
+            line(&[
+                (1. * direction, -4.),
+                (4. * direction, -1.),
+                (1. * direction, 2.),
+            ]);
+        }
+        Icon::TraceRemove => {
+            line(&[(-6., 3.), (-2., -2.), (6., -2.), (3., -5.)]);
+            line(&[(3., 0.), (7., 5.)]);
+            line(&[(7., 0.), (3., 5.)]);
+        }
         Icon::GoTo => line(&[(-6., -1.), (6., -5.), (2., 6.), (0., 1.), (-6., -1.)]),
         Icon::Rows | Icon::Columns | Icon::Totals => {
             line(&[(-6., -6.), (6., -6.), (6., 6.), (-6., 6.), (-6., -6.)]);
@@ -1065,6 +1265,26 @@ fn paint_icon_sized(
             line(&[(2., -6.), (2., 6.), (6., 6.), (6., -6.), (2., -6.)]);
             line(&[(-6., -1.), (-2., -1.)]);
             line(&[(2., 1.), (6., 1.)]);
+        }
+        Icon::Consolidate => {
+            line(&[(-6., -6.), (0., -6.), (0., -2.), (-6., -2.), (-6., -6.)]);
+            line(&[(-6., 2.), (0., 2.), (0., 6.), (-6., 6.), (-6., 2.)]);
+            line(&[(2., 0.), (6., 0.)]);
+            line(&[(4., -2.), (6., 0.), (4., 2.)]);
+        }
+        Icon::WhatIf => {
+            line(&[(-5., 6.), (-5., 1.), (0., 1.), (0., -5.), (5., -5.)]);
+            line(&[(0., 1.), (5., 1.)]);
+            line(&[(3., -7.), (5., -5.), (3., -3.)]);
+            line(&[(3., -1.), (5., 1.), (3., 3.)]);
+        }
+        Icon::RemoveDuplicates => {
+            line(&[(-6., 5.), (-6., -6.), (-2., -6.), (-2., 5.), (-6., 5.)]);
+            line(&[(-6., -2.), (-2., -2.)]);
+            line(&[(1., 1.), (1., -6.), (5., -6.), (5., 0.)]);
+            line(&[(1., -2.), (5., -2.)]);
+            line(&[(1.5, 1.5), (6., 6.)]);
+            line(&[(6., 1.5), (1.5, 6.)]);
         }
         Icon::DecimalsMore | Icon::DecimalsLess => {
             let direction = if matches!(icon, Icon::DecimalsLess) {
@@ -1767,6 +1987,44 @@ impl ZoomDialog {
     }
 }
 
+pub(super) fn status_sheet_view(ui: &mut egui::Ui, preview: bool, enabled: bool) -> Option<bool> {
+    fn button(ui: &mut egui::Ui, icon: Icon, text: &str, selected: bool, enabled: bool) -> bool {
+        let response = ui.add_enabled(
+            enabled,
+            egui::Button::new("")
+                .selected(selected)
+                .min_size(Vec2::new(25., 18.)),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, text)
+        });
+        paint_icon(
+            ui.painter(),
+            response.rect.center(),
+            icon,
+            if selected { ACCENT } else { MUTED },
+        );
+        let response = response.on_hover_text(text);
+        response.clicked() && !selected
+    }
+
+    let normal = button(ui, Icon::Grid, "Normal", !preview, enabled);
+    let breaks = button(
+        ui,
+        Icon::PageBreakView,
+        "Visualização da Quebra de Página",
+        preview,
+        enabled,
+    );
+    if normal {
+        Some(false)
+    } else if breaks {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 pub(super) fn status_zoom_controls(
     ui: &mut egui::Ui,
     zoom: u16,
@@ -1874,32 +2132,31 @@ impl HeaderResize {
         if !ui.is_rect_visible(grip) {
             return (None, false);
         }
-        let fits_content = matches!(dimension, Dimension::Column(_));
         let response = ui.interact(
             grip,
             ui.id().with(("resize_grid_header", dimension)),
-            if fits_content {
-                egui::Sense::click_and_drag()
-            } else {
-                egui::Sense::drag()
-            },
+            egui::Sense::click_and_drag(),
         );
         if response.hovered() || response.dragged() {
             ui.ctx().set_cursor_icon(cursor);
         }
-        let fit = fits_content && response.double_clicked_by(egui::PointerButton::Primary);
-        if fits_content {
-            response.on_hover_text(
-                "Arraste para ajustar a largura. Clique duas vezes para caber o conteúdo.",
-            );
-        }
+        let inside_grip = |position| {
+            grip.contains(position)
+                && ui.clip_rect().contains(position)
+                && ui.ctx().layer_id_at(position) == Some(ui.layer_id())
+        };
+        let fit = response.double_clicked_by(egui::PointerButton::Primary);
+        response.on_hover_text(match dimension {
+            Dimension::Row(_) => {
+                "Arraste para ajustar a altura. Clique duas vezes para ajustar ao conteúdo."
+            }
+            Dimension::Column(_) => {
+                "Arraste para ajustar a largura. Clique duas vezes para ajustar ao conteúdo."
+            }
+        });
         // The press and release can reach the same frame on a fast drag.
         let start = press
-            .filter(|&position| {
-                grip.contains(position)
-                    && ui.clip_rect().contains(position)
-                    && ui.ctx().layer_id_at(position) == Some(ui.layer_id())
-            })
+            .filter(|&position| inside_grip(position))
             .map(|origin| Self {
                 dimension,
                 start_pointer: match dimension {
@@ -2281,7 +2538,10 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.;
                     ui.spacing_mut().button_padding.x = 10.;
-                    let file = ui.add_enabled(enabled, tab_button(ui, "Arquivo", false));
+                    let file = ui.add_enabled(
+                        enabled || self.can_recover_view(),
+                        tab_button(ui, "Arquivo", false),
+                    );
                     egui::Popup::menu(&file)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| self.show_file_actions(ui, ctx, editable));
@@ -2502,6 +2762,31 @@ impl App {
                 self.show_recent_files(ui, ctx);
             }
             if matches!(icon, Icon::Undo) {
+                if inline_action(
+                    ui,
+                    self.task.is_none() && self.model.is_some(),
+                    Icon::SaveAs,
+                    "Exportar texto/CSV…",
+                    false,
+                )
+                .clicked()
+                {
+                    self.open_text_export();
+                    ui.close();
+                }
+                if inline_action(
+                    ui,
+                    self.task.is_none() && self.model.is_some(),
+                    Icon::Print,
+                    "Visualizar impressão",
+                    false,
+                )
+                .on_hover_text("Ctrl+P")
+                .clicked()
+                {
+                    self.open_print_preview();
+                    ui.close();
+                }
                 ui.separator();
             }
             if inline_action(ui, enabled, icon, label, false).clicked() {
@@ -2599,6 +2884,69 @@ impl App {
                                 ui.close();
                             }
                         }
+                        ui.separator();
+                        if ui.button("Transpor").clicked() {
+                            self.paste_copied_cells_with(
+                                ctx,
+                                super::PasteChoice::All,
+                                crate::book::PasteOptions {
+                                    transpose: true,
+                                    ..Default::default()
+                                },
+                                None,
+                            );
+                            ui.close();
+                        }
+                        if ui.button("Colar fórmulas").clicked() {
+                            self.paste_copied_cells(ctx, super::PasteChoice::Formulas);
+                            ui.close();
+                        }
+                        if ui.button("Colar valores").clicked() {
+                            self.paste_copied_cells(ctx, super::PasteChoice::Values);
+                            ui.close();
+                        }
+                        if ui.button("Colar fórmulas e formatos de número").clicked() {
+                            self.paste_copied_cells(
+                                ctx,
+                                super::PasteChoice::FormulasAndNumberFormats,
+                            );
+                            ui.close();
+                        }
+                        if ui.button("Colar valores e formatos de número").clicked() {
+                            self.paste_copied_cells(
+                                ctx,
+                                super::PasteChoice::ValuesAndNumberFormats,
+                            );
+                            ui.close();
+                        }
+                        if ui.button("Colar formatos").clicked() {
+                            self.paste_copied_cells(ctx, super::PasteChoice::Formats);
+                            ui.close();
+                        }
+                        if ui.button("Colar tudo, exceto bordas").clicked() {
+                            self.paste_copied_cells(ctx, super::PasteChoice::AllExceptBorders);
+                            ui.close();
+                        }
+                        if ui.button("Colar validação").clicked() {
+                            self.paste_copied_cells(ctx, super::PasteChoice::Validation);
+                            ui.close();
+                        }
+                        if ui.button("Colar larguras de coluna").clicked() {
+                            self.paste_copied_cells(ctx, super::PasteChoice::ColumnWidths);
+                            ui.close();
+                        }
+                        if ui.button("Colar vínculo").clicked() {
+                            self.paste_copied_cells(ctx, super::PasteChoice::Link);
+                            ui.close();
+                        }
+                        if ui
+                            .button("Colar especial…")
+                            .on_hover_text("Ctrl+Alt+V")
+                            .clicked()
+                        {
+                            self.open_paste_special();
+                            ui.close();
+                        }
                     });
                 });
                 ui.vertical(|ui| {
@@ -2634,15 +2982,8 @@ impl App {
             }
         });
         ribbon_group(ui, "Alinhamento", 128., None, |ui| {
-            self.show_alignment_controls(
-                ui,
-                ctx,
-                editable,
-                style
-                    .as_ref()
-                    .and_then(|style| style.alignment.as_ref())
-                    .map(|alignment| &alignment.horizontal),
-            );
+            let alignment = style.as_ref().and_then(|style| style.alignment.as_ref());
+            self.show_alignment_controls(ui, ctx, editable, alignment);
             self.show_merge_controls(ui, ctx, editable);
         });
         ribbon_group(ui, "Número", 143., None, |ui| {
@@ -2666,13 +3007,19 @@ impl App {
                 Icon::Conditional,
                 conditional,
                 |ui| {
-                    if ui
-                        .add_enabled(editable, egui::Button::new("Realçar por valor…"))
-                        .clicked()
-                    {
-                        self.conditional_dialog =
-                            Some(super::ConditionalDialog::highlight(self.selection()));
-                        ui.close();
+                    for (label, mode) in [
+                        ("Realçar por valor…", super::HighlightMode::Value),
+                        ("Valores Duplicados…", super::HighlightMode::Frequency),
+                        ("Nova Regra por Fórmula…", super::HighlightMode::Formula),
+                    ] {
+                        if ui.add_enabled(editable, egui::Button::new(label)).clicked() {
+                            self.conditional_dialog = Some(super::ConditionalDialog::highlight(
+                                self.selection(),
+                                self.selection_areas.as_deref(),
+                                mode,
+                            ));
+                            ui.close();
+                        }
                     }
                     if ui.button("Gerenciar regras…").clicked() {
                         self.conditional_dialog = Some(super::ConditionalDialog::manage(None));
@@ -2711,6 +3058,11 @@ impl App {
                         ui.close();
                     }
                 }
+                ui.separator();
+                if ui.button("Série…").clicked() {
+                    self.open_series_dialog();
+                    ui.close();
+                }
             });
             ribbon_menu_row(ui, true, Icon::Search, "Localizar", |ui| {
                 if ui
@@ -2728,6 +3080,23 @@ impl App {
                     .clicked()
                 {
                     self.open_find_dialog(true);
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add(egui::Button::new("Ir para…").shortcut_text("Ctrl+G"))
+                    .clicked()
+                {
+                    self.address_draft = None;
+                    self.go_to_dialog = Some(super::go_to::Dialog::new(String::new(), None));
+                    ui.close();
+                }
+                if ui.button("Ir para especial…").clicked() {
+                    self.address_draft = None;
+                    self.go_to_dialog = Some(super::go_to::Dialog::special(
+                        SpecialSelection::CurrentRegion,
+                        None,
+                    ));
                     ui.close();
                 }
             });
@@ -2812,6 +3181,10 @@ impl App {
                 ui.separator();
                 if ui.button("Altura da linha…").clicked() {
                     self.open_dimension_dialog(Dimension::Row(range.top), range.bottom);
+                    ui.close();
+                }
+                if ui.button("AutoAjuste da Altura da Linha").clicked() {
+                    self.fit_row_selection(ctx, None);
                     ui.close();
                 }
                 if ui.button("Largura da coluna…").clicked() {
@@ -2977,15 +3350,19 @@ impl App {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         editable: bool,
-        current: Option<&HorizontalAlignment>,
+        alignment: Option<&ironcalc::base::types::Alignment>,
     ) {
         use HorizontalAlignment::*;
+        let current = alignment.map(|style| &style.horizontal);
+        let current_orientation =
+            TextOrientation::from_xlsx(alignment.map_or(0, |style| style.text_rotation));
         let choices = [
             ("Alinhar à esquerda", Icon::AlignLeft, Left),
             ("Centralizar", Icon::AlignCenter, Center),
             ("Alinhar à direita", Icon::AlignRight, Right),
         ];
         let mut requested = None;
+        let mut orientation = None;
         ui.horizontal(|ui| {
             for (label, icon, alignment) in &choices {
                 let response = icon_button(ui, editable, *icon, label);
@@ -3001,10 +3378,31 @@ impl App {
                     requested = Some(alignment.clone());
                 }
             }
-            let menu = icon_button(ui, editable, Icon::Down, "Opções de alinhamento");
-            egui::Popup::menu(&menu).show(|ui| {
+            let orient = icon_button(ui, editable, Icon::TextOrientation, "Orientação do texto");
+            egui::Popup::menu(&orient).show(|ui| {
+                use TextOrientation::*;
+                for (label, mode) in [
+                    ("Inclinar para cima", Degrees(45)),
+                    ("Inclinar para baixo", Degrees(-45)),
+                    ("Texto vertical", Stacked),
+                    ("Girar texto para cima", Degrees(90)),
+                    ("Girar texto para baixo", Degrees(-90)),
+                    ("Horizontal", Degrees(0)),
+                ] {
+                    if ui
+                        .selectable_label(mode == current_orientation, label)
+                        .clicked()
+                    {
+                        orientation = Some(mode);
+                        ui.close();
+                    }
+                }
+                ui.separator();
                 if ui
-                    .selectable_label(current.is_none() || current == Some(&General), "Geral")
+                    .selectable_label(
+                        current.is_none() || current == Some(&General),
+                        "Alinhamento geral",
+                    )
                     .clicked()
                 {
                     requested = Some(General);
@@ -3019,14 +3417,19 @@ impl App {
                         ui.close();
                     }
                 }
+                if ui.button("Formatar alinhamento…").clicked() {
+                    self.open_format_dialog();
+                    ui.close();
+                }
             });
         });
-        if let Some(alignment) = requested {
+        if requested.is_some() || orientation.is_some() {
             self.format_selection(
                 ctx,
                 self.selection(),
                 FormatPatch {
-                    alignment: Some(alignment),
+                    alignment: requested,
+                    orientation,
                     ..Default::default()
                 },
             );
@@ -3211,11 +3614,19 @@ impl App {
                     self.tab_request(ctx, TabRequest::Add);
                 }
             });
+            ribbon_group(ui, "Texto", 171., Some(150.), |ui| {
+                if ribbon_tile(ui, true, Icon::Print, "Cabeçalho e Rodapé", ACCENT).clicked() {
+                    self.open_page_setup(super::page_setup_ui::Tab::HeaderFooter);
+                }
+            });
         });
     }
 
     fn show_page_commands(&mut self, ui: &mut egui::Ui, editable: bool) {
-        ribbon_group(ui, "Configuração da página", 292., Some(246.), |ui| {
+        ribbon_group(ui, "Configuração da página", 570., Some(557.), |ui| {
+            if ribbon_tile(ui, editable, Icon::Print, "Configurar Página", ACCENT).clicked() {
+                self.open_page_setup(super::page_setup_ui::Tab::Page);
+            }
             ribbon_menu(ui, true, Icon::Borders, "Área de impressão", |ui| {
                 ui.set_max_width(330.);
                 let area = self
@@ -3242,6 +3653,33 @@ impl App {
                     ui.close();
                 }
             });
+            ribbon_menu(ui, editable, Icon::Print, "Quebras", |ui| {
+                let has_manual = self.model.as_ref().is_some_and(|book| {
+                    let (rows, columns) = book.page_breaks(self.sheet);
+                    rows.iter().chain(columns).any(|entry| entry.manual)
+                });
+                for (text, action, available) in [
+                    ("Inserir quebra de página", PageBreakAction::Insert, true),
+                    (
+                        "Remover quebra de página",
+                        PageBreakAction::Remove,
+                        has_manual,
+                    ),
+                    (
+                        "Redefinir todas as quebras",
+                        PageBreakAction::Reset,
+                        has_manual,
+                    ),
+                ] {
+                    if ui.add_enabled(available, egui::Button::new(text)).clicked() {
+                        self.change_page_breaks(action);
+                        ui.close();
+                    }
+                }
+            });
+            if ribbon_tile(ui, editable, Icon::Grid, "Imprimir Títulos", ACCENT).clicked() {
+                self.open_print_titles();
+            }
             ribbon_menu(ui, true, Icon::Print, "Impressão salva", |ui| {
                 let print = self
                     .model
@@ -3283,16 +3721,25 @@ impl App {
         editable: bool,
         use_name: bool,
     ) {
-        ribbon_group(ui, "Biblioteca de funções", 229., Some(189.), |ui| {
-            let insert = ribbon_tile(ui, editable, Icon::Formula, "Inserir função", ACCENT);
-            self.show_insert_function_menu(ctx, &insert);
-            if ribbon_tile(ui, editable, Icon::Function, "AutoSoma", ACCENT)
-                .on_hover_text("Alt+=")
-                .clicked()
-            {
-                self.autosum(ctx);
-            }
-        });
+        let width = ui.ctx().content_rect().width();
+        let compact = width < 1100.;
+        let library_width = if compact { 199. } else { 229. };
+        ribbon_group(
+            ui,
+            "Biblioteca de funções",
+            library_width,
+            Some(185.),
+            |ui| {
+                let insert = ribbon_tile(ui, editable, Icon::Formula, "Inserir função", ACCENT);
+                self.show_insert_function_menu(ctx, &insert);
+                if ribbon_tile(ui, editable, Icon::Function, "AutoSoma", ACCENT)
+                    .on_hover_text("Alt+=")
+                    .clicked()
+                {
+                    self.autosum(ctx);
+                }
+            },
+        );
         ribbon_group(ui, "Nomes definidos", 318., None, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -3320,20 +3767,276 @@ impl App {
                 }
             });
         });
-        ribbon_group(ui, "Edição de fórmulas", 211., Some(178.), |ui| {
-            if ribbon_tile(ui, editable, Icon::Formula, "Editar fórmula", ACCENT)
-                .on_hover_text("F2")
-                .clicked()
+        ribbon_group(ui, "Auditoria de fórmulas", 311., None, |ui| {
+            let height = if ui.ctx().content_rect().width() < 900. {
+                13.
+            } else {
+                16.
+            };
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(172., height * 4.),
+                    Layout::top_down(Align::Min),
+                    |ui| self.show_formula_trace_commands(ui, ctx, enabled, height),
+                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().interact_size.y = height;
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    ui.spacing_mut().button_padding.y = 0.;
+                    if height == 13. {
+                        ui.style_mut().override_font_id = Some(egui::FontId::proportional(11.5));
+                    }
+                    let mut show = self
+                        .model
+                        .as_ref()
+                        .is_some_and(|book| book.sheet_shows_formulas(self.sheet));
+                    if workspace_check(ui, enabled, &mut show, "Mostrar fórmulas") {
+                        self.toggle_sheet_formulas();
+                    }
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new("Janela de Inspeção")
+                                .selected(self.watch_window.open),
+                        )
+                        .on_hover_text("Acompanhar valores e fórmulas de outras abas")
+                        .clicked()
+                    {
+                        self.watch_window.open = !self.watch_window.open;
+                    }
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new("Verificar erros…")
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .on_hover_text("Abrir Verificação de Erros na aba atual")
+                        .clicked()
+                    {
+                        self.start_formula_check(ctx, self.sheet);
+                    }
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new("Avaliar fórmula…")
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        )
+                        .on_hover_text("Acompanhar o cálculo da fórmula da célula ativa")
+                        .clicked()
+                    {
+                        self.start_formula_evaluation(
+                            ctx,
+                            super::CellReferenceIndex {
+                                sheet: self.sheet,
+                                row: self.active.0,
+                                column: self.active.1,
+                            },
+                            false,
+                        );
+                    }
+                });
+            });
+        });
+        let compact_calculation = width < 1160.;
+        if !compact_calculation {
+            let small_tiles = width < 1280.;
+            let (edit_width, centering) = if small_tiles {
+                (151., None)
+            } else {
+                (211., Some(178.))
+            };
+            ribbon_group(ui, "Edição de fórmulas", edit_width, centering, |ui| {
+                let action = |ui: &mut egui::Ui, enabled, icon, label| {
+                    if small_tiles {
+                        inline_action(ui, enabled, icon, label, false)
+                    } else {
+                        let color = if matches!(icon, Icon::Formula) {
+                            ACCENT
+                        } else {
+                            INK
+                        };
+                        ribbon_tile(ui, enabled, icon, label, color)
+                    }
+                };
+                if action(ui, editable, Icon::Formula, "Editar fórmula")
+                    .on_hover_text("F2")
+                    .clicked()
+                {
+                    self.begin_cell_editor(ctx, super::EditorStart::Existing(None));
+                }
+                if action(ui, enabled, Icon::GoTo, "Ir para…")
+                    .on_hover_text("Endereços e nomes definidos · Ctrl+G")
+                    .clicked()
+                {
+                    self.go_to_dialog = Some(super::go_to::Dialog::new(String::new(), None));
+                }
+            });
+        }
+        ribbon_group(ui, "Cálculo", 151., None, |ui| {
+            ui.vertical(|ui| {
+                self.show_calculation_commands(ui, ctx, enabled, editable, compact_calculation)
+            });
+        });
+    }
+
+    fn show_calculation_commands(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        enabled: bool,
+        editable: bool,
+        compact: bool,
+    ) {
+        use rustcel::book::CalculationMode;
+        ui.spacing_mut().item_spacing.y = 0.;
+        let height = if ui.ctx().content_rect().width() < 900. {
+            17.
+        } else {
+            20.
+        };
+        let calculation_commands = [
+            ("Calcular agora", "F9", None),
+            ("Calcular planilha", "Shift+F9", Some(self.sheet)),
+        ];
+        let menu = ribbon_action_row_at_height(
+            ui,
+            editable,
+            Icon::Function,
+            "Opções de cálculo",
+            true,
+            height,
+        );
+        if let Some(mut options) = self.model.as_ref().map(|book| book.calculation_options()) {
+            egui::Popup::menu(&menu).show(|ui| {
+                for (mode, label) in [
+                    (CalculationMode::Automatic, "Automático"),
+                    (
+                        CalculationMode::Partial,
+                        "Parcial (exceto tabelas de dados)",
+                    ),
+                    (CalculationMode::Manual, "Manual"),
+                ] {
+                    if ui.selectable_label(options.mode == mode, label).clicked() {
+                        options.mode = mode;
+                        self.change_calculation_options(ctx, options);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if workspace_check(
+                    ui,
+                    options.mode == CalculationMode::Manual,
+                    &mut options.on_save,
+                    "Recalcular antes de salvar",
+                ) {
+                    self.change_calculation_options(ctx, options);
+                    ui.close();
+                }
+                if compact {
+                    ui.separator();
+                    for (label, shortcut, sheet) in calculation_commands {
+                        if ui.button(label).on_hover_text(shortcut).clicked() {
+                            self.calculate_now(ctx, sheet);
+                            ui.close();
+                        }
+                    }
+                }
+            });
+        }
+        if compact {
+            if ribbon_action_row_at_height(
+                ui,
+                editable,
+                Icon::Formula,
+                "Editar fórmula",
+                false,
+                height,
+            )
+            .on_hover_text("F2")
+            .clicked()
             {
                 self.begin_cell_editor(ctx, super::EditorStart::Existing(None));
             }
-            if ribbon_tile(ui, enabled, Icon::GoTo, "Ir para…", INK)
+            if ribbon_action_row_at_height(ui, enabled, Icon::GoTo, "Ir para…", false, height)
                 .on_hover_text("Endereços e nomes definidos · Ctrl+G")
                 .clicked()
             {
                 self.go_to_dialog = Some(super::go_to::Dialog::new(String::new(), None));
             }
+            return;
+        }
+        for (label, shortcut, sheet) in calculation_commands {
+            if ribbon_action_row_at_height(ui, enabled, Icon::Function, label, false, height)
+                .on_hover_text(shortcut)
+                .clicked()
+            {
+                self.calculate_now(ctx, sheet);
+            }
+        }
+    }
+
+    fn show_formula_trace_commands(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        enabled: bool,
+        height: f32,
+    ) {
+        use rustcel::book::AuditDirection;
+        ui.spacing_mut().item_spacing.y = 0.;
+        ui.spacing_mut().interact_size.y = height;
+        ui.spacing_mut().button_padding.y = 0.;
+        for (icon, label, direction) in [
+            (
+                Icon::TraceIn,
+                "Rastrear precedentes",
+                AuditDirection::Precedents,
+            ),
+            (
+                Icon::TraceOut,
+                "Rastrear dependentes",
+                AuditDirection::Dependents,
+            ),
+        ] {
+            if ribbon_action_row_at_height(ui, enabled, icon, label, false, height).clicked() {
+                self.trace_formula(ctx, direction);
+            }
+        }
+        let available = enabled && self.formula_audit.visible_at(self.history.current);
+        let remove = ribbon_action_row_at_height(
+            ui,
+            available,
+            Icon::TraceRemove,
+            "Remover setas",
+            true,
+            height,
+        );
+        egui::Popup::menu(&remove).show(|ui| {
+            if ui.button("Remover todas as setas").clicked() {
+                self.formula_audit.remove(None);
+                ui.close();
+            }
+            if ui.button("Remover setas precedentes").clicked() {
+                self.formula_audit.remove(Some(AuditDirection::Precedents));
+                ui.close();
+            }
+            if ui.button("Remover setas dependentes").clicked() {
+                self.formula_audit.remove(Some(AuditDirection::Dependents));
+                ui.close();
+            }
         });
+        if ribbon_action_row_at_height(
+            ui,
+            available,
+            Icon::GoTo,
+            "Referências rastreadas…",
+            false,
+            height,
+        )
+        .clicked()
+        {
+            self.formula_audit.open_links();
+        }
     }
 
     pub(super) fn show_insert_function_menu(
@@ -3387,8 +4090,89 @@ impl App {
         }
     }
 
+    fn show_outline_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if ui.button("Subtotal…").clicked() {
+            ui.close();
+            self.open_subtotal_dialog(ctx);
+            return;
+        }
+        ui.separator();
+        let range = self.selection();
+        let Some(book) = &self.model else { return };
+        let outline = &book.workbook.worksheets[self.sheet as usize].outline;
+        let mut request = None;
+        for (axis, label, first, last, active) in [
+            (
+                OutlineAxis::Rows,
+                "linhas",
+                range.top,
+                range.bottom,
+                self.active.0,
+            ),
+            (
+                OutlineAxis::Columns,
+                "colunas",
+                range.left,
+                range.right,
+                self.active.1,
+            ),
+        ] {
+            let list = axis.list(outline);
+            let after = axis.summary_after(outline);
+            if ui.button(format!("Agrupar {label}")).clicked() {
+                request = Some((axis, OutlineAction::Group(first, last)));
+            }
+            if ui
+                .add_enabled(
+                    list.max_depth() > 0,
+                    egui::Button::new(format!("Desagrupar {label}")),
+                )
+                .clicked()
+            {
+                request = Some((axis, OutlineAction::Ungroup(first, last)));
+            }
+            if !list.groups().is_empty() {
+                ui.menu_button(format!("Níveis de {label}"), |ui| {
+                    for level in 1..=list.max_depth() + 1 {
+                        if ui.button(format!("Mostrar nível {level}")).clicked() {
+                            request = Some((axis, OutlineAction::ShowLevel(level)));
+                        }
+                    }
+                    if let Some(group) = list.groups().iter().rev().copied().find(|group| {
+                        group.summary(after) == active
+                            || (group.first..=group.last).contains(&active)
+                    }) {
+                        let label = if group.collapsed {
+                            "Expandir grupo da seleção"
+                        } else {
+                            "Recolher grupo da seleção"
+                        };
+                        if ui.button(label).clicked() {
+                            request = Some((axis, OutlineAction::Toggle(group)));
+                        }
+                    }
+                    if ui.button(format!("Limpar estrutura de {label}")).clicked() {
+                        request = Some((axis, OutlineAction::Clear));
+                    }
+                });
+            }
+        }
+        if let Some((axis, action)) = request {
+            self.change_outline(ctx, axis, action);
+            ui.close();
+        }
+    }
+
     fn show_data_commands(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, editable: bool) {
         ui.add_enabled_ui(editable, |ui| {
+            let compact_import = ui.ctx().content_rect().width() < 1280.;
+            if !compact_import {
+                ribbon_group(ui, "Obter Dados", 130., Some(107.), |ui| {
+                    if ribbon_tile(ui, true, Icon::Open, "De Texto/CSV…", ACCENT).clicked() {
+                        self.pick_text_import(ctx);
+                    }
+                });
+            }
             let filter = self.filter_at_selection();
             let visible = filter
                 .as_ref()
@@ -3427,6 +4211,10 @@ impl App {
                     }
                     if ui.button("Condição…").clicked() {
                         self.open_condition_dialog();
+                        ui.close();
+                    }
+                    if ui.button("Filtro Avançado…").clicked() {
+                        self.open_advanced_filter(ctx);
                         ui.close();
                     }
                     self.show_active_filter_areas(ui);
@@ -3491,23 +4279,72 @@ impl App {
                     });
                 });
             });
-            ribbon_group(ui, "Tabelas", 231., Some(164.), |ui| {
+            let compact_outline = ui.ctx().content_rect().width() < 1450.;
+            if !compact_outline {
+                ribbon_group(ui, "Estrutura de Tópicos", 154., Some(110.), |ui| {
+                    ribbon_menu(ui, true, Icon::Rows, "Agrupar", |ui| {
+                        self.show_outline_menu(ui, ctx)
+                    });
+                });
+            }
+            let tables_title = if compact_outline {
+                "Tabelas e estrutura"
+            } else {
+                "Tabelas"
+            };
+            ribbon_group(ui, tables_title, 231., Some(164.), |ui| {
                 let table = self
                     .model
                     .as_ref()
                     .and_then(|book| book.totals_info(self.sheet, self.active.0, self.active.1));
-                if ribbon_tile(ui, table.is_some(), Icon::Totals, "Totais…", INK).clicked()
-                    && let Some(table) = table
-                {
-                    self.totals_dialog = Some(TotalsDialog {
-                        visible: table.visible,
-                        table,
-                        anchor: self.active,
-                        choice: None,
+                let tile_height = if ui.ctx().content_rect().width() < 900. {
+                    13.
+                } else {
+                    16.
+                };
+                let action = |ui: &mut egui::Ui, enabled, icon, label| {
+                    if compact_import || compact_outline {
+                        ribbon_action_row_at_height(ui, enabled, icon, label, false, tile_height)
+                    } else {
+                        ribbon_tile(ui, enabled, icon, label, INK)
+                    }
+                };
+                let buttons = |app: &mut App, ui: &mut egui::Ui| {
+                    if action(ui, table.is_some(), Icon::Totals, "Totais…").clicked()
+                        && let Some(table) = table
+                    {
+                        app.totals_dialog = Some(TotalsDialog {
+                            visible: table.visible,
+                            table,
+                            anchor: app.active,
+                            choice: None,
+                        });
+                    }
+                    if action(ui, true, Icon::Grid, "Criar tabela…").clicked() {
+                        app.open_table_dialog(ctx);
+                    }
+                    if compact_import && action(ui, true, Icon::Open, "De Texto/CSV…").clicked() {
+                        app.pick_text_import(ctx);
+                    }
+                };
+                if compact_outline || compact_import {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        buttons(self, ui);
+                        if compact_outline {
+                            let outline = ribbon_action_row_at_height(
+                                ui,
+                                true,
+                                Icon::Rows,
+                                "Estrutura de Tópicos",
+                                true,
+                                tile_height,
+                            );
+                            egui::Popup::menu(&outline).show(|ui| self.show_outline_menu(ui, ctx));
+                        }
                     });
-                }
-                if ribbon_tile(ui, true, Icon::Grid, "Criar tabela…", ACCENT).clicked() {
-                    self.open_table_dialog(ctx);
+                } else {
+                    buttons(self, ui);
                 }
             });
             let has_filter = filter.is_some();
@@ -3546,17 +4383,134 @@ impl App {
                         .galley(rect.min + Vec2::new(7., 2.), text, MUTED);
                 }
             });
-            ribbon_group(ui, "Ferramentas de Dados", 176., None, |ui| {
-                if ribbon_action_row(ui, true, Icon::Validation, "Validação de Dados", false)
-                    .clicked()
-                {
-                    self.open_validation_setup();
+            ribbon_group(ui, "Ferramentas de Dados", 206., None, |ui| {
+                let height = if ui.ctx().content_rect().width() < 900. {
+                    14.
+                } else {
+                    16.
+                };
+                let spacing = ui.spacing_mut();
+                spacing.item_spacing.y = 1.;
+                spacing.interact_size.y = height;
+                spacing.button_padding.y = 0.;
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new((ui.available_width() - 26.).max(100.), height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            if ribbon_action_row_at_height(
+                                ui,
+                                true,
+                                Icon::Validation,
+                                "Validação de Dados",
+                                false,
+                                height,
+                            )
+                            .clicked()
+                            {
+                                self.open_validation_setup();
+                            }
+                        },
+                    );
+                    let menu = ui.add(
+                        egui::Button::new("")
+                            .min_size(Vec2::new(20., height))
+                            .frame_when_inactive(false),
+                    );
+                    menu.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            "Opções de validação de dados",
+                        )
+                    });
+                    paint_icon_sized(ui.painter(), menu.rect.center(), Icon::Down, INK, 0.75);
+                    let has_rules = self
+                        .model
+                        .as_ref()
+                        .is_some_and(|book| book.has_validation(self.sheet));
+                    let has_circles = self
+                        .validation_sheet_id()
+                        .is_some_and(|id| self.validation_circles.contains_key(&id));
+                    egui::Popup::menu(&menu).show(|ui| {
+                        if ui.button("Validação de Dados…").clicked() {
+                            self.open_validation_setup();
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(has_rules, egui::Button::new("Circular Dados Inválidos"))
+                            .clicked()
+                        {
+                            self.start_validation_check(ctx, true);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                has_circles,
+                                egui::Button::new("Limpar Círculos de Validação"),
+                            )
+                            .clicked()
+                        {
+                            self.clear_validation_circles();
+                            ui.close();
+                        }
+                    });
+                });
+                for (icon, label) in [
+                    (Icon::TextColumns, "Texto para Colunas"),
+                    (Icon::RemoveDuplicates, "Remover Duplicatas"),
+                ] {
+                    if ribbon_action_row_at_height(ui, true, icon, label, false, height).clicked() {
+                        match icon {
+                            Icon::TextColumns => self.open_text_columns(),
+                            Icon::RemoveDuplicates => self.open_duplicates_dialog(ctx),
+                            _ => unreachable!(),
+                        }
+                    }
                 }
-                if ribbon_action_row(ui, true, Icon::TextColumns, "Texto para Colunas", false)
-                    .clicked()
-                {
-                    self.open_text_columns();
-                }
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(88., height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            if ribbon_action_row_at_height(
+                                ui,
+                                true,
+                                Icon::Consolidate,
+                                "Consolidar",
+                                false,
+                                height,
+                            )
+                            .clicked()
+                            {
+                                self.open_consolidation();
+                            }
+                        },
+                    );
+                    let hypotheses = ribbon_action_row_at_height(
+                        ui,
+                        true,
+                        Icon::WhatIf,
+                        "Hipóteses",
+                        true,
+                        height,
+                    )
+                    .on_hover_text("Análise de Hipóteses");
+                    egui::Popup::menu(&hypotheses).show(|ui| {
+                        if ui.button("Gerenciador de Cenários…").clicked() {
+                            self.open_scenarios();
+                            ui.close();
+                        }
+                        if ui.button("Atingir Meta…").clicked() {
+                            self.open_goal_seek();
+                            ui.close();
+                        }
+                        if ui.button("Tabela de Dados…").clicked() {
+                            self.open_data_table();
+                            ui.close();
+                        }
+                    });
+                });
             });
         });
     }
@@ -3708,6 +4662,29 @@ impl App {
     }
 
     fn show_view_commands(&mut self, ui: &mut egui::Ui, editable: bool) {
+        ribbon_group(ui, "Modos de Exibição", 200., Some(155.), |ui| {
+            let preview = self.page_break_view_enabled();
+            let enabled = self.model.is_some() && self.task.is_none() && self.cell_editor.is_none();
+            for (icon, label, mode) in [
+                (Icon::Grid, "Normal", false),
+                (Icon::PageBreakView, "Quebra de Página", true),
+            ] {
+                let color = if mode == preview { ACCENT } else { INK };
+                let response = ribbon_tile(ui, enabled, icon, label, color);
+                if mode == preview {
+                    ui.painter().line_segment(
+                        [
+                            response.rect.left_bottom() + Vec2::new(10., -4.),
+                            response.rect.right_bottom() + Vec2::new(-10., -4.),
+                        ],
+                        Stroke::new(2_f32, ACCENT),
+                    );
+                }
+                if response.clicked() {
+                    self.set_page_break_view(mode);
+                }
+            }
+        });
         ribbon_group(ui, "Mostrar", 184., Some(145.), |ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().interact_size.y = 17.;

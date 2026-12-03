@@ -1,5 +1,8 @@
 use crate::{
-    book::{DEFAULT_ZOOM, GridRange, MAX_ZOOM, MIN_ZOOM, SortDirection, SortKey},
+    book::{
+        DEFAULT_ZOOM, GridRange, MAX_ZOOM, MIN_ZOOM, SortDirection, SortLevel, SortOrder,
+        SortOrientation,
+    },
     filter::{
         Bound, ColorFilterKind, Criterion, DateGroup, DynamicBounds, DynamicFilter,
         FilterCondition, FilterCriteria, FilterSelection, IconFilter, RankFilter, Relation,
@@ -26,13 +29,37 @@ use std::{
 };
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+mod ignored_errors;
 mod printing;
+mod scenarios;
 mod validation;
+mod watches;
+pub(crate) use ignored_errors::IgnoredErrors;
+pub use printing::{
+    HeaderFooterSections, HeaderFooterSettings, PageBreak, PageMargins, PageOrientation, PagePaper,
+    PageSettings, PrintCellErrors, PrintPageOrder, PrintScale, PrintScaleMode, PrintedPageText,
+};
 use printing::{PRINTER_CONTENT_TYPE, printer_part, printer_relationship};
-pub(crate) use printing::{PrintRanges, SavedPrintLayout, is_print_name};
-pub(crate) use validation::{DataValidations, ListRule, ListSource};
+pub(crate) use printing::{
+    PageBreakAxisEdit, PageBreaks, PrintElements, PrintRanges, SavedPrintLayout, is_print_name,
+};
+pub(crate) use scenarios::{
+    MAX_INPUTS as MAX_SCENARIO_INPUTS, ScenarioSet, address as scenario_address,
+};
+pub use scenarios::{Scenario, ScenarioInput, ScenarioValue};
+pub(crate) use validation::{DataValidations, RuleFormula, ValidationRule, ValidationSource};
+pub(crate) use watches::WatchCells;
 
 type Result<T> = std::result::Result<T, String>;
+
+pub(crate) const ADVANCED_CRITERIA: &str = "_xlnm.Criteria";
+pub(crate) const ADVANCED_UNIQUE: &str = "_Rustcel_AdvancedFilterUnique";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AdvancedFilterState {
+    pub criteria: Option<GridRange>,
+    pub unique: bool,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SavedFilter {
@@ -42,10 +69,24 @@ pub(crate) struct SavedFilter {
     pub right: i32,
     pub column: Option<i32>,
     pub criteria: Option<FilterCriteria>,
+    pub advanced: Option<AdvancedFilterState>,
     xml: String,
 }
 
 impl SavedFilter {
+    pub(crate) fn for_advanced(source: GridRange, options: AdvancedFilterState) -> Result<Self> {
+        let mut filter = Self::for_criteria(
+            source.top,
+            source.bottom,
+            source.left,
+            source.right,
+            FilterCriteria::new(),
+        )?;
+        filter.column = Some(source.left);
+        filter.advanced = Some(options);
+        Ok(filter)
+    }
+
     pub(crate) fn set_rows(&mut self, top: i32, bottom: i32) {
         self.top = top;
         self.bottom = bottom;
@@ -85,6 +126,7 @@ impl SavedFilter {
             right,
             column: None,
             criteria: None,
+            advanced: None,
             xml: String::new(),
         };
         filter.reset(0);
@@ -486,25 +528,192 @@ pub(crate) enum TableFormulaKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SavedSort(String);
 
+enum StoredSortOrder {
+    Value(SortDirection),
+    Color(ColorFilterKind, u32, bool),
+    Icon(IconFilter, bool),
+}
+
+fn sort_order(tag: &BytesStart<'_>) -> Result<StoredSortOrder> {
+    let invalid = "A área usa um critério de classificação avançado.";
+    let last = match attr(tag, "descending")?.as_deref() {
+        Some("true" | "1") => true,
+        None | Some("false" | "0") => false,
+        _ => return Err(invalid.into()),
+    };
+    Ok(match attr(tag, "sortBy")?.as_deref() {
+        None | Some("value") => StoredSortOrder::Value(if last {
+            SortDirection::Descending
+        } else {
+            SortDirection::Ascending
+        }),
+        Some(order @ ("cellColor" | "fontColor")) => {
+            let kind = if order == "cellColor" {
+                ColorFilterKind::Fill
+            } else {
+                ColorFilterKind::Font
+            };
+            let id = attr(tag, "dxfId")?
+                .and_then(|id| id.parse().ok())
+                .ok_or(invalid)?;
+            StoredSortOrder::Color(kind, id, last)
+        }
+        Some("icon") => {
+            let set = attr(tag, "iconSet")?
+                .and_then(|name| ExcelIconSet::from_name(&name))
+                .ok_or(invalid)?;
+            let index = attr(tag, "iconId")?
+                .map(|id| id.parse().map_err(|_| invalid))
+                .transpose()?;
+            let icon = IconFilter::new(set, index).ok_or(invalid)?;
+            StoredSortOrder::Icon(icon, last)
+        }
+        _ => return Err(invalid.into()),
+    })
+}
+
 impl SavedSort {
-    pub fn for_rows(data: GridRange, primary: SortKey, secondary: Option<SortKey>) -> Self {
+    pub fn for_levels(
+        data: GridRange,
+        orientation: SortOrientation,
+        levels: &[SortLevel],
+        mut color_id: impl FnMut(ColorFilterKind, Option<u32>) -> Result<u32>,
+    ) -> Result<Self> {
         let left = number_to_column(data.left).unwrap();
         let right = number_to_column(data.right).unwrap();
         let GridRange { top, bottom, .. } = data;
-        let mut xml = format!(r#"<sortState ref="{left}{top}:{right}{bottom}">"#);
-        for key in [Some(primary), secondary].into_iter().flatten() {
-            let col = number_to_column(key.column).unwrap();
-            let descending = if key.direction == SortDirection::Descending {
-                r#" descending="1""#
+        let axis = if orientation == SortOrientation::Columns {
+            r#" columnSort="1""#
+        } else {
+            ""
+        };
+        let mut xml = format!(r#"<sortState ref="{left}{top}:{right}{bottom}"{axis}>"#);
+        for level in levels {
+            let reference = if orientation == SortOrientation::Columns {
+                let row = level.column;
+                format!("{left}{row}:{right}{row}")
             } else {
-                ""
+                let col = number_to_column(level.column).unwrap();
+                format!("{col}{top}:{col}{bottom}")
             };
-            xml.push_str(&format!(
-                r#"<sortCondition ref="{col}{top}:{col}{bottom}"{descending}/>"#
-            ));
+            write!(xml, r#"<sortCondition ref="{reference}""#).map_err(|e| e.to_string())?;
+            let last = match level.order {
+                SortOrder::Value(direction) => direction == SortDirection::Descending,
+                SortOrder::Color { kind, rgb, last } => {
+                    let by = if kind == ColorFilterKind::Fill {
+                        "cellColor"
+                    } else {
+                        "fontColor"
+                    };
+                    let id = color_id(kind, rgb)?;
+                    write!(xml, r#" sortBy="{by}" dxfId="{id}""#).map_err(|e| e.to_string())?;
+                    last
+                }
+                SortOrder::Icon { icon, last } => {
+                    write!(xml, r#" sortBy="icon" iconSet="{}""#, icon.set.name())
+                        .map_err(|e| e.to_string())?;
+                    if let Some(index) = icon.index {
+                        write!(xml, r#" iconId="{index}""#).map_err(|e| e.to_string())?;
+                    }
+                    last
+                }
+            };
+            if last {
+                xml.push_str(r#" descending="1""#);
+            }
+            xml.push_str("/>");
         }
         xml.push_str("</sortState>");
-        Self(xml)
+        Ok(Self(xml))
+    }
+
+    fn decode(
+        &self,
+    ) -> Option<(
+        GridRange,
+        SortOrientation,
+        bool,
+        Vec<(i32, StoredSortOrder)>,
+    )> {
+        let range = |tag: &BytesStart<'_>| -> Option<GridRange> {
+            let reference = attr(tag, "ref").ok()??;
+            let (start, end) = reference
+                .split_once(':')
+                .unwrap_or((&reference, &reference));
+            Some(GridRange::between(coordinate(start)?, coordinate(end)?))
+        };
+        let mut xml = Reader::from_str(&self.0);
+        let mut area = None;
+        let mut orientation = SortOrientation::Rows;
+        let mut supported = true;
+        let mut fields = Vec::new();
+        loop {
+            match xml.read_event().ok()? {
+                Event::Start(tag) if tag.local_name().as_ref() == "sortState" => {
+                    area = range(&tag);
+                    orientation = match attr(&tag, "columnSort").ok()?.as_deref() {
+                        Some("1" | "true") => SortOrientation::Columns,
+                        None | Some("0" | "false") => SortOrientation::Rows,
+                        _ => return None,
+                    };
+                    supported = matches!(
+                        attr(&tag, "caseSensitive").ok()?.as_deref(),
+                        None | Some("0" | "false")
+                    );
+                }
+                Event::Empty(tag) if tag.local_name().as_ref() == "sortCondition" => {
+                    let field = range(&tag)?;
+                    let position = match orientation {
+                        SortOrientation::Rows => {
+                            supported &= field.left == field.right;
+                            field.left
+                        }
+                        SortOrientation::Columns => {
+                            supported &= field.top == field.bottom;
+                            field.top
+                        }
+                    };
+                    fields.push((position, sort_order(&tag).ok()?));
+                }
+                Event::Eof => return Some((area?, orientation, supported, fields)),
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn levels(
+        &self,
+        mut color: impl FnMut(ColorFilterKind, u32) -> Option<Option<u32>>,
+    ) -> Option<(GridRange, SortOrientation, Vec<SortLevel>)> {
+        let (data, orientation, supported, fields) = self.decode()?;
+        if !supported || fields.is_empty() {
+            return None;
+        }
+        let levels = fields
+            .into_iter()
+            .map(|(column, order)| {
+                let order = match order {
+                    StoredSortOrder::Value(direction) => SortOrder::Value(direction),
+                    StoredSortOrder::Icon(icon, last) => SortOrder::Icon { icon, last },
+                    StoredSortOrder::Color(kind, id, last) => SortOrder::Color {
+                        kind,
+                        rgb: color(kind, id)?,
+                        last,
+                    },
+                };
+                Some(SortLevel { column, order })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((data, orientation, levels))
+    }
+
+    fn color_formats(&self) -> impl Iterator<Item = (ColorFilterKind, u32)> {
+        self.decode().into_iter().flat_map(|(_, _, _, fields)| {
+            fields.into_iter().filter_map(|(_, order)| match order {
+                StoredSortOrder::Color(kind, id, _) => Some((kind, id)),
+                _ => None,
+            })
+        })
     }
 
     pub(crate) fn remap_rows(
@@ -520,7 +729,7 @@ impl SavedSort {
         map: impl Fn(i32, i32) -> Option<(i32, i32)>,
     ) -> Result<Option<Self>> {
         self.remap(false, |first, last, left, right| {
-            if last < band.top || left > band.right || right < band.left {
+            if last < band.top || first > band.bottom || left > band.right || right < band.left {
                 Some((first, last))
             } else if left >= band.left && right <= band.right {
                 map(first, last)
@@ -624,6 +833,9 @@ pub(crate) struct WorkbookFilterParts {
     pub sorts: HashMap<u32, SavedSort>,
     pub print_layouts: HashMap<u32, SavedPrintLayout>,
     pub data_validations: HashMap<u32, DataValidations>,
+    pub scenarios: HashMap<u32, ScenarioSet>,
+    pub watches: HashMap<u32, WatchCells>,
+    pub ignored_errors: HashMap<u32, IgnoredErrors>,
     pub tables: HashMap<String, SavedTable>,
     pub limitations: Vec<String>,
     pub active_tab: Option<u32>,
@@ -632,9 +844,12 @@ pub(crate) struct WorkbookFilterParts {
     pub frozen_panes: HashMap<u32, (i32, i32)>,
     pub zoom_scales: HashMap<u32, u16>,
     pub sheet_positions: HashMap<u32, SheetPosition>,
-    pub hidden_headings: HashSet<u32>,
+    pub view_options: HashMap<u32, SheetViewOptions>,
     pub package_metadata: PackageMetadata,
     pub use_formula_cache: bool,
+    pub calculation_mode: ironcalc::base::CalculationMode,
+    pub calculation_pending: Option<bool>,
+    pub calculate_on_save: Option<bool>,
 }
 
 fn attr(start: &BytesStart<'_>, name: &str) -> Result<Option<String>> {
@@ -659,7 +874,14 @@ struct WorksheetView {
     panes: Option<(i32, i32)>,
     zoom: Option<u16>,
     position: Option<SheetPosition>,
-    hide_headings: bool,
+    options: SheetViewOptions,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SheetViewOptions {
+    pub hide_headings: bool,
+    pub show_formulas: bool,
+    pub page_break_preview: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -689,10 +911,14 @@ fn worksheet_view(xml: &str) -> Result<WorksheetView> {
         match reader.read_event().map_err(|e| e.to_string())? {
             Event::Start(tag) if tag.local_name().as_ref() == "sheetView" => {
                 view.zoom = zoom(&tag)?;
-                view.hide_headings = matches!(
+                view.options.hide_headings = matches!(
                     attr(&tag, "showRowColHeaders")?.as_deref(),
                     Some("0" | "false")
                 );
+                view.options.show_formulas =
+                    matches!(attr(&tag, "showFormulas")?.as_deref(), Some("1" | "true"));
+                view.options.page_break_preview =
+                    attr(&tag, "view")?.as_deref() == Some("pageBreakPreview");
                 top_left = attr(&tag, "topLeftCell")?.as_deref().and_then(coordinate);
             }
             Event::Start(tag) if tag.local_name().as_ref() == "pane" => {
@@ -768,6 +994,19 @@ fn worksheet_view(xml: &str) -> Result<WorksheetView> {
     Ok(view)
 }
 
+#[test]
+fn formula_view_accepts_both_xlsx_boolean_encodings() {
+    for (value, expected) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+        let input = format!(
+            r#"<worksheet><sheetViews><sheetView workbookViewId="0" showFormulas="{value}"/></sheetViews></worksheet>"#
+        );
+        assert_eq!(
+            worksheet_view(&input).unwrap().options.show_formulas,
+            expected
+        );
+    }
+}
+
 fn read_xml(archive: &mut ZipArchive<File>, name: &str) -> Result<String> {
     let mut out = String::new();
     archive
@@ -789,6 +1028,9 @@ struct WorkbookLayout {
     tab_ratio: Option<u16>,
     first_sheet: Option<u32>,
     use_formula_cache: bool,
+    calculation_mode: ironcalc::base::CalculationMode,
+    calculation_pending: Option<bool>,
+    calculate_on_save: Option<bool>,
 }
 
 fn workbook_layout(archive: &mut ZipArchive<File>) -> Result<WorkbookLayout> {
@@ -824,17 +1066,28 @@ fn workbook_layout(archive: &mut ZipArchive<File>) -> Result<WorkbookLayout> {
                 layout.date_1904 = attr(&tag, "date1904")?.is_some_and(|v| v == "1" || v == "true");
             }
             Event::Empty(tag) | Event::Start(tag) if tag.local_name().as_ref() == "calcPr" => {
+                use ironcalc::base::CalculationMode;
+                layout.calculation_mode = match attr(&tag, "calcMode")?.as_deref() {
+                    Some("manual") => CalculationMode::Manual,
+                    Some("autoNoTable") => CalculationMode::Partial,
+                    _ => CalculationMode::Automatic,
+                };
+                layout.calculate_on_save =
+                    attr(&tag, "calcOnSave")?.map(|value| value == "1" || value == "true");
                 let enabled = |key| {
                     attr(&tag, key).map(|value| value.is_some_and(|v| v == "1" || v == "true"))
                 };
-                let incomplete =
-                    attr(&tag, "calcCompleted")?.is_some_and(|v| v == "0" || v == "false");
+                layout.calculation_pending = match attr(&tag, "calcCompleted")?.as_deref() {
+                    Some("0" | "false") => Some(true),
+                    Some("1" | "true") => Some(false),
+                    _ => None,
+                };
                 layout.use_formula_cache = attr(&tag, "calcId")?
                     .and_then(|v| v.parse::<u32>().ok())
                     .is_some_and(|id| id > 0)
                     && !enabled("fullCalcOnLoad")?
                     && !enabled("forceFullCalc")?
-                    && !incomplete;
+                    && layout.calculation_pending != Some(true);
             }
             Event::Empty(tag) | Event::Start(tag)
                 if tag.local_name().as_ref() == "workbookProtection" =>
@@ -1161,6 +1414,7 @@ fn find_filter(xml: &str) -> Result<Option<(SavedFilter, std::ops::Range<usize>)
             } else {
                 None
             },
+            advanced: None,
             xml: saved_xml,
         },
         start..end,
@@ -1203,9 +1457,18 @@ fn find_sort(xml: &str) -> Result<Option<(SavedSort, std::ops::Range<usize>)>> {
                 start = Some(offset);
             }
             Event::Empty(tag) if tag.name().as_ref() == "sortCondition" && start.is_some() => {
-                if !simple_attributes(&tag, &[b"ref", b"descending", b"sortBy"])
-                    || attr(&tag, "ref")?.is_none()
-                    || attr(&tag, "sortBy")?.is_some_and(|v| v != "value")
+                if !simple_attributes(
+                    &tag,
+                    &[
+                        b"ref",
+                        b"descending",
+                        b"sortBy",
+                        b"dxfId",
+                        b"iconSet",
+                        b"iconId",
+                    ],
+                ) || attr(&tag, "ref")?.is_none()
+                    || sort_order(&tag).is_err()
                 {
                     return Err("A área usa um critério de classificação avançado.".into());
                 }
@@ -1654,6 +1917,9 @@ pub(crate) fn inspect(
         tab_ratio: layout.tab_ratio,
         first_sheet: layout.first_sheet,
         use_formula_cache: layout.use_formula_cache,
+        calculation_mode: layout.calculation_mode,
+        calculation_pending: layout.calculation_pending,
+        calculate_on_save: layout.calculate_on_save,
         ..Default::default()
     };
     if layout.date_1904 {
@@ -1698,8 +1964,8 @@ pub(crate) fn inspect(
                     if let Some(position) = view.position {
                         parts.sheet_positions.insert(sheet, position);
                     }
-                    if view.hide_headings {
-                        parts.hidden_headings.insert(sheet);
+                    if view.options != SheetViewOptions::default() {
+                        parts.view_options.insert(sheet, view.options);
                     }
                 }
                 Err(e) => parts.limitations.push(format!("{name} ({e})")),
@@ -1714,7 +1980,21 @@ pub(crate) fn inspect(
                 Ok(None) => {}
                 Err(e) => parts.limitations.push(format!("{name} ({e})")),
             }
-            for tag in ["sheetProtection", "drawing", "rowBreaks", "colBreaks"] {
+            match watches::read(xml) {
+                Ok(watches) if !watches.is_empty() => {
+                    parts.watches.insert(sheet, watches);
+                }
+                Ok(_) => {}
+                Err(error) => parts.limitations.push(format!("{name} ({error})")),
+            }
+            match IgnoredErrors::read(xml) {
+                Ok(errors) if !errors.is_empty() => {
+                    parts.ignored_errors.insert(sheet, errors);
+                }
+                Ok(_) => {}
+                Err(error) => parts.limitations.push(format!("{name} ({error})")),
+            }
+            for tag in ["sheetProtection", "drawing"] {
                 if xml.contains(&format!("<{tag}")) {
                     parts.limitations.push(format!("{name} ({tag})"));
                 }
@@ -1724,6 +2004,13 @@ pub(crate) fn inspect(
                     parts.data_validations.insert(sheet, validation);
                 }
                 Ok(None) => {}
+                Err(e) => parts.limitations.push(format!("{name} ({e})")),
+            }
+            match ScenarioSet::read(xml) {
+                Ok(Some(set)) if !set.entries.is_empty() => {
+                    parts.scenarios.insert(sheet, set);
+                }
+                Ok(_) => {}
                 Err(e) => parts.limitations.push(format!("{name} ({e})")),
             }
             match parse_filter(xml) {
@@ -1840,41 +2127,54 @@ pub(crate) fn write_workbook_with_parts(
     sorts: &HashMap<u32, SavedSort>,
     print_layouts: &HashMap<u32, SavedPrintLayout>,
     data_validations: &HashMap<u32, DataValidations>,
+    (scenarios, watches, ignored_errors): (
+        &HashMap<u32, ScenarioSet>,
+        &HashMap<u32, WatchCells>,
+        &HashMap<u32, IgnoredErrors>,
+    ),
     (zoom_scales, sheet_positions): (&HashMap<u32, u16>, &HashMap<u32, SheetPosition>),
-    hidden_headings: &HashSet<u32>,
+    view_options: &HashMap<u32, SheetViewOptions>,
     table_parts: &HashMap<String, SavedTable>,
     tables: &HashMap<String, Table>,
     worksheets: &[Worksheet],
     visible_totals: &HashMap<String, Vec<crate::book::TotalSetting>>,
     (first_visible, active): (u32, u32),
     (tab_ratio, first_sheet): (u16, Option<u32>),
-    package_metadata: &PackageMetadata,
+    (package_metadata, calculate_on_save): (&PackageMetadata, bool),
     mut sheet_written: impl FnMut(),
 ) -> Result<File> {
     let mut dest = ZipWriter::new(dest);
     let mut fill_filters = HashSet::new();
     let mut automatic_font_filters = HashSet::new();
-    for rule in filters
+    let color_filters = filters
         .values()
         .chain(table_parts.values().filter_map(|part| part.filter.as_ref()))
         .filter_map(|filter| filter.criteria.as_ref())
         .flat_map(|rules| rules.values())
-    {
-        match rule {
-            Criterion::Color(ColorFilterKind::Fill, id) => {
-                fill_filters.insert(*id as usize);
+        .filter_map(|rule| match rule {
+            Criterion::Color(kind, id) => Some((*kind, *id)),
+            _ => None,
+        });
+    let color_sorts = sorts
+        .values()
+        .chain(table_parts.values().filter_map(|part| part.sort.as_ref()))
+        .flat_map(SavedSort::color_formats);
+    for (kind, id) in color_filters.chain(color_sorts) {
+        match kind {
+            ColorFilterKind::Fill => {
+                fill_filters.insert(id as usize);
             }
-            Criterion::Color(ColorFilterKind::Font, id)
+            ColorFilterKind::Font
                 if source
                     .workbook
                     .styles
                     .dxfs
-                    .get(*id as usize)
+                    .get(id as usize)
                     .is_some_and(|dxf| {
                         dxf.font.as_ref().is_none_or(|font| font.color.is_none())
                     }) =>
             {
-                automatic_font_filters.insert(*id as usize);
+                automatic_font_filters.insert(id as usize);
             }
             _ => {}
         }
@@ -1887,6 +2187,19 @@ pub(crate) fn write_workbook_with_parts(
         .iter()
         .map(|(sheet, sort)| (format!("xl/worksheets/sheet{}.xml", sheet + 1), sort))
         .collect::<HashMap<_, _>>();
+    let scenario_paths: HashMap<_, _> = scenarios
+        .iter()
+        .map(|(&sheet, set)| (format!("xl/worksheets/sheet{}.xml", sheet + 1), set))
+        .collect();
+    let watch_paths: HashMap<_, _> = watches
+        .iter()
+        .filter(|(_, cells)| !cells.is_empty())
+        .map(|(sheet, cells)| (format!("xl/worksheets/sheet{}.xml", sheet + 1), cells))
+        .collect();
+    let ignored_paths: HashMap<_, _> = ignored_errors
+        .iter()
+        .map(|(sheet, errors)| (format!("xl/worksheets/sheet{}.xml", sheet + 1), errors))
+        .collect();
     let zoom_paths: HashMap<_, _> = zoom_scales
         .iter()
         .map(|(sheet, zoom)| (format!("xl/worksheets/sheet{}.xml", sheet + 1), zoom))
@@ -1901,9 +2214,9 @@ pub(crate) fn write_workbook_with_parts(
             )
         })
         .collect();
-    let hidden_heading_paths: HashSet<_> = hidden_headings
+    let view_option_paths: HashMap<_, _> = view_options
         .iter()
-        .map(|sheet| format!("xl/worksheets/sheet{}.xml", sheet + 1))
+        .map(|(sheet, options)| (format!("xl/worksheets/sheet{}.xml", sheet + 1), options))
         .collect();
     let table_indices: HashMap<_, _> = worksheets
         .iter()
@@ -2005,6 +2318,20 @@ pub(crate) fn write_workbook_with_parts(
             return write_part(dest, name, &xml);
         }
         if name == "xl/workbook.xml" {
+            use ironcalc::base::CalculationMode;
+            if source.calculation_mode() != CalculationMode::Automatic || !calculate_on_save {
+                let mode = match source.calculation_mode() {
+                    CalculationMode::Automatic => "auto",
+                    CalculationMode::Partial => "autoNoTable",
+                    CalculationMode::Manual => "manual",
+                };
+                let on_save = u8::from(calculate_on_save);
+                let complete = u8::from(!source.calculation_pending());
+                let properties = format!(
+                    r#"<calcPr calcMode="{mode}" calcOnSave="{on_save}" calcCompleted="{complete}"/>"#
+                );
+                xml = xml.replacen("<calcPr/>", &properties, 1);
+            }
             if selection_changed
                 || tab_ratio != crate::book::DEFAULT_TAB_STRIP_RATIO
                 || first_sheet.is_some()
@@ -2036,7 +2363,10 @@ pub(crate) fn write_workbook_with_parts(
                 if let Some(layout) = print_layouts.get(&(index as u32)) {
                     layout.ranges.write(dest, index, &worksheet.name)?;
                 }
-                let Some(filter) = filters.get(&(index as u32)) else {
+                let Some(filter) = filters
+                    .get(&(index as u32))
+                    .filter(|filter| filter.advanced.is_none() || filter.column.is_some())
+                else {
                     continue;
                 };
                 let name = worksheet.name.replace('\'', "''");
@@ -2046,6 +2376,21 @@ pub(crate) fn write_workbook_with_parts(
                     number_to_column(filter.left).unwrap(), filter.top,
                     number_to_column(filter.right).unwrap(), filter.bottom,
                 ).map_err(|e| e.to_string())?;
+                if let Some(advanced) = filter.advanced {
+                    if let Some(criteria) = advanced.criteria {
+                        let reference =
+                            crate::book::absolute_name_reference(&worksheet.name, criteria)?;
+                        let reference = quick_xml::escape::escape(&reference);
+                        write!(dest,
+                            r#"<definedName name="{ADVANCED_CRITERIA}" localSheetId="{index}" hidden="1">{reference}</definedName>"#,
+                        ).map_err(|e| e.to_string())?;
+                    }
+                    if advanced.unique {
+                        write!(dest,
+                            r#"<definedName name="{ADVANCED_UNIQUE}" localSheetId="{index}" hidden="1">TRUE</definedName>"#,
+                        ).map_err(|e| e.to_string())?;
+                    }
+                }
             }
             return dest
                 .write_all(xml[offset..].as_bytes())
@@ -2073,9 +2418,17 @@ pub(crate) fn write_workbook_with_parts(
                 &format!(r#" zoomScale="{zoom}""#),
             );
         }
-        if hidden_heading_paths.contains(name) {
-            let start = sheet_view_start(header)?;
-            header.insert_str(start + "<sheetView".len(), r#" showRowColHeaders="0""#);
+        if let Some(options) = view_option_paths.get(name) {
+            let attrs = sheet_view_start(header)? + "<sheetView".len();
+            if options.hide_headings {
+                header.insert_str(attrs, r#" showRowColHeaders="0""#);
+            }
+            if options.show_formulas {
+                header.insert_str(attrs, r#" showFormulas="1""#);
+            }
+            if options.page_break_preview {
+                header.insert_str(attrs, r#" view="pageBreakPreview""#);
+            }
         }
         let filter = names.get(name);
         let sort = sort_names.get(name);
@@ -2093,24 +2446,45 @@ pub(crate) fn write_workbook_with_parts(
             set_selected_tab(header, selected)?;
         }
         let active_filter = filter.is_some_and(|filter| filter.column.is_some());
-        let print_properties = print_layout.map_or("", |layout| layout.sheet_properties.as_str());
+        let print_properties = print_layout
+            .map(|layout| layout.elements.render_sheet_properties())
+            .unwrap_or_default();
         let xml = &mut sheet.tail;
         if let Some(list) = validations {
             let offset = xml
                 .find("<hyperlinks")
+                .or_else(|| xml.rfind("<extLst>"))
                 .or_else(|| xml.rfind("</worksheet>"))
                 .ok_or("Planilha sem fechamento.")?;
             xml.insert_str(offset, &list.render(false));
         }
         if let Some(layout) = print_layout {
             let offset = xml
-                .rfind("</worksheet>")
+                .rfind("<extLst>")
+                .or_else(|| xml.rfind("</worksheet>"))
                 .ok_or("Planilha sem fechamento.")?;
-            xml.insert_str(offset, &layout.elements);
+            let settings = layout.elements.render();
+            xml.insert_str(offset, &settings);
+            xml.insert_str(offset + settings.len(), &layout.breaks.render());
+        }
+        if let Some(cells) = watch_paths.get(name) {
+            let offset = xml
+                .rfind("<extLst>")
+                .or_else(|| xml.rfind("</worksheet>"))
+                .ok_or("Planilha sem fechamento.")?;
+            xml.insert_str(offset, &watches::render(cells));
+        }
+        if let Some(errors) = ignored_paths.get(name) {
+            let offset = xml
+                .rfind("<extLst>")
+                .or_else(|| xml.rfind("</worksheet>"))
+                .ok_or("Planilha sem fechamento.")?;
+            xml.insert_str(offset, &errors.render());
         }
         if let Some(parts) = parts {
             let offset = xml
-                .rfind("</worksheet>")
+                .rfind("<extLst>")
+                .or_else(|| xml.rfind("</worksheet>"))
                 .ok_or("Planilha sem fechamento.")?;
             let payload = parts
                 .iter()
@@ -2125,19 +2499,44 @@ pub(crate) fn write_workbook_with_parts(
             );
         }
         if let Some(list) = validations {
-            let offset = xml
-                .rfind("</worksheet>")
-                .ok_or("Planilha sem fechamento.")?;
-            xml.insert_str(offset, &list.render(true));
+            let extension = list.render(true);
+            if let Some(content) = extension
+                .strip_prefix("<extLst>")
+                .and_then(|content| content.strip_suffix("</extLst>"))
+                && let Some(end) = xml.rfind("</extLst>")
+            {
+                xml.insert_str(end, content);
+            } else if !extension.is_empty() {
+                let offset = xml
+                    .rfind("</worksheet>")
+                    .ok_or("Planilha sem fechamento.")?;
+                xml.insert_str(offset, &extension);
+            }
+        }
+        if let Some(layout) = print_layout {
+            let extension = layout.breaks.rows.render_tracking();
+            if !extension.is_empty() {
+                if let Some(end) = xml.rfind("</extLst>") {
+                    xml.insert_str(end, &extension);
+                } else {
+                    let end = xml
+                        .rfind("</worksheet>")
+                        .ok_or("Planilha sem fechamento.")?;
+                    xml.insert_str(end, &format!("<extLst>{extension}</extLst>"));
+                }
+            }
         }
         if let Some(sort) = sort {
             xml.insert_str(0, &sort.0);
         }
-        if let Some(filter) = filter {
+        if let Some(filter) = filter.filter(|filter| filter.advanced.is_none()) {
             xml.insert_str(0, &filter.xml);
         }
+        if let Some(scenarios) = scenario_paths.get(name) {
+            xml.insert_str(0, &scenarios.render());
+        }
         sheet
-            .write_to_with_properties(dest, active_filter, print_properties)
+            .write_to_with_properties(dest, active_filter, &print_properties)
             .map_err(|e| e.to_string())
     };
     export::write_xlsx_parts_streamed(source, &mut dest, |dest, name, part| {

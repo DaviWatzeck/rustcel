@@ -1127,7 +1127,7 @@ fn stringify(
     }
 }
 
-pub(crate) fn rename_sheet_in_node(node: &mut Node, sheet_index: u32, new_name: &str) {
+pub fn rename_sheet_in_node(node: &mut Node, sheet_index: u32, new_name: &str) {
     match node {
         // Rename
         Node::ReferenceKind {

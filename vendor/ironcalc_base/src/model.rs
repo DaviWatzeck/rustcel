@@ -221,6 +221,9 @@ pub struct Model<'a> {
     pub(crate) last_lambda_id: usize,
     /// Everything the evaluation algorithm needs besides the workbook. See `evaluation.rs`.
     pub(crate) evaluation: Evaluation,
+    pub(crate) calculation_mode: crate::CalculationMode,
+    pub(crate) calculation_pending: bool,
+    pub(crate) formula_steps: Option<crate::formula_steps::Trace>,
     /// Evaluated CF results per cell, keyed by (sheet_index, row, column).
     /// Rebuilt from scratch on every call to evaluate_conditional_formatting().
     pub(crate) cf_cache: HashMap<(u32, i32, i32), Vec<CfCellResult>>,
@@ -537,7 +540,7 @@ impl<'a> Model<'a> {
     /// [Model::user_formula_to_internal]. They must therefore be parsed with
     /// the English language and locale regardless of the user's active
     /// language. This temporarily switches the parser, parses, and restores it.
-    pub(crate) fn parse_internal_formula(&mut self, body: &str, context: &CellReferenceRC) -> Node {
+    pub fn parse_internal_formula(&mut self, body: &str, context: &CellReferenceRC) -> Node {
         let locale = self.locale;
         let language = self.language;
         self.parser.set_locale(get_default_locale());
@@ -672,11 +675,39 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Evaluate a parsed predicate relative to the supplied worksheet cell.
+    pub fn matches_row_predicate(&mut self, node: &Node, sheet: u32, row: i32, column: i32) -> bool {
+        match self.evaluate_node_in_context(node, CellReferenceIndex { sheet, row, column }) {
+            CalcResult::Boolean(value) => value,
+            CalcResult::Number(value) => value != 0.,
+            _ => false,
+        }
+    }
+
+    /// Evaluate a numeric formula expression at a cell and preserve any calculation error.
+    pub fn evaluate_numeric_expression(&mut self, node: &Node, at: CellReferenceIndex) -> FormulaValue {
+        match self.evaluate_node_in_context(node, at) {
+            CalcResult::Number(value) if value.is_finite() => FormulaValue::Number(value),
+            CalcResult::Error { error, origin, message } => {
+                FormulaValue::new_error(error, self.cell_reference_to_string(&origin).unwrap_or_default(), message)
+            }
+            _ => FormulaValue::new_error(
+                Error::NUM, self.cell_reference_to_string(&at).unwrap_or_default(), "Invalid numeric result".into(),
+            ),
+        }
+    }
+
     pub(crate) fn evaluate_node_in_context(
         &mut self,
         node: &Node,
         cell: CellReferenceIndex,
     ) -> CalcResult {
+        let value = self.evaluate_node(node, cell);
+        self.record_formula_step(node, cell, &value);
+        value
+    }
+
+    fn evaluate_node(&mut self, node: &Node, cell: CellReferenceIndex) -> CalcResult {
         use Node::*;
         match node {
             OpSumKind { .. } | OpProductKind { .. } | OpPowerKind { .. } => {
@@ -1843,6 +1874,22 @@ impl<'a> Model<'a> {
     /// # }
     /// ```
     pub fn from_workbook(workbook: Workbook, language_id: &str) -> Result<Model<'_>, String> {
+        Self::from_workbook_impl(workbook, language_id, true)
+    }
+
+    /// Opens a workbook without evaluating formulas or conditional rules yet.
+    pub fn from_workbook_preserving_values(
+        workbook: Workbook,
+        language_id: &str,
+    ) -> Result<Model<'_>, String> {
+        Self::from_workbook_impl(workbook, language_id, false)
+    }
+
+    pub(crate) fn from_workbook_impl(
+        workbook: Workbook,
+        language_id: &str,
+        format: bool,
+    ) -> Result<Model<'_>, String> {
         let parsed_formulas = Vec::new();
         let worksheets = &workbook.worksheets;
 
@@ -1894,6 +1941,9 @@ impl<'a> Model<'a> {
             lambdas: HashMap::new(),
             last_lambda_id: 0,
             evaluation: Evaluation::default(),
+            calculation_mode: crate::CalculationMode::Automatic,
+            calculation_pending: false,
+            formula_steps: None,
             cf_cache: HashMap::new(),
             links: HashMap::new(),
             worksheet_filters: HashMap::new(),
@@ -1901,7 +1951,9 @@ impl<'a> Model<'a> {
 
         model.parse_formulas();
         model.parse_defined_names();
-        model.evaluate_conditional_formatting();
+        if format {
+            model.evaluate_conditional_formatting();
+        }
 
         Ok(model)
     }
@@ -2834,22 +2886,12 @@ impl<'a> Model<'a> {
         formula: &str,
         style: i32,
     ) -> Result<i32, String> {
-        let worksheet = self.workbook.worksheet_mut(sheet)?;
         let cell_reference = CellReferenceRC {
-            sheet: worksheet.get_name(),
+            sheet: self.workbook.worksheet(sheet)?.get_name(),
             row,
             column,
         };
-        let mut parsed_formula = self.parser.parse(formula, &cell_reference);
-        // If the formula fails to parse try adding a parenthesis
-        // SUM(A1:A3  => SUM(A1:A3)
-        if let Node::ParseErrorKind { .. } = parsed_formula {
-            let new_parsed_formula = self.parser.parse(&format!("{formula})"), &cell_reference);
-            match new_parsed_formula {
-                Node::ParseErrorKind { .. } => {}
-                _ => parsed_formula = new_parsed_formula,
-            }
-        }
+        let parsed_formula = self.parse_cell_formula(formula, &cell_reference);
         let static_result = run_static_analysis_on_node(&parsed_formula);
         let is_dynamic = !matches!(static_result, StaticResult::Scalar);
 
@@ -2861,6 +2903,43 @@ impl<'a> Model<'a> {
             worksheet.set_cell_with_formula(row, column, formula_index, style)?;
         }
         Ok(formula_index)
+    }
+
+    /// Parses a typed formula relative to its cell. Non-formula input returns `None`.
+    pub fn parse_user_input_formula(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        input: &str,
+    ) -> Result<Option<Node>, String> {
+        let Some(formula) = self.formula_without_prefix(input) else {
+            return Ok(None);
+        };
+        let context = CellReferenceRC {
+            sheet: self.workbook.worksheet(sheet)?.get_name(),
+            row,
+            column,
+        };
+        let node = self.parse_cell_formula(formula, &context);
+        if matches!(node, Node::ParseErrorKind { .. }) {
+            return Err("Invalid formula.".into());
+        }
+        Ok(Some(node))
+    }
+
+    fn parse_cell_formula(&mut self, formula: &str, context: &CellReferenceRC) -> Node {
+        let mut parsed_formula = self.parser.parse(formula, context);
+        // If the formula fails to parse try adding a parenthesis
+        // SUM(A1:A3  => SUM(A1:A3)
+        if let Node::ParseErrorKind { .. } = parsed_formula {
+            let new_parsed_formula = self.parser.parse(&format!("{formula})"), context);
+            match new_parsed_formula {
+                Node::ParseErrorKind { .. } => {}
+                _ => parsed_formula = new_parsed_formula,
+            }
+        }
+        parsed_formula
     }
 
     /// Registers a parsed formula and returns its index for assigning it to
@@ -2914,28 +2993,22 @@ impl<'a> Model<'a> {
         value: &str,
         style: i32,
     ) -> Result<(), String> {
+        self.workbook.worksheet(sheet)?;
+        let index = self.intern_shared_text(value);
+        self.workbook.worksheet_mut(sheet)?.set_cell_with_string(row, column, index, style)
+    }
+
+    /// Registers literal text and returns its shared string index.
+    pub fn intern_shared_text(&mut self, value: &str) -> i32 {
         match self.shared_strings.get(value) {
-            Some(string_index) => {
-                self.workbook.worksheet_mut(sheet)?.set_cell_with_string(
-                    row,
-                    column,
-                    *string_index as i32,
-                    style,
-                )?;
-            }
+            Some(&index) => index as i32,
             None => {
                 let string_index = self.workbook.shared_strings.len();
                 self.workbook.shared_strings.push(value.to_string());
                 self.shared_strings.insert(value.to_string(), string_index);
-                self.workbook.worksheet_mut(sheet)?.set_cell_with_string(
-                    row,
-                    column,
-                    string_index as i32,
-                    style,
-                )?;
+                string_index as i32
             }
         }
-        Ok(())
     }
 
     fn set_cell_with_boolean(
@@ -3079,12 +3152,15 @@ impl<'a> Model<'a> {
         column: i32,
     ) -> Result<String, String> {
         match self.workbook.worksheet(sheet_index)?.cell(row, column) {
-            Some(cell) => {
-                let format = self.display_number_format(cell.get_style())?;
-                Ok(self.format_cell_value(&cell, format))
-            }
+            Some(cell) => self.format_cached_cell(&cell),
             None => Ok("".to_string()),
         }
+    }
+
+    /// Formats a stored cell value without looking it up again or recalculating.
+    pub fn format_cached_cell(&self, cell: &Cell) -> Result<String, String> {
+        let format = self.display_number_format(cell.get_style())?;
+        Ok(self.format_cell_value(cell, format))
     }
 
     /// Formats a cell using an explicit number format, such as one from a conditional rule.

@@ -95,17 +95,30 @@ impl SheetData {
 
     /// Every row that exists with its number, in ascending order.
     fn rows_in_order(&self) -> impl Iterator<Item = (i32, &Row)> {
+        self.rows_in_order_between(1, LAST_ROW)
+    }
+
+    fn rows_in_order_between(&self, first: i32, last: i32) -> impl Iterator<Item = (i32, &Row)> {
+        let first = first.max(1) as usize;
+        let last = last.clamp(0, LAST_ROW) as usize;
         self.chunks
             .iter()
             .enumerate()
+            .take((last >> CHUNK_BITS) + 1)
+            .skip(first >> CHUNK_BITS)
             .filter_map(|(chunk_index, chunk)| Some((chunk_index, chunk.as_ref()?)))
-            .flat_map(|(chunk_index, chunk)| {
+            .flat_map(move |(chunk_index, chunk)| {
+                let base = chunk_index << CHUNK_BITS;
+                let start = first.saturating_sub(base);
+                let end = (last + 1 - base).min(CHUNK_ROWS);
                 chunk
                     .rows
+                    .get(start..end)
+                    .unwrap_or_default()
                     .iter()
                     .enumerate()
                     .filter_map(move |(index, row)| {
-                        let number = (chunk_index << CHUNK_BITS) | index;
+                        let number = base + start + index;
                         Some((number as i32, row.as_ref()?))
                     })
             })
@@ -177,6 +190,22 @@ impl SheetData {
         true
     }
 
+    /// Resolves a detached text import's string indices and temporary date style.
+    pub fn remap_imported_text(&mut self, shared_indices: &[i32], date_style: i32) {
+        for chunk in self.chunks.iter_mut().flatten() {
+            for row in chunk.rows.iter_mut().flatten() {
+                let Row::Cells(cells) = row else { continue };
+                for (_, cell) in cells {
+                    match cell {
+                        Cell::SharedString { si, .. } => *si = shared_indices[*si as usize],
+                        Cell::NumberCell { s, .. } if *s == -1 => *s = date_style,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     /// Moves independently read rows without copying cells. Overlapping rows
     /// signal an input that must be read as one ordered stream.
     pub fn append_imported_rows(&mut self, other: Self) -> bool {
@@ -215,6 +244,22 @@ impl SheetData {
                 .iter()
                 .map(move |(column, cell)| (row, column, cell))
         })
+    }
+
+    /// The stored cells inside the inclusive rectangle, in worksheet order.
+    pub fn cells_in_rectangle(
+        &self,
+        first_row: i32,
+        first_column: i32,
+        last_row: i32,
+        last_column: i32,
+    ) -> impl Iterator<Item = (i32, i32, Cow<'_, Cell>)> {
+        self.rows_in_order_between(first_row, last_row)
+            .flat_map(move |(row, data)| {
+                data.iter_from(first_column)
+                    .take_while(move |(column, _)| *column <= last_column)
+                    .map(move |(column, cell)| (row, column, cell))
+            })
     }
 
     /// Formula and spill records, with their row and column in worksheet order.

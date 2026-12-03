@@ -200,7 +200,7 @@ impl Cell {
 
 fn formula_value_to_cell_value(v: &FormulaValue, language: &Language) -> CellValue {
     match v {
-        FormulaValue::Unevaluated => CellValue::String("#ERROR!".to_string()),
+        FormulaValue::Unevaluated => CellValue::None,
         FormulaValue::Boolean(b) => CellValue::Boolean(*b),
         FormulaValue::Number(n) => CellValue::Number(*n),
         FormulaValue::Text(s) => CellValue::String(s.clone()),

@@ -1,0 +1,4 @@
+bin.name = "rustcel-case"
+args = ["print-scale"]
+status.code = 0
+fs.sandbox = true

@@ -1,48 +1,74 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+mod advanced_filter_ui;
+mod busy_view;
 mod cell_editor;
 mod conditional_ui;
+mod consolidate_ui;
+mod data_table_ui;
+mod duplicates_ui;
 mod filter_ui;
 mod find_ui;
 mod format_ui;
+mod formula_audit_ui;
+mod formula_errors_ui;
+mod formula_evaluation_ui;
 mod formula_names_ui;
 mod go_to;
-mod grid_style;
+mod goal_seek_ui;
+mod header_footer_ui;
 mod names_ui;
+mod page_break_ui;
+mod page_setup_ui;
+mod print_preview_ui;
+mod print_titles_ui;
+#[cfg(all(test, windows))]
+mod responsiveness_bench;
 mod save_dialog;
+mod scenarios_ui;
 mod selection_names_ui;
 mod selection_summary;
+mod series_ui;
+mod sort_ui;
+mod subtotal_ui;
 mod text_columns_ui;
+mod text_export_ui;
+mod text_import_ui;
 mod ui_preferences;
 mod validation_ui;
+mod watch_ui;
 mod workspace_ui;
 
 use cell_editor::{
-    AfterEdit, CellEditor, EditorCommand, EditorOrigin, EditorStart, SelectedReference,
+    AfterEdit, CellEditor, EditorCommand, EditorOrigin, EditorSelection, EditorStart,
+    SelectedReference,
 };
-use conditional_ui::{ConditionalAction, ConditionalDialog};
+use conditional_ui::{ConditionalAction, ConditionalDialog, HighlightMode};
+use duplicates_ui::{DuplicatesAction, DuplicatesDialog};
 use eframe::egui::{
     self, Align, Color32, Key, Layout, RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2,
 };
 use find_ui::{FindDialog, SearchAction, SearchIntent};
 use format_ui::{FormatAction, FormatDialog};
 use formula_names_ui::FormulaNames;
-use grid_style::{
-    CellAppearance, CellKind, FILTER_ARROW_SPACE, GridCell, RowHeights, VisibleMerges,
-};
 use ironcalc::base::{
-    expressions::utils::number_to_column,
+    expressions::{types::CellReferenceIndex, utils::number_to_column},
+    formula_steps::FormulaSteps,
     types::{Color, SheetState},
     worksheet::NavigationDirection,
 };
 use names_ui::NamesDialog;
+use rustcel::grid_style::{
+    self, CellAppearance, CellKind, FILTER_ARROW_SPACE, GridCell, RowHeights, VisibleMerges,
+};
 use rustcel::{
     book::{
         self, BlockEdit, Book, ClipboardBlock, ColumnEdit, ConditionalEdit, CreateTableEdit,
         DefinedNameEdit, Dimension, DimensionEdit, FileRevision, FillDirection, Filter, FilterEdit,
         FilterTarget, FilterUpdate, GridRange, ListValidationEdit, MergeAction, MergeEdit,
-        MergeOutcome, PrintAreaEdit, RowEdit, RowVisibilityEdit, Scope, SearchAddress, SearchEdit,
-        SheetPosition, SortDirection, SortEdit, SortKey, SortTarget, StyleEdit, TabAction, TabEdit,
-        TextColumnsPlan, TotalFunction, TotalsEdit, TotalsInfo, ValidationConfirmation, ValueEntry,
+        MergeOutcome, PageBreakAction, PageBreakEdit, PageSettingsEdit, PrintRangesEdit, RowEdit,
+        RowVisibilityEdit, Scope, SearchAddress, SearchEdit, SheetPosition, SortAppearance,
+        SortEdit, SortLevel, SortTarget, StyleEdit, TabAction, TabEdit, TextColumnsPlan,
+        TotalFunction, TotalsEdit, TotalsInfo, ValidationConfirmation, ValueEntry,
     },
     filter::{
         DynamicFilter, FilterCondition, FilterData, FilterOperator, FilterSelection, RankFilter,
@@ -51,8 +77,10 @@ use rustcel::{
     filter_picker::FilterPicker,
 };
 use selection_names_ui::SelectionNamesDialog;
+use series_ui::{SeriesAction, SeriesDialog};
+use sort_ui::SortDialog;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -76,7 +104,7 @@ const ACCENT: Color32 = Color32::from_rgb(24, 103, 65);
 const ACCENT_BG: Color32 = Color32::from_rgb(229, 239, 232);
 const LINE: Color32 = Color32::from_gray(219);
 const PAPER: Color32 = Color32::from_gray(244);
-const ROW: f32 = 22.;
+const ROW: f32 = grid_style::DEFAULT_ROW_PIXELS;
 const COL: f32 = 124.;
 const ROW_HEADER_WIDTH: f32 = 40.;
 const COLUMN_HEADER_HEIGHT: f32 = 22.;
@@ -88,14 +116,50 @@ const UNDO_LIMIT: usize = 100;
 enum Finished {
     Opened(Book, PathBuf, Vec<String>, Option<FileRevision>),
     Filtered(Book, book::Result<FilterUpdate>),
+    AdvancedOptions(Book, book::Result<book::AdvancedFilterOptions>),
+    AdvancedFiltered(Book, book::Result<AdvancedOutcome>),
+    ConsolidationPrepared(Book, book::Result<book::ConsolidationPlan>),
+    ConsolidationApplied(Book, book::Result<(BlockEdit, GridRange)>),
+    GoalSearched(Book, book::Result<book::GoalSeekPlan>),
+    GoalApplied(Book, book::Result<(BlockEdit, GridRange)>),
+    DataTablePrepared(Book, book::Result<book::DataTablePlan>),
+    DataTableChanged(Book, book::Result<(BlockEdit, GridRange)>, &'static str),
+    FormulaAudited(Book, book::FormulaAudit, book::AuditStep),
+    FormulaChecked(Book, u32, book::Result<Vec<SearchAddress>>),
+    FormulaEvaluated(Book, CellReferenceIndex, bool, book::Result<FormulaSteps>),
+    CalculationChanged(Book, book::CalculationOptions),
+    Calculated(Book, Option<u32>, bool, book::Result<()>),
+    TextPreview(
+        Book,
+        book::Result<(
+            book::DelimitedSource,
+            book::TextImportOptions,
+            book::TextPreview,
+        )>,
+    ),
+    TextPreviewUpdated(Book, book::Result<book::TextPreview>),
+    TextImported(Book, book::Result<book::ImportedTextEdit>, u32),
+    TextExported(Book, PathBuf, book::Result<book::TextExportReport>),
+    PrintDocumentPrepared(Book, book::Result<book::PrintDocument>),
+    PdfExported(Book, PathBuf, book::Result<usize>),
+    #[cfg(windows)]
+    PrintSubmitted(Book, book::Result<rustcel::native_print::PrintReport>),
+    ScenarioChanged(Book, book::Result<book::ScenarioEdit>, &'static str),
+    ScenarioSummary(Book, book::Result<TabEdit>, u32),
     SheetFiltersCleared(Book, book::Result<Option<book::FilterEdit>>),
     AutoFilter(Book, book::Result<(bool, FilterEdit)>),
     FilterValues(Book, book::Result<FilterPane>),
     FilterColors(Book, book::Result<filter_ui::ColorFilterDialog>),
     SortOptions(Book, book::Result<SortDialog>),
+    SortAppearance(Book, sort_ui::AppearanceKey, book::Result<SortAppearance>),
     Sorted(Book, book::Result<SortEdit>, Instant),
-    Styled(Book, book::Result<StyleEdit>),
+    Styled(Book, book::Result<(StyleEdit, Option<GridRange>)>),
+    ValidationPasted(Book, book::Result<(Option<ListValidationEdit>, GridRange)>),
+    ValidationChecked(Book, u32, bool, book::Result<HashSet<(i32, i32)>>),
     TextColumns(Book, book::Result<TextColumnsPlan>),
+    DuplicateOptions(Book, book::Result<DuplicatesDialog>),
+    DuplicatesRemoved(Book, book::Result<book::DuplicateRemoval>),
+    SeriesFilled(Book, book::Result<(BlockEdit, Option<GridRange>)>),
     Names(
         Book,
         book::Result<Option<DefinedNameEdit>>,
@@ -104,15 +168,30 @@ enum Finished {
     ),
     SelectionNamesPreview(Book, book::Result<book::NamesFromSelection>),
     SelectionNamesApplied(Book, Option<DefinedNameEdit>, usize, usize),
-    Conditional(Book, book::Result<Option<ConditionalEdit>>, &'static str),
+    Conditional(
+        Book,
+        book::Result<Option<ConditionalEdit>>,
+        &'static str,
+        Option<ConditionalDialog>,
+    ),
     Merged(Book, book::Result<MergeOutcome>, GridRange, MergeAction),
     ColumnFitted(Book, i32, book::Result<Option<f32>>),
+    RowsFitted(Book, book::Result<Option<(DimensionEdit, usize)>>),
+    ColumnWidthsPasted(Book, book::Result<Option<DimensionEdit>>),
     RowVisibility(Book, book::Result<Option<RowVisibilityEdit>>, i32, bool),
+    OutlineChanged(Book, book::Result<Option<book::OutlineEdit>>),
     Found(Book, book::Result<Vec<SearchAddress>>, SearchIntent),
+    SpecialSelected(Book, book::Result<book::CellAreas>, go_to::SpecialOptions),
     Replaced(Book, book::Result<SearchEdit>),
     TableOptions(Book, book::Result<TableDialog>),
     TableCreated(Book, book::Result<CreateTableEdit>),
     TotalsChanged(Book, book::Result<Option<TotalsEdit>>),
+    SubtotalOptions(Book, book::Result<subtotal_ui::Dialog>),
+    SubtotalsChanged(
+        Book,
+        book::Result<(SheetEdit, String)>,
+        Option<(Filter, Vec<i32>)>,
+    ),
     Tabs(Book, book::Result<Option<TabEdit>>, u32),
     SheetStructure(
         Book,
@@ -129,6 +208,7 @@ enum Finished {
         book::Result<(BlockEdit, Option<GridRange>)>,
         &'static str,
     ),
+    SelectionEntry(Book, book::Result<ValueEntry>, CellEditor),
     History(
         Book,
         HistoryEntry,
@@ -146,6 +226,12 @@ enum Finished {
     Error(String),
 }
 
+enum AdvancedOutcome {
+    InPlace(FilterUpdate),
+    Copied(BlockEdit, GridRange),
+    Review(advanced_filter_ui::CopyReview),
+}
+
 struct DeletedResult {
     edit: RowEdit,
     view: Option<(Filter, Vec<i32>)>,
@@ -153,10 +239,25 @@ struct DeletedResult {
 }
 
 struct DeleteDialog {
-    selected: Range<usize>,
+    selected: DeletionRows,
     selection_only: bool,
     scope: Scope,
     keep_filter: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DeletionRows {
+    Span(Range<usize>),
+    Exact(Vec<i32>),
+}
+
+impl DeletionRows {
+    fn as_slice<'a>(&'a self, visible: &'a [i32]) -> &'a [i32] {
+        match self {
+            Self::Span(range) => visible.get(range.clone()).unwrap_or_default(),
+            Self::Exact(rows) => rows,
+        }
+    }
 }
 
 struct MergeConfirmation {
@@ -197,12 +298,21 @@ enum SheetEdit {
     Search(SearchEdit),
     Table(CreateTableEdit),
     Totals(TotalsEdit),
+    Subtotals(book::SubtotalEdit),
     Tabs(TabEdit),
+    Scenario(book::ScenarioEdit),
     Filter(FilterEdit),
     RowVisibility(RowVisibilityEdit),
     Dimension(DimensionEdit),
-    PrintArea(PrintAreaEdit),
+    Outline(book::OutlineEdit),
+    PrintRanges(PrintRangesEdit),
+    PageSettings(PageSettingsEdit),
+    PageBreaks(PageBreakEdit),
     Names(DefinedNameEdit),
+    Watches(book::WatchEdit),
+    FormulaErrors(book::FormulaErrorEdit),
+    CalculationOptions(book::CalculationOptions),
+    TextImported(book::ImportedTextEdit),
     Panes {
         sheet: usize,
         rows: i32,
@@ -217,6 +327,14 @@ enum SheetEdit {
         sheet: u32,
         visible: bool,
     },
+    ShowFormulas {
+        sheet: u32,
+        show: bool,
+    },
+    PageBreakView {
+        sheet: u32,
+        enabled: bool,
+    },
 }
 
 impl SheetEdit {
@@ -224,14 +342,35 @@ impl SheetEdit {
         match self {
             Self::Rows(edit) => edit.swap(book),
             Self::Dimension(edit) => edit.swap(book),
-            Self::PrintArea(edit) => edit.swap(book),
+            Self::Outline(edit) => edit.swap(book),
+            Self::Subtotals(edit) => edit.swap(book),
+            Self::PrintRanges(edit) => edit.swap(book),
+            Self::PageSettings(edit) => edit.swap(book),
+            Self::PageBreaks(edit) => edit.swap(book),
             Self::Names(edit) => {
                 edit.swap(book);
                 Ok(())
             }
+            Self::Watches(edit) => {
+                edit.swap(book);
+                Ok(())
+            }
+            Self::FormulaErrors(edit) => {
+                edit.swap(book);
+                Ok(())
+            }
+            Self::CalculationOptions(options) => {
+                book.swap_calculation_options(options);
+                Ok(())
+            }
+            Self::TextImported(edit) => edit.swap(book),
             Self::Columns(edit) => edit.swap(book),
             Self::Sort(edit) => edit.swap(book),
             Self::Tabs(edit) => edit.swap(book),
+            Self::Scenario(edit) => {
+                edit.swap(book);
+                Ok(())
+            }
             Self::Totals(edit) => edit.swap(book),
             Self::Conditional(edit) => edit.swap(book),
             Self::Validation(edit) => {
@@ -296,6 +435,14 @@ impl SheetEdit {
                 *visible = book.set_sheet_headings(*sheet, *visible)?;
                 Ok(())
             }
+            Self::ShowFormulas { sheet, show } => {
+                *show = book.set_sheet_show_formulas(*sheet, *show)?;
+                Ok(())
+            }
+            Self::PageBreakView { sheet, enabled } => {
+                *enabled = book.set_sheet_page_break_preview(*sheet, *enabled)?;
+                Ok(())
+            }
         }
     }
 }
@@ -312,16 +459,18 @@ struct EditHistory {
     redo: Vec<HistoryEntry>,
     current: u64,
     saved: u64,
+    calculated_since_save: bool,
     next: u64,
 }
 
 impl EditHistory {
     fn is_dirty(&self) -> bool {
-        self.current != self.saved
+        self.current != self.saved || self.calculated_since_save
     }
 
     fn mark_saved(&mut self) {
         self.saved = self.current;
+        self.calculated_since_save = false;
     }
 
     fn record(&mut self, edit: Option<SheetEdit>) {
@@ -384,6 +533,52 @@ fn clipboard_sequence() -> Option<u32> {
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasteChoice {
+    All,
+    AllExceptBorders,
+    Formulas,
+    Values,
+    FormulasAndNumberFormats,
+    ValuesAndNumberFormats,
+    Formats,
+    Validation,
+    ColumnWidths,
+    Link,
+}
+
+impl PasteChoice {
+    fn arithmetic_content(self) -> Option<book::PasteContent> {
+        use book::PasteContent;
+        Some(match self {
+            Self::All => PasteContent::All,
+            Self::AllExceptBorders => PasteContent::AllExceptBorders,
+            Self::Values => PasteContent::Values,
+            Self::Formulas => PasteContent::Formulas,
+            Self::ValuesAndNumberFormats => PasteContent::ValuesAndNumberFormats,
+            Self::FormulasAndNumberFormats => PasteContent::FormulasAndNumberFormats,
+            _ => return None,
+        })
+    }
+}
+
+enum PasteSource {
+    Text(String),
+    Cells(Arc<ClipboardBlock>, PasteChoice, book::PasteOptions),
+    Arithmetic(
+        Arc<ClipboardBlock>,
+        book::PasteContent,
+        book::PasteOptions,
+        book::PasteOperation,
+    ),
+}
+
+struct PasteSpecial {
+    choice: PasteChoice,
+    options: book::PasteOptions,
+    operation: Option<book::PasteOperation>,
+}
+
 struct FilterPane {
     picker: FilterPicker,
     keyboard: filter_ui::PickerKeyboard,
@@ -423,13 +618,6 @@ enum ConditionSelection {
     Text(TextCondition),
     Rank(RankFilter),
     Dynamic(DynamicFilter),
-}
-
-struct SortDialog {
-    target: SortTarget,
-    columns: Vec<(i32, String)>,
-    primary: SortKey,
-    secondary: Option<SortKey>,
 }
 
 struct TableDialog {
@@ -543,6 +731,7 @@ enum HeaderCommand {
     Edit(StructureAxis, i32, i32, StructureAction),
     Dimension(Dimension, i32),
     FitColumn(i32),
+    FitRows(i32),
     Visibility(StructureAxis, i32, i32, bool),
 }
 
@@ -550,42 +739,6 @@ struct StructureResult {
     edit: SheetEdit,
     count: usize,
     view: Option<(Filter, Vec<i32>)>,
-}
-
-fn select_sort_column(
-    ui: &mut egui::Ui,
-    id: &'static str,
-    key: &mut SortKey,
-    columns: &[(i32, String)],
-    exclude: Option<i32>,
-) {
-    let selected = columns
-        .iter()
-        .find(|(column, _)| *column == key.column)
-        .map_or("", |(_, label)| label.as_str());
-    ui.horizontal(|ui| {
-        egui::ComboBox::from_id_salt((id, "column"))
-            .selected_text(selected)
-            .width(180.)
-            .show_ui(ui, |ui| {
-                for (column, label) in columns
-                    .iter()
-                    .filter(|(column, _)| Some(*column) != exclude)
-                {
-                    ui.selectable_value(&mut key.column, *column, label);
-                }
-            });
-        egui::ComboBox::from_id_salt((id, "direction"))
-            .selected_text(if key.direction == SortDirection::Ascending {
-                "Crescente"
-            } else {
-                "Decrescente"
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut key.direction, SortDirection::Ascending, "Crescente");
-                ui.selectable_value(&mut key.direction, SortDirection::Descending, "Decrescente");
-            });
-    });
 }
 
 fn comparison_label(data: FilterData, operator: FilterOperator) -> &'static str {
@@ -617,11 +770,13 @@ struct App {
     sheet: u32,
     active: (i32, i32),
     selection_anchor: Option<(i32, i32)>,
+    selection_areas: Option<Arc<book::CellAreas>>,
     selection_end: (i32, i32),
     dragging_selection: bool,
     selection_summary: Option<((u32, GridRange), selection_summary::SummaryScan)>,
     header_resize: Option<workspace_ui::HeaderResize>,
     clipboard: Option<(u32, Arc<ClipboardBlock>)>,
+    paste_special: Option<PasteSpecial>,
     input: String,
     formula_drag: Option<(f32, f32)>,
     cell_editor: Option<CellEditor>,
@@ -634,6 +789,17 @@ struct App {
     color_filter: Option<filter_ui::ColorFilterDialog>,
     conditions: Option<ConditionDialog>,
     sort_dialog: Option<SortDialog>,
+    advanced_filter_dialog: Option<advanced_filter_ui::Dialog>,
+    consolidate_dialog: Option<consolidate_ui::Dialog>,
+    goal_seek_dialog: Option<goal_seek_ui::Dialog>,
+    data_table_dialog: Option<data_table_ui::Dialog>,
+    formula_audit: formula_audit_ui::AuditView,
+    formula_checker: Option<formula_errors_ui::Checker>,
+    formula_evaluation: Option<formula_evaluation_ui::Dialog>,
+    watch_window: watch_ui::WatchWindow,
+    scenarios_dialog: Option<scenarios_ui::Dialog>,
+    duplicates_dialog: Option<DuplicatesDialog>,
+    series_dialog: Option<SeriesDialog>,
     format_dialog: Option<FormatDialog>,
     conditional_dialog: Option<ConditionalDialog>,
     dimension_dialog: Option<DimensionDialog>,
@@ -646,6 +812,11 @@ struct App {
     address_draft: Option<String>,
     table_dialog: Option<TableDialog>,
     totals_dialog: Option<TotalsDialog>,
+    subtotal_dialog: Option<subtotal_ui::Dialog>,
+    print_titles: Option<print_titles_ui::Dialog>,
+    page_setup: Option<page_setup_ui::Dialog>,
+    print_preview: Option<print_preview_ui::Dialog>,
+    page_break_view: page_break_ui::View,
     tab_dialog: Option<TabDialog>,
     tab_drag: Option<u32>,
     tab_divider_drag: Option<(f32, f32)>,
@@ -659,11 +830,16 @@ struct App {
     validation_choices: Option<ValidationPicker>,
     validation_confirmation: Option<PendingValidation>,
     validation_setup: Option<ValidationDialog>,
+    validation_prompt_dismissed: Option<(u32, (i32, i32))>,
+    validation_circles: HashMap<u32, ValidationCircles>,
     text_columns: Option<SplitDialog>,
     text_columns_review: Option<TextColumnsPlan>,
     history: EditHistory,
     task: Option<Receiver<Finished>>,
     opening_workbook: Option<WorkbookProgress<book::OpenProgress>>,
+    text_import_dialog: Option<text_import_ui::Dialog>,
+    text_export_dialog: Option<text_export_ui::Dialog>,
+    text_file_progress: Option<Arc<std::sync::atomic::AtomicU8>>,
     saving_workbook: Option<WorkbookProgress<book::SaveProgress>>,
     status: String,
     busy: &'static str,
@@ -678,6 +854,10 @@ struct App {
     pending_transition: Option<WorkbookTransition>,
     allow_close: bool,
     measure_delete: Option<(PathBuf, bool)>,
+    busy_started: Option<Instant>,
+    last_grid: busy_view::PanelView,
+    last_tabs: busy_view::PanelView,
+    last_grid_zoom: u16,
     measurement: Option<serde_json::Value>,
 }
 
@@ -685,6 +865,11 @@ struct PendingValidation {
     confirmation: ValidationConfirmation,
     inline: Option<AfterEdit>,
     transition: Option<WorkbookTransition>,
+}
+
+struct ValidationCircles {
+    revision: Option<u64>,
+    cells: HashSet<(i32, i32)>,
 }
 
 #[derive(Default)]
@@ -719,10 +904,14 @@ fn blank_workspace() -> Book {
     book
 }
 
-fn grid_column_width(worksheet: &ironcalc::base::types::Worksheet, column: i32) -> f32 {
+fn grid_column_width(
+    worksheet: &ironcalc::base::types::Worksheet,
+    column: i32,
+    column_scale: f32,
+) -> f32 {
     let width = worksheet.get_column_width(column).unwrap_or(f64::from(COL)) as f32;
     if width > 0. {
-        Dimension::Column(column).clamp_pixels(width)
+        Dimension::Column(column).clamp_pixels(width) * column_scale
     } else {
         0.
     }
@@ -757,11 +946,13 @@ impl App {
             sheet: 0,
             active: (1, 1),
             selection_anchor: None,
+            selection_areas: None,
             selection_end: (1, 1),
             dragging_selection: false,
             selection_summary: None,
             header_resize: None,
             clipboard: None,
+            paste_special: None,
             input: String::new(),
             formula_drag: None,
             cell_editor: None,
@@ -774,6 +965,17 @@ impl App {
             color_filter: None,
             conditions: None,
             sort_dialog: None,
+            advanced_filter_dialog: None,
+            consolidate_dialog: None,
+            goal_seek_dialog: None,
+            data_table_dialog: None,
+            formula_audit: formula_audit_ui::AuditView::default(),
+            formula_checker: None,
+            formula_evaluation: None,
+            watch_window: watch_ui::WatchWindow::default(),
+            scenarios_dialog: None,
+            duplicates_dialog: None,
+            series_dialog: None,
             format_dialog: None,
             conditional_dialog: None,
             dimension_dialog: None,
@@ -786,6 +988,11 @@ impl App {
             address_draft: None,
             table_dialog: None,
             totals_dialog: None,
+            subtotal_dialog: None,
+            print_titles: None,
+            page_setup: None,
+            print_preview: None,
+            page_break_view: page_break_ui::View::default(),
             tab_dialog: None,
             tab_drag: None,
             tab_divider_drag: None,
@@ -799,11 +1006,16 @@ impl App {
             validation_choices: None,
             validation_confirmation: None,
             validation_setup: None,
+            validation_prompt_dismissed: None,
+            validation_circles: HashMap::new(),
             text_columns: None,
             text_columns_review: None,
             history: EditHistory::default(),
             task: None,
             opening_workbook: None,
+            text_import_dialog: None,
+            text_export_dialog: None,
+            text_file_progress: None,
             saving_workbook: None,
             status: "Pronto".into(),
             busy: "",
@@ -818,6 +1030,10 @@ impl App {
             pending_transition: None,
             allow_close: false,
             measure_delete: measurement.map(|path| (path, false)),
+            busy_started: None,
+            last_grid: busy_view::PanelView::default(),
+            last_tabs: busy_view::PanelView::default(),
+            last_grid_zoom: book::DEFAULT_ZOOM,
             measurement: None,
         };
         if let Some(path) = path {
@@ -885,8 +1101,13 @@ impl App {
         let (send, recv) = mpsc::channel();
         self.task = Some(recv);
         self.busy = label;
+        self.busy_started = Some(Instant::now());
+        ctx.request_repaint();
         std::thread::spawn(move || {
-            let _ = send.send(job());
+            if let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                let _ = send.send(result);
+            }
+            drop(send);
             ctx.request_repaint();
         });
     }
@@ -933,7 +1154,9 @@ impl App {
             }
         };
         self.task = None;
+        self.busy_started = None;
         self.opening_workbook = None;
+        self.text_file_progress = None;
         self.saving_workbook = None;
         self.selection_summary = None;
         match result {
@@ -985,6 +1208,294 @@ impl App {
                         }
                     }
                     Err(err) => self.status = err,
+                }
+            }
+            Finished::AdvancedOptions(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(options) => {
+                        self.advanced_filter_dialog = Some(advanced_filter_ui::Dialog::new(options))
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+            Finished::AdvancedFiltered(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(AdvancedOutcome::InPlace((view, edit))) => {
+                        let count = view.as_ref().map_or(0, |(_, rows)| rows.len());
+                        self.advanced_filter_dialog = None;
+                        self.set_restored_view(view);
+                        self.load_active();
+                        if let Some(edit) = edit {
+                            self.history.record(Some(SheetEdit::Filter(edit)));
+                        }
+                        self.status = format!("Filtro avançado · {count} registros visíveis");
+                    }
+                    Ok(AdvancedOutcome::Copied(edit, range)) => {
+                        self.advanced_filter_dialog = None;
+                        self.finish_block_edit(
+                            edit,
+                            Some(range),
+                            "Resultado do filtro avançado copiado",
+                        );
+                    }
+                    Ok(AdvancedOutcome::Review(review)) => {
+                        if let Some(dialog) = &mut self.advanced_filter_dialog {
+                            dialog.review = Some(review);
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.advanced_filter_dialog {
+                            dialog.error = Some(error.clone());
+                        }
+                        self.status = error;
+                    }
+                }
+            }
+            Finished::ConsolidationPrepared(model, result) => {
+                self.model = Some(model);
+                if let Some(dialog) = &mut self.consolidate_dialog {
+                    match result {
+                        Ok(plan) if plan.overwrites == 0 => {
+                            self.apply_consolidation(ctx, plan, false)
+                        }
+                        Ok(plan) => dialog.review = Some(plan),
+                        Err(error) => dialog.error = Some(error),
+                    }
+                }
+            }
+            Finished::ConsolidationApplied(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok((edit, range)) => {
+                        self.consolidate_dialog = None;
+                        self.finish_block_edit(edit, Some(range), "Dados consolidados");
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.consolidate_dialog {
+                            dialog.error = Some(error);
+                        }
+                    }
+                }
+            }
+            Finished::GoalSearched(model, result) => {
+                self.model = Some(model);
+                if let Some(dialog) = &mut self.goal_seek_dialog {
+                    match result {
+                        Ok(plan) => dialog.plan = Some(plan),
+                        Err(error) => dialog.error = Some(error),
+                    }
+                }
+            }
+            Finished::GoalApplied(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok((edit, range)) => {
+                        self.goal_seek_dialog = None;
+                        self.finish_block_edit(edit, Some(range), "Valor da meta aplicado");
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.goal_seek_dialog {
+                            dialog.error = Some(error);
+                        }
+                    }
+                }
+            }
+            Finished::DataTablePrepared(model, result) => {
+                self.model = Some(model);
+                if let Some(dialog) = &mut self.data_table_dialog {
+                    match result {
+                        Ok(plan) if plan.overwrites == 0 => self.apply_data_table(ctx, plan, false),
+                        Ok(plan) => dialog.review = Some(plan),
+                        Err(error) => dialog.error = Some(error),
+                    }
+                }
+            }
+            Finished::DataTableChanged(model, result, status) => {
+                self.model = Some(model);
+                match result {
+                    Ok((edit, range)) => {
+                        self.data_table_dialog = None;
+                        self.finish_block_edit(edit, Some(range), status);
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.data_table_dialog {
+                            dialog.error = Some(error);
+                        }
+                    }
+                }
+            }
+            Finished::FormulaAudited(model, trace, step) => {
+                self.model = Some(model);
+                self.finish_formula_audit(trace, step);
+            }
+            Finished::FormulaChecked(model, sheet, result) => {
+                self.model = Some(model);
+                self.finish_formula_check(sheet, result);
+            }
+            Finished::FormulaEvaluated(model, cell, enter, result) => {
+                self.model = Some(model);
+                self.finish_formula_evaluation(cell, enter, result);
+            }
+            Finished::TextPreview(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok((source, options, preview)) => {
+                        self.text_import_dialog =
+                            Some(text_import_ui::Dialog::new(source, options, preview));
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+            Finished::TextPreviewUpdated(model, result) => {
+                self.model = Some(model);
+                if let Some(dialog) = &mut self.text_import_dialog {
+                    dialog.set_preview(result);
+                }
+            }
+            Finished::TextImported(model, result, previous_id) => {
+                self.model = Some(model);
+                match result {
+                    Ok(edit) => {
+                        let mut status =
+                            format!("{} registros importados · Ctrl+Z para desfazer", edit.rows);
+                        if edit.retained > 0 {
+                            status.push_str(&format!(
+                                " · {} valores mantidos como texto",
+                                edit.retained
+                            ));
+                        }
+                        self.history.record(Some(SheetEdit::TextImported(edit)));
+                        self.text_import_dialog = None;
+                        self.finish_tab_change(previous_id);
+                        self.status = status;
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.text_import_dialog {
+                            dialog.failed(error);
+                        }
+                    }
+                }
+            }
+            Finished::TextExported(model, path, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(report) => {
+                        self.text_export_dialog = None;
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        self.status = format!(
+                            "{} linhas × {} colunas exportadas · {name}",
+                            report.rows, report.columns
+                        );
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.text_export_dialog {
+                            dialog.error = Some(error);
+                        }
+                    }
+                }
+            }
+            Finished::PrintDocumentPrepared(model, result) => {
+                self.model = Some(model);
+                if let Some(dialog) = &mut self.print_preview {
+                    dialog.set_document(result);
+                }
+            }
+            Finished::PdfExported(model, path, result) => {
+                self.model = Some(model);
+                let notice = result.map(|count| {
+                    let file = path.file_name().unwrap_or_default().to_string_lossy();
+                    if count == 1 {
+                        format!("Uma página exportada · {file}")
+                    } else {
+                        format!("{count} páginas exportadas · {file}")
+                    }
+                });
+                if let Ok(status) = &notice {
+                    self.status = status.clone();
+                }
+                if let Some(dialog) = &mut self.print_preview {
+                    dialog.pdf_notice = Some(notice);
+                }
+            }
+            #[cfg(windows)]
+            Finished::PrintSubmitted(model, result) => {
+                self.model = Some(model);
+                let notice = result.map(|report| {
+                    if report.pages == 1 {
+                        format!("Uma página enviada para {}", report.printer)
+                    } else {
+                        format!("{} páginas enviadas para {}", report.pages, report.printer)
+                    }
+                });
+                if let Ok(status) = &notice {
+                    self.status = status.clone();
+                }
+                if let Some(dialog) = &mut self.print_preview {
+                    dialog.pdf_notice = Some(notice);
+                }
+            }
+            Finished::CalculationChanged(model, previous) => {
+                self.model = Some(model);
+                self.history
+                    .record(Some(SheetEdit::CalculationOptions(previous)));
+                self.finish_calculation("Opções de cálculo atualizadas");
+            }
+            Finished::Calculated(model, sheet, has_formulas, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(()) => {
+                        for audit in self.validation_circles.values_mut() {
+                            audit.revision = None;
+                        }
+                        self.history.calculated_since_save |=
+                            has_formulas && self.limitations.is_empty();
+                        self.finish_calculation(if sheet.is_some() {
+                            "Planilha recalculada"
+                        } else {
+                            "Pasta de trabalho recalculada"
+                        });
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+            Finished::ScenarioChanged(model, result, status) => {
+                let selected = model.selected_scenario(self.sheet);
+                self.model = Some(model);
+                match result {
+                    Ok(edit) => {
+                        if edit.changed_table_view() {
+                            self.filter = self.model.as_ref().unwrap().saved_view(self.sheet);
+                        }
+                        self.history.record(Some(SheetEdit::Scenario(edit)));
+                        if let Some(dialog) = &mut self.scenarios_dialog {
+                            dialog.committed(selected);
+                        }
+                        self.load_active();
+                        self.status = format!("{status} · Ctrl+Z para desfazer");
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.scenarios_dialog {
+                            dialog.error = Some(error);
+                        }
+                    }
+                }
+            }
+            Finished::ScenarioSummary(model, result, previous_id) => {
+                self.model = Some(model);
+                match result {
+                    Ok(edit) => {
+                        self.scenarios_dialog = None;
+                        self.history.record(Some(SheetEdit::Tabs(edit)));
+                        self.finish_tab_change(previous_id);
+                        self.status = "Resumo de cenários criado · Ctrl+Z para desfazer".into();
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.scenarios_dialog {
+                            dialog.error = Some(error);
+                        }
+                    }
                 }
             }
             Finished::SheetFiltersCleared(model, result) => {
@@ -1042,33 +1553,123 @@ impl App {
                     Err(err) => self.status = err,
                 }
             }
+            Finished::SortAppearance(model, key, result) => {
+                self.model = Some(model);
+                if let Some(dialog) = &mut self.sort_dialog {
+                    let appearance = result.unwrap_or_else(|error| {
+                        self.status = error;
+                        SortAppearance::default()
+                    });
+                    dialog.load(key, appearance);
+                }
+            }
             Finished::Sorted(model, result, started) => {
                 self.model = Some(model);
                 match result {
                     Ok(edit) if edit.changed() => {
+                        let grouped_rows = edit.moves_grouped_rows();
+                        let grouped_columns = edit.moves_grouped_columns();
+                        let records = match (edit.orientation(), grouped_rows || grouped_columns) {
+                            (book::SortOrientation::Rows, true) => "linhas classificadas em grupos",
+                            (book::SortOrientation::Rows, false) => "linhas visíveis classificadas",
+                            (book::SortOrientation::Columns, true) => {
+                                "colunas classificadas em grupos"
+                            }
+                            (book::SortOrientation::Columns, false) => {
+                                "colunas visíveis classificadas"
+                            }
+                        };
                         self.status = format!(
-                            "{} linhas visíveis classificadas em {:.0} ms · Ctrl+Z para desfazer",
-                            edit.row_count(),
+                            "{} {records} em {:.0} ms · Ctrl+Z para desfazer",
+                            edit.record_count(),
                             started.elapsed().as_secs_f64() * 1000.
                         );
                         self.history.record(Some(SheetEdit::Sort(edit)));
-                        self.load_active();
+                        if grouped_rows {
+                            self.refresh_row_visibility(None);
+                        } else {
+                            if grouped_columns {
+                                self.select_visible_column();
+                            }
+                            self.load_active();
+                        }
                     }
-                    Ok(_) => self.status = "A ordem das linhas foi mantida.".into(),
+                    Ok(edit) => {
+                        self.status = if edit.orientation() == book::SortOrientation::Columns {
+                            "A ordem das colunas foi mantida.".into()
+                        } else {
+                            "A ordem das linhas foi mantida.".into()
+                        };
+                    }
                     Err(err) => self.status = err,
+                }
+            }
+            Finished::SpecialSelected(model, result, options) => {
+                self.model = Some(model);
+                match result {
+                    Ok(areas) => {
+                        self.select_areas(areas, options.mode == go_to::SpecialMode::Visible)
+                    }
+                    Err(error) => {
+                        self.status = error.clone();
+                        self.go_to_dialog = Some(go_to::Dialog::special_with(options, Some(error)));
+                    }
                 }
             }
             Finished::Styled(model, result) => {
                 self.model = Some(model);
                 match result {
-                    Ok(edit) if !edit.is_empty() => {
+                    Ok((edit, range)) if !edit.is_empty() => {
                         self.status =
                             format!("{} células formatadas · Ctrl+Z para desfazer", edit.len());
                         self.history.record(Some(SheetEdit::Style(edit)));
+                        if let Some(range) = range {
+                            self.select_cell((range.top, range.left), false);
+                            self.select_cell((range.bottom, range.right), true);
+                        }
                         self.load_active();
                     }
                     Ok(_) => self.status = "O formato selecionado já está aplicado.".into(),
                     Err(err) => self.status = err,
+                }
+            }
+            Finished::ValidationPasted(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok((Some(edit), range)) => {
+                        self.history.record(Some(SheetEdit::Validation(edit)));
+                        self.select_cell((range.top, range.left), false);
+                        self.select_cell((range.bottom, range.right), true);
+                        self.load_active();
+                        self.status = "Validação colada · Ctrl+Z para desfazer".into();
+                    }
+                    Ok((None, _)) => self.status = "A validação foi mantida.".into(),
+                    Err(error) => self.status = error,
+                }
+            }
+            Finished::ValidationChecked(model, id, requested, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(cells) => {
+                        if requested {
+                            self.status = match cells.len() {
+                                0 => "Nenhum dado inválido encontrado.".into(),
+                                1 => "1 célula com dado inválido.".into(),
+                                count => format!("{count} células com dados inválidos."),
+                            };
+                        }
+                        self.validation_circles.insert(
+                            id,
+                            ValidationCircles {
+                                revision: Some(self.history.current),
+                                cells,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        self.validation_circles.remove(&id);
+                        self.status = error;
+                    }
                 }
             }
             Finished::TextColumns(model, result) => {
@@ -1082,6 +1683,60 @@ impl App {
                         } else {
                             self.status = error;
                         }
+                    }
+                }
+            }
+            Finished::DuplicateOptions(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(dialog) => {
+                        self.duplicates_dialog = Some(dialog);
+                        self.status = "Escolha as colunas para comparar.".into();
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+            Finished::DuplicatesRemoved(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(result) => {
+                        if let Some(dialog) = &mut self.duplicates_dialog {
+                            dialog.result = Some((result.removed, result.remaining));
+                        }
+                        let summary = duplicates_ui::summary(result.removed, result.remaining);
+                        if let Some(edit) = result.edit {
+                            self.history.record(Some(SheetEdit::Rows(edit)));
+                            self.selection_summary = None;
+                            let book = self.model.as_ref().unwrap();
+                            self.filter = book
+                                .saved_view_at(self.sheet, self.active.0, self.active.1)
+                                .or_else(|| book.saved_view(self.sheet));
+                            self.refresh_row_visibility(None);
+                            self.status = format!("{summary} · Ctrl+Z para desfazer");
+                        } else {
+                            self.status = summary;
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.duplicates_dialog {
+                            dialog.error = Some(error.clone());
+                        }
+                        self.status = error;
+                    }
+                }
+            }
+            Finished::SeriesFilled(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok((edit, range)) => {
+                        self.series_dialog = None;
+                        self.finish_block_edit(edit, range, "Série preenchida");
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = &mut self.series_dialog {
+                            dialog.error = Some(error.clone());
+                        }
+                        self.status = error;
                     }
                 }
             }
@@ -1134,7 +1789,7 @@ impl App {
                     self.status = "Os nomes existentes foram mantidos.".into();
                 }
             }
-            Finished::Conditional(model, result, description) => {
+            Finished::Conditional(model, result, description, draft) => {
                 self.model = Some(model);
                 match result {
                     Ok(Some(edit)) => {
@@ -1142,7 +1797,13 @@ impl App {
                         self.status = format!("{description} · Ctrl+Z para desfazer");
                     }
                     Ok(None) => self.status = "A regra foi mantida.".into(),
-                    Err(error) => self.status = error,
+                    Err(error) => {
+                        if let Some(mut draft) = draft {
+                            draft.report_error(error.clone());
+                            self.conditional_dialog = Some(draft);
+                        }
+                        self.status = error;
+                    }
                 }
             }
             Finished::Merged(model, result, range, action) => {
@@ -1243,6 +1904,25 @@ impl App {
                     Err(error) => self.status = error,
                 }
             }
+            Finished::SubtotalOptions(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(dialog) => self.subtotal_dialog = Some(dialog),
+                    Err(error) => self.status = error,
+                }
+            }
+            Finished::SubtotalsChanged(model, result, view) => {
+                self.model = Some(model);
+                match result {
+                    Ok((edit, status)) => {
+                        self.set_restored_view(view);
+                        self.load_active();
+                        self.status = status;
+                        self.history.record(Some(edit));
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
             Finished::SheetStructure(model, result, axis, action, first, started) => {
                 self.model = Some(model);
                 match result {
@@ -1323,6 +2003,35 @@ impl App {
                     Err(err) => self.status = err,
                 }
             }
+            Finished::ColumnWidthsPasted(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(Some(edit)) => {
+                        self.history.record(Some(SheetEdit::Dimension(edit)));
+                        self.load_active();
+                        self.status = "Larguras coladas · Ctrl+Z para desfazer".into();
+                    }
+                    Ok(None) => self.status = "As larguras já estão aplicadas.".into(),
+                    Err(error) => self.status = error,
+                }
+            }
+            Finished::RowsFitted(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(Some((edit, count))) => {
+                        self.refresh_row_heights();
+                        self.keep_scroll_position();
+                        self.history.record(Some(SheetEdit::Dimension(edit)));
+                        self.status = if count == 1 {
+                            "Altura de 1 linha ajustada ao conteúdo.".into()
+                        } else {
+                            format!("Altura de {count} linhas ajustada ao conteúdo.")
+                        };
+                    }
+                    Ok(None) => self.status = "As alturas já estão ajustadas ao conteúdo.".into(),
+                    Err(error) => self.status = error,
+                }
+            }
             Finished::ColumnFitted(model, column, result) => {
                 let before = model
                     .get_column_width(self.sheet, column)
@@ -1359,21 +2068,32 @@ impl App {
             Finished::BlockEdited(model, result, action) => {
                 self.model = Some(model);
                 match result {
-                    Ok((edit, range)) if !edit.is_empty() => {
-                        self.status =
-                            format!("{action} · {} células · Ctrl+Z para desfazer", edit.len());
-                        if edit.changed_table_view() {
-                            self.filter = self.model.as_ref().unwrap().saved_view(self.sheet);
-                        }
-                        self.history.record(Some(SheetEdit::Cells(edit)));
-                        if let Some(range) = range {
-                            self.select_cell((range.top, range.left), false);
-                            self.select_cell((range.bottom, range.right), true);
-                        }
-                        self.load_active();
+                    Ok((edit, range)) => self.finish_block_edit(edit, range, action),
+                    Err(error) => self.status = error,
+                }
+            }
+            Finished::SelectionEntry(model, result, mut editor) => {
+                self.model = Some(model);
+                match result {
+                    Ok(ValueEntry::Applied(Some(edit))) => {
+                        self.finish_block_edit(edit, None, "Seleção preenchida")
                     }
-                    Ok(_) => self.status = "Nenhuma célula foi alterada.".into(),
-                    Err(err) => self.status = err,
+                    Ok(ValueEntry::Applied(None) | ValueEntry::Unchanged) => {
+                        self.status = "Nenhuma célula foi alterada.".into();
+                    }
+                    Ok(ValueEntry::Confirm(confirmation)) => {
+                        self.validation_confirmation = Some(PendingValidation {
+                            confirmation,
+                            inline: None,
+                            transition: None,
+                        });
+                    }
+                    Err(error) => {
+                        self.status = error.clone();
+                        editor.error = Some(error);
+                        self.cell_editor = Some(editor);
+                        ctx.memory_mut(|memory| memory.request_focus(CellEditor::id()));
+                    }
                 }
             }
             Finished::Deleted(model, result, count, started) => {
@@ -1445,6 +2165,20 @@ impl App {
                     }
                 }
             }
+            Finished::OutlineChanged(model, result) => {
+                self.model = Some(model);
+                match result {
+                    Ok(Some(edit)) => {
+                        self.history.record(Some(SheetEdit::Outline(edit)));
+                        self.refresh_row_visibility(None);
+                        self.select_visible_column();
+                        self.status =
+                            "Estrutura de tópicos atualizada · Ctrl+Z para desfazer".into();
+                    }
+                    Ok(None) => self.status = "Estrutura de tópicos sem alterações.".into(),
+                    Err(error) => self.status = error,
+                }
+            }
             Finished::History(model, entry, redo, view, previous_id, result) => {
                 self.model = Some(model);
                 let edit = &entry.edit;
@@ -1454,17 +2188,26 @@ impl App {
                         | SheetEdit::Columns(_)
                         | SheetEdit::Table(_)
                         | SheetEdit::Filter(_)
+                        | SheetEdit::Subtotals(_)
                 );
-                let update_table_view =
-                    matches!(edit, SheetEdit::Cells(cells) if cells.changed_table_view());
+                let update_table_view = matches!(edit, SheetEdit::Cells(cells) if cells.changed_table_view())
+                    || matches!(edit, SheetEdit::Scenario(changes) if changes.changed_table_view());
                 let applied = result.is_ok();
                 match result {
                     Ok(()) => {
-                        if matches!(edit, SheetEdit::Tabs(_)) {
+                        if matches!(edit, SheetEdit::Tabs(_) | SheetEdit::TextImported(_)) {
                             self.finish_tab_change(previous_id);
                         } else if matches!(edit, SheetEdit::Totals(_)) {
                             self.sync_hidden_rows();
+                        } else if matches!(edit, SheetEdit::Outline(edit) if edit.sheet() == self.sheet)
+                        {
+                            self.refresh_row_visibility(None);
+                            self.select_visible_column();
+                        } else if matches!(edit, SheetEdit::Sort(edit) if edit.sheet() == self.sheet && edit.moves_grouped_columns())
+                        {
+                            self.select_visible_column();
                         } else if matches!(edit, SheetEdit::RowVisibility(edit) if edit.sheet() == self.sheet)
+                            || matches!(edit, SheetEdit::Sort(edit) if edit.sheet() == self.sheet && edit.moves_grouped_rows())
                         {
                             self.refresh_row_visibility(None);
                         } else if let SheetEdit::Dimension(edit) = edit
@@ -1480,6 +2223,9 @@ impl App {
                             || matches!(edit, SheetEdit::View { sheet, .. } | SheetEdit::Headings { sheet, .. } if *sheet == self.sheet)
                         {
                             self.keep_scroll_position();
+                        } else if matches!(edit, SheetEdit::ShowFormulas { sheet, .. } if *sheet == self.sheet)
+                        {
+                            self.refresh_formula_view();
                         }
                         self.status = if redo {
                             "Alteração refeita."
@@ -1499,7 +2245,15 @@ impl App {
                 }
                 self.load_active();
             }
-            Finished::Error(e) => self.status = format!("Falha na operação · {e}"),
+            Finished::Error(e) => {
+                self.status = if self.can_recover_view() {
+                    format!(
+                        "Falha na operação · {e} Última visualização · Abra o arquivo novamente em Arquivo."
+                    )
+                } else {
+                    format!("Falha na operação · {e}")
+                };
+            }
         }
     }
 
@@ -1508,6 +2262,10 @@ impl App {
         self.tab_strip_view = model.tab_strip_view();
         self.restore_tab_strip = true;
         self.model = Some(model);
+        self.last_grid = busy_view::PanelView::default();
+        self.last_tabs = busy_view::PanelView::default();
+        self.last_grid_zoom = book::DEFAULT_ZOOM;
+        self.page_break_view = page_break_ui::View::default();
         self.grid_viewport = GridViewport::default();
         self.selection_summary = None;
         self.header_resize = None;
@@ -1521,6 +2279,19 @@ impl App {
         self.color_filter = None;
         self.conditions = None;
         self.sort_dialog = None;
+        self.advanced_filter_dialog = None;
+        self.consolidate_dialog = None;
+        self.goal_seek_dialog = None;
+        self.data_table_dialog = None;
+        self.text_import_dialog = None;
+        self.text_export_dialog = None;
+        self.formula_audit = formula_audit_ui::AuditView::default();
+        self.formula_checker = None;
+        self.formula_evaluation = None;
+        self.watch_window = watch_ui::WatchWindow::default();
+        self.scenarios_dialog = None;
+        self.duplicates_dialog = None;
+        self.series_dialog = None;
         self.format_dialog = None;
         self.conditional_dialog = None;
         self.find_dialog = None;
@@ -1531,6 +2302,10 @@ impl App {
         self.address_draft = None;
         self.table_dialog = None;
         self.totals_dialog = None;
+        self.subtotal_dialog = None;
+        self.print_titles = None;
+        self.page_setup = None;
+        self.print_preview = None;
         self.tab_dialog = None;
         self.tab_drag = None;
         self.tab_divider_drag = None;
@@ -1542,10 +2317,13 @@ impl App {
         self.validation_choices = None;
         self.validation_confirmation = None;
         self.validation_setup = None;
+        self.validation_prompt_dismissed = None;
+        self.validation_circles.clear();
         self.text_columns = None;
         self.text_columns_review = None;
         self.cell_editor = None;
         self.clipboard = None;
+        self.paste_special = None;
         self.filter_text.clear();
         self.show_tab(sheet);
     }
@@ -1640,6 +2418,292 @@ impl App {
         });
     }
 
+    fn open_advanced_filter(&mut self, ctx: &egui::Context) {
+        if !self.require_single_area() {
+            return;
+        }
+        let (sheet, selection) = (self.sheet, self.selection());
+        let Some(model) = self.model.take() else {
+            return;
+        };
+        self.start(
+            ctx.clone(),
+            "Identificando o intervalo da lista…",
+            move || {
+                let result = model.advanced_filter_options(sheet, selection);
+                Finished::AdvancedOptions(model, result)
+            },
+        );
+    }
+
+    fn show_advanced_filter(&mut self, ctx: &egui::Context) {
+        use advanced_filter_ui::{Action, CopyReview};
+        let Some(dialog) = &mut self.advanced_filter_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.is_none()) {
+            Some(Action::Close) => self.advanced_filter_dialog = None,
+            Some(Action::Back) => dialog.review = None,
+            Some(Action::Apply(options, destination)) => {
+                dialog.error = None;
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                let sheet = self.sheet;
+                self.start(ctx.clone(), "Avaliando o filtro avançado…", move || {
+                    let result = model.plan_advanced_filter(sheet, options).and_then(|plan| {
+                        let Some(destination) = destination else {
+                            return model
+                                .apply_advanced_filter(plan)
+                                .map(AdvancedOutcome::InPlace);
+                        };
+                        let (output, _, overwrite) =
+                            model.plan_advanced_copy(&plan, destination)?;
+                        if overwrite {
+                            Ok(AdvancedOutcome::Review(CopyReview {
+                                plan,
+                                destination,
+                                output,
+                            }))
+                        } else {
+                            model
+                                .copy_advanced_filter(plan, destination)
+                                .map(|(edit, area)| AdvancedOutcome::Copied(edit, area))
+                        }
+                    });
+                    Finished::AdvancedFiltered(model, result)
+                });
+            }
+            Some(Action::Confirm) => {
+                let Some(review) = dialog.review.take() else {
+                    return;
+                };
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                self.start(
+                    ctx.clone(),
+                    "Copiando os registros filtrados…",
+                    move || {
+                        let result = model
+                            .copy_advanced_filter(review.plan, review.destination)
+                            .map(|(edit, area)| AdvancedOutcome::Copied(edit, area));
+                        Finished::AdvancedFiltered(model, result)
+                    },
+                );
+            }
+            None => {}
+        }
+    }
+
+    fn open_consolidation(&mut self) {
+        if self.model.is_some() {
+            let (row, col) = self.active;
+            let column = number_to_column(col).expect("valid active column");
+            self.consolidate_dialog = Some(consolidate_ui::Dialog::new(
+                self.sheet,
+                format!("{column}{row}"),
+            ));
+        }
+    }
+
+    fn show_consolidation(&mut self, ctx: &egui::Context) {
+        use consolidate_ui::Action;
+        let Some(dialog) = &mut self.consolidate_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.as_ref()) {
+            Some(Action::Plan(sources, options, at)) => {
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                let sheet = self.sheet;
+                self.start(ctx.clone(), "Calculando a consolidação…", move || {
+                    let result = model.plan_consolidation(sheet, at, &sources, options);
+                    Finished::ConsolidationPrepared(model, result)
+                });
+            }
+            Some(Action::Apply(plan)) => self.apply_consolidation(ctx, plan, true),
+            Some(Action::Close) => self.consolidate_dialog = None,
+            None => {}
+        }
+    }
+
+    fn apply_consolidation(
+        &mut self,
+        ctx: &egui::Context,
+        plan: book::ConsolidationPlan,
+        replace: bool,
+    ) {
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        self.start(
+            ctx.clone(),
+            "Gravando os resultados da consolidação…",
+            move || {
+                let result = model.apply_consolidation(plan, replace);
+                Finished::ConsolidationApplied(model, result)
+            },
+        );
+    }
+
+    fn open_goal_seek(&mut self) {
+        if let Some(model) = &self.model {
+            self.goal_seek_dialog = Some(goal_seek_ui::Dialog::new(
+                self.sheet,
+                self.active,
+                model.get_locale(),
+            ));
+        }
+    }
+
+    fn show_goal_seek(&mut self, ctx: &egui::Context) {
+        use goal_seek_ui::Action;
+        let Some(dialog) = &mut self.goal_seek_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.is_none()) {
+            Some(Action::Close) => self.goal_seek_dialog = None,
+            Some(Action::Search(request)) => {
+                let Some(model) = self.model.take() else {
+                    return;
+                };
+                self.start(ctx.clone(), "Buscando valor para a meta…", move || {
+                    let result = model.plan_goal_seek(request);
+                    Finished::GoalSearched(model, result)
+                });
+            }
+            Some(Action::Apply(plan)) => {
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                self.start(ctx.clone(), "Aplicando o valor sugerido…", move || {
+                    let result = model.apply_goal_seek(plan);
+                    Finished::GoalApplied(model, result)
+                });
+            }
+            None => {}
+        }
+    }
+
+    fn open_data_table(&mut self) {
+        if !self.require_single_area() {
+            return;
+        }
+        let Some(model) = &self.model else {
+            return;
+        };
+        let table = model.data_table_at(self.sheet, self.active);
+        let options = table.map_or(
+            book::DataTableOptions {
+                range: self.selection(),
+                row_input: None,
+                column_input: None,
+            },
+            |table| table.options,
+        );
+        let existing = table.map(|table| (table.body.top, table.body.left));
+        self.data_table_dialog = Some(data_table_ui::Dialog::new(options, existing));
+    }
+
+    fn apply_data_table(&mut self, ctx: &egui::Context, plan: book::DataTablePlan, replace: bool) {
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        self.start(ctx.clone(), "Calculando a Tabela de Dados…", move || {
+            let result = model.apply_data_table(plan, replace);
+            Finished::DataTableChanged(model, result, "Tabela de Dados calculada")
+        });
+    }
+
+    fn show_data_table(&mut self, ctx: &egui::Context) {
+        use data_table_ui::Action;
+        let Some(dialog) = &mut self.data_table_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.is_none()) {
+            Some(Action::Close) => self.data_table_dialog = None,
+            Some(Action::Apply(plan)) => self.apply_data_table(ctx, plan, true),
+            Some(Action::Prepare(options)) => {
+                let Some(model) = self.model.take() else {
+                    return;
+                };
+                let sheet = self.sheet;
+                self.start(
+                    ctx.clone(),
+                    "Conferindo o intervalo da tabela…",
+                    move || {
+                        let result = model.plan_data_table(sheet, options);
+                        Finished::DataTablePrepared(model, result)
+                    },
+                );
+            }
+            Some(Action::Remove(anchor)) => {
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                let sheet = self.sheet;
+                self.start(ctx.clone(), "Removendo a Tabela de Dados…", move || {
+                    let result = model.remove_data_table(sheet, anchor);
+                    Finished::DataTableChanged(model, result, "Tabela de Dados removida")
+                });
+            }
+            None => {}
+        }
+    }
+
+    fn open_scenarios(&mut self) {
+        if let Some(book) = &self.model {
+            self.scenarios_dialog = Some(scenarios_ui::Dialog::new(
+                self.sheet,
+                self.selection(),
+                book.selected_scenario(self.sheet),
+            ));
+        }
+    }
+
+    fn show_scenarios(&mut self, ctx: &egui::Context) {
+        use scenarios_ui::{Action, Change};
+        let Some(dialog) = &mut self.scenarios_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.as_ref()) {
+            Some(Action::Close) => self.scenarios_dialog = None,
+            Some(Action::Change(action)) => {
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                let sheet = self.sheet;
+                self.start(ctx.clone(), "Atualizando os cenários…", move || {
+                    let status = action.status();
+                    let result = match action {
+                        Change::Save(existing, draft) => {
+                            model.edit_scenario(sheet, existing, draft)
+                        }
+                        Change::Show(index) => model.show_scenario(sheet, index),
+                        Change::Delete(index) => model.delete_scenario(sheet, index),
+                        Change::Merge(source) => model.merge_scenarios(sheet, source),
+                    };
+                    Finished::ScenarioChanged(model, result, status)
+                });
+            }
+            Some(Action::Summary(results)) => {
+                self.remember_sheet_position();
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                let sheet = self.sheet;
+                let previous_id = model.workbook.worksheets[sheet as usize].sheet_id;
+                self.start(ctx.clone(), "Comparando os cenários…", move || {
+                    let result = model.edit_scenario_summary(sheet, &results);
+                    Finished::ScenarioSummary(model, result, previous_id)
+                });
+            }
+            None => {}
+        }
+    }
+
     fn clear_sheet_filters(&mut self, ctx: &egui::Context) {
         if !self.limitations.is_empty() {
             return;
@@ -1651,6 +2715,121 @@ impl App {
         self.start(ctx.clone(), "Limpando filtros da aba…", move || {
             let result = model.edit_clear_sheet_filters(sheet);
             Finished::SheetFiltersCleared(model, result)
+        });
+    }
+
+    fn open_subtotal_dialog(&mut self, ctx: &egui::Context) {
+        if !self.require_single_area() {
+            return;
+        }
+        let Some(model) = self.model.take() else {
+            return;
+        };
+        let (sheet, selection, active) = (self.sheet, self.selection(), self.active);
+        self.start(
+            ctx.clone(),
+            "Identificando a lista para subtotais…",
+            move || {
+                let result = (|| {
+                    let existing = model.existing_subtotals(sheet, active)?;
+                    let replacing = existing.is_some().then_some(active);
+                    let options = if let Some(existing) = existing {
+                        existing
+                    } else {
+                        let area = model.subtotal_target(sheet, selection, active)?;
+                        book::SubtotalOptions {
+                            area,
+                            group_by: area.left,
+                            subgroup_by: None,
+                            columns: vec![area.right],
+                            function: book::SubtotalFunction::Sum,
+                            page_break_between_groups: false,
+                            summary_below: model.workbook.worksheets[sheet as usize]
+                                .outline
+                                .summary_below,
+                        }
+                    };
+                    let area = options.area;
+                    let headers = (area.left..=area.right)
+                        .map(|column| {
+                            let letter = number_to_column(column).unwrap_or_default();
+                            let heading = model
+                                .get_formatted_cell_value(sheet, area.top, column)
+                                .unwrap_or_default();
+                            let label = if heading.is_empty() {
+                                letter
+                            } else {
+                                format!("{letter} · {heading}")
+                            };
+                            (column, label)
+                        })
+                        .collect();
+                    Ok(subtotal_ui::Dialog::new(options, headers, replacing))
+                })();
+                Finished::SubtotalOptions(model, result)
+            },
+        );
+    }
+
+    fn show_subtotal_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.subtotal_dialog else {
+            return;
+        };
+        if let Some(action) = dialog.show(ctx) {
+            self.subtotal_dialog = None;
+            self.change_subtotals(ctx, action);
+        }
+    }
+
+    fn change_subtotals(&mut self, ctx: &egui::Context, action: subtotal_ui::Action) {
+        let message = match action {
+            subtotal_ui::Action::Apply(_, Some(_)) => "Substituindo subtotais…",
+            subtotal_ui::Action::Apply(_, None) => "Inserindo subtotais…",
+            subtotal_ui::Action::Remove(_) => "Removendo subtotais…",
+            subtotal_ui::Action::Cancel => return,
+        };
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        let (sheet, (row, column)) = (self.sheet, self.active);
+        self.start(ctx.clone(), message, move || {
+            let result = match action {
+                subtotal_ui::Action::Apply(options, replacing) => {
+                    let (edit, message) = if let Some(active) = replacing {
+                        (
+                            model.replace_subtotals(sheet, active, options),
+                            "substituídos",
+                        )
+                    } else {
+                        (model.insert_subtotals(sheet, options), "inseridos")
+                    };
+                    edit.map(|edit| {
+                        let status = format!(
+                            "{} subtotais e um total geral {message} · Ctrl+Z para desfazer",
+                            edit.subtotal_count(),
+                        );
+                        (SheetEdit::Subtotals(edit), status)
+                    })
+                }
+                subtotal_ui::Action::Remove(active) => {
+                    model.remove_subtotals(sheet, active).map(|(edit, count)| {
+                        let status = format!(
+                            "{} subtotais e um total geral removidos · Ctrl+Z para desfazer",
+                            count - 1
+                        );
+                        (SheetEdit::Rows(edit), status)
+                    })
+                }
+                subtotal_ui::Action::Cancel => unreachable!(),
+            };
+            let view = if result.is_ok() {
+                model
+                    .saved_view_at(sheet, row, column)
+                    .or_else(|| model.saved_view(sheet))
+            } else {
+                None
+            };
+            Finished::SubtotalsChanged(model, result, view)
         });
     }
 
@@ -1714,8 +2893,12 @@ impl App {
         }
         if let Some(model) = &self.model {
             self.input = model
-                .get_localized_cell_content(self.sheet, self.active.0, self.active.1)
-                .unwrap_or_default();
+                .data_table_formula_label(self.sheet, self.active)
+                .unwrap_or_else(|| {
+                    model
+                        .get_localized_cell_content(self.sheet, self.active.0, self.active.1)
+                        .unwrap_or_default()
+                });
         }
     }
 
@@ -1775,6 +2958,38 @@ impl App {
         }
     }
 
+    fn fit_row_selection(&mut self, ctx: &egui::Context, header: Option<i32>) {
+        if self.cell_editor.is_some() || !self.limitations.is_empty() {
+            return;
+        }
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        let selection = self.selection_areas.clone();
+        let range = selection
+            .as_ref()
+            .map_or_else(|| self.selection(), |areas| areas.bounds());
+        let in_selection = header.is_none_or(|row| {
+            selection.as_ref().map_or_else(
+                || (range.top..=range.bottom).contains(&row),
+                |areas| areas.has_row(row),
+            )
+        });
+        let (rows, areas) = if in_selection {
+            (range.top..=range.bottom, selection)
+        } else {
+            let row = header.expect("a header outside the selection");
+            (row..=row, None)
+        };
+        let sheet = self.sheet;
+        let definitions = ctx.fonts(|fonts| fonts.definitions().clone());
+        self.start(ctx.clone(), "Ajustando altura ao conteúdo…", move || {
+            let result =
+                grid_style::autofit_rows(&mut model, sheet, rows, areas.as_deref(), definitions);
+            Finished::RowsFitted(model, result)
+        });
+    }
+
     fn fit_column(&mut self, ctx: &egui::Context, column: i32) {
         let Some(model) = self.model.take() else {
             return;
@@ -1796,14 +3011,13 @@ impl App {
     fn select_visible_column(&mut self) {
         let Some(book) = &self.model else { return };
         let (row, column) = self.active;
-        if book.is_column_hidden(self.sheet, column).unwrap_or(false)
-            && let Some((first, last)) = book.columns_to_reveal(self.sheet, column, column)
+        let visible = |column| !book.is_column_hidden(self.sheet, column).unwrap_or(false);
+        if !visible(column)
+            && let Some(neighbor) = (column + 1..=16_384)
+                .chain((1..column).rev())
+                .find(|&col| visible(col))
         {
-            let neighbor = if last < 16_384 {
-                last + 1
-            } else {
-                (first - 1).max(1)
-            };
+            self.first_col = self.first_col.min(neighbor);
             self.select_cell((row, neighbor), false);
             self.reveal_cell(self.active);
         }
@@ -1829,7 +3043,37 @@ impl App {
             .then_some((first, last))
     }
 
+    fn change_outline(
+        &mut self,
+        ctx: &egui::Context,
+        axis: book::OutlineAxis,
+        action: book::OutlineAction,
+    ) {
+        if matches!(
+            action,
+            book::OutlineAction::Group(..) | book::OutlineAction::Ungroup(..)
+        ) && !self.require_single_area()
+        {
+            return;
+        }
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        let sheet = self.sheet;
+        self.start(
+            ctx.clone(),
+            "Atualizando estrutura de tópicos…",
+            move || {
+                let result = model.edit_outline(sheet, axis, action);
+                Finished::OutlineChanged(model, result)
+            },
+        );
+    }
+
     fn edit_row_visibility(&mut self, ctx: &egui::Context, first: i32, last: i32, hidden: bool) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(mut model) = self.model.take() else {
             return;
         };
@@ -1855,7 +3099,7 @@ impl App {
             *visible = self.model.as_ref().unwrap().visible_filter_rows(filter);
         }
         self.scroll = Some(self.row_heights.top(self.row_index(top), ROW));
-        if self.hidden_rows.binary_search(&self.active.0).is_ok() {
+        if self.hidden_rows.binary_search(&self.active.0).is_ok() && self.visible_row_count() != 0 {
             let index = self
                 .row_index(self.active.0)
                 .min(self.visible_row_count() - 1);
@@ -1867,6 +3111,9 @@ impl App {
     }
 
     fn edit_column_visibility(&mut self, first: i32, last: i32, hidden: bool) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(book) = &mut self.model else { return };
         match book.edit_columns_hidden(self.sheet, first, last, hidden) {
             Ok(Some(edit)) => {
@@ -1891,13 +3138,17 @@ impl App {
     fn sheet_view(&self) -> (u16, bool) {
         self.model
             .as_ref()
-            .map_or((book::DEFAULT_ZOOM, true), |book| {
+            .map_or((self.last_grid_zoom, true), |book| {
                 let grid_lines = book
                     .workbook
                     .worksheet(self.sheet)
                     .is_ok_and(|sheet| sheet.show_grid_lines);
                 (book.sheet_zoom(self.sheet), grid_lines)
             })
+    }
+
+    fn can_recover_view(&self) -> bool {
+        self.model.is_none() && self.task.is_none() && self.last_grid.available()
     }
 
     fn change_sheet_view(&mut self, zoom: u16, grid_lines: bool) {
@@ -1941,7 +3192,8 @@ impl App {
         let headings = model.sheet_headings(self.sheet);
         let range = self.selection();
         let (frozen_rows, frozen_columns) = self.frozen_panes();
-        let column_width = |column| grid_column_width(worksheet, column);
+        let column_scale = grid_style::formula_column_scale(model.sheet_shows_formulas(self.sheet));
+        let column_width = |column| grid_column_width(worksheet, column, column_scale);
         let width_limit = size.x * f32::from(book::DEFAULT_ZOOM) / f32::from(book::MIN_ZOOM);
         let width = |first, last| {
             let mut width = 0.;
@@ -2020,6 +3272,37 @@ impl App {
         self.status = format!("Zoom na seleção · {zoom}%");
     }
 
+    fn toggle_sheet_formulas(&mut self) {
+        let Some(book) = &mut self.model else { return };
+        let show = !book.sheet_shows_formulas(self.sheet);
+        let mut edit = SheetEdit::ShowFormulas {
+            sheet: self.sheet,
+            show,
+        };
+        match edit.swap(book) {
+            Ok(()) => {
+                if self.limitations.is_empty() {
+                    self.history.record(Some(edit));
+                }
+                self.refresh_formula_view();
+                self.status = if show {
+                    "Mostrando fórmulas na aba."
+                } else {
+                    "Mostrando resultados na aba."
+                }
+                .into();
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn refresh_formula_view(&mut self) {
+        self.header_resize = None;
+        if (self.first_col..=self.last_drawn_column).contains(&self.active.1) {
+            self.restore_column = Some(self.active.1);
+        }
+    }
+
     fn change_sheet_headings(&mut self, visible: bool) {
         let Some(book) = &mut self.model else { return };
         if book.sheet_headings(self.sheet) == visible {
@@ -2045,13 +3328,16 @@ impl App {
     }
 
     fn change_print_area(&mut self, area: Option<GridRange>) {
+        if area.is_some() && !self.require_single_area() {
+            return;
+        }
         let Some(book) = &mut self.model else { return };
         if !self.limitations.is_empty() {
             return;
         }
         match book.edit_print_area(self.sheet, area) {
             Ok(Some(edit)) => {
-                self.history.record(Some(SheetEdit::PrintArea(edit)));
+                self.history.record(Some(SheetEdit::PrintRanges(edit)));
                 self.status = if area.is_some() {
                     "Área de impressão definida."
                 } else {
@@ -2060,6 +3346,165 @@ impl App {
                 .into();
             }
             Ok(None) => {}
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn open_page_setup(&mut self, tab: page_setup_ui::Tab) {
+        let Some(book) = &self.model else { return };
+        self.page_setup = Some(page_setup_ui::Dialog::new(
+            self.sheet,
+            book.page_settings(self.sheet),
+            book.print_header_footer(self.sheet),
+            tab,
+        ));
+    }
+
+    fn show_page_setup(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.page_setup else {
+            return;
+        };
+        if self.pending_transition.is_some() {
+            return;
+        }
+        match dialog.show(ctx) {
+            Some(page_setup_ui::Action::Apply(settings)) => {
+                let Some(book) = &mut self.model else { return };
+                match book.edit_print_configuration(
+                    dialog.sheet,
+                    settings,
+                    dialog.header_footer_settings(),
+                ) {
+                    Ok(edit) => {
+                        if let Some(edit) = edit {
+                            self.history.record(Some(SheetEdit::PageSettings(edit)));
+                            self.status = "Configuração de página atualizada.".into();
+                        }
+                        self.page_setup = None;
+                    }
+                    Err(error) => dialog.error = Some(error),
+                }
+            }
+            Some(page_setup_ui::Action::Cancel) => self.page_setup = None,
+            None => {}
+        }
+    }
+
+    fn open_print_titles(&mut self) {
+        let Some(book) = &self.model else { return };
+        self.print_titles = Some(print_titles_ui::Dialog::new(
+            self.sheet,
+            book.print_title_references(self.sheet),
+        ));
+    }
+
+    fn show_print_titles(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.print_titles else {
+            return;
+        };
+        if dialog.picking() || self.pending_transition.is_some() {
+            return;
+        }
+        match dialog.show(ctx) {
+            Some(print_titles_ui::Action::Apply) => {
+                let Some(book) = &mut self.model else { return };
+                match book.edit_print_titles(dialog.sheet, &dialog.rows, &dialog.columns) {
+                    Ok(edit) => {
+                        if let Some(edit) = edit {
+                            self.history.record(Some(SheetEdit::PrintRanges(edit)));
+                            self.status = "Títulos de impressão atualizados.".into();
+                        }
+                        self.print_titles = None;
+                    }
+                    Err(error) => dialog.error = Some(error),
+                }
+            }
+            Some(print_titles_ui::Action::Cancel) => self.print_titles = None,
+            None => {}
+        }
+    }
+
+    fn page_break_view_enabled(&self) -> bool {
+        self.model
+            .as_ref()
+            .is_some_and(|model| model.sheet_in_page_break_preview(self.sheet))
+    }
+
+    fn set_page_break_view(&mut self, enabled: bool) {
+        if self.cell_editor.is_some() || self.page_break_view_enabled() == enabled {
+            return;
+        }
+        let Some(book) = &mut self.model else { return };
+        let mut edit = SheetEdit::PageBreakView {
+            sheet: self.sheet,
+            enabled,
+        };
+        match edit.swap(book) {
+            Ok(()) => {
+                if self.limitations.is_empty() {
+                    self.history.record(Some(edit));
+                }
+                self.status = if enabled {
+                    "Visualização da Quebra de Página."
+                } else {
+                    "Modo Normal."
+                }
+                .into();
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn move_page_break(&mut self, action: page_break_ui::Move) {
+        if !self.limitations.is_empty() {
+            return;
+        }
+        let Some(book) = &mut self.model else { return };
+        match book.move_page_break(
+            self.sheet,
+            action.direction,
+            action.area,
+            action.before,
+            action.manual_at,
+            action.destination,
+        ) {
+            Ok(Some(edit)) => {
+                self.history.record(Some(SheetEdit::PageBreaks(edit)));
+                self.status = if action.destination.is_some() {
+                    "Quebra de página movida."
+                } else {
+                    "Quebra de página removida."
+                }
+                .into();
+            }
+            Err(error) => self.status = error,
+            Ok(None) => {}
+        }
+    }
+
+    fn change_page_breaks(&mut self, action: PageBreakAction) {
+        if !self.limitations.is_empty()
+            || (!matches!(action, PageBreakAction::Reset) && !self.require_single_area())
+        {
+            return;
+        }
+        let selection = self.selection();
+        let Some(book) = &mut self.model else { return };
+        match book.edit_page_breaks(self.sheet, selection, action) {
+            Ok(Some(edit)) => {
+                self.history.record(Some(SheetEdit::PageBreaks(edit)));
+                self.status = match action {
+                    PageBreakAction::Insert => "Quebra de página inserida.",
+                    PageBreakAction::Remove => "Quebra de página removida.",
+                    PageBreakAction::Reset => "Quebras manuais removidas da planilha.",
+                }
+                .into();
+            }
+            Ok(None) if matches!(action, PageBreakAction::Insert) => {
+                self.status =
+                    "Escolha uma posição de quebra ainda livre dentro da planilha.".into();
+            }
+            Ok(None) => self.status = "Nenhuma quebra manual na posição selecionada.".into(),
             Err(error) => self.status = error,
         }
     }
@@ -2077,6 +3522,9 @@ impl App {
     }
 
     fn select_cell(&mut self, location: (i32, i32), extend: bool) {
+        if self.selection_areas.take().is_some() {
+            self.selection_summary = None;
+        }
         if !extend {
             let anchor = self.merge_anchor(location);
             self.active = anchor;
@@ -2089,7 +3537,18 @@ impl App {
     }
 
     fn single_selection(&self) -> bool {
-        self.selection_anchor.is_none() && self.active == self.selection_end
+        self.selection_areas.is_none()
+            && self.selection_anchor.is_none()
+            && self.active == self.selection_end
+    }
+
+    fn require_single_area(&mut self) -> bool {
+        if self.selection_areas.is_some() {
+            self.status = "Este comando exige uma seleção contínua.".into();
+            false
+        } else {
+            true
+        }
     }
 
     fn selection(&self) -> GridRange {
@@ -2140,7 +3599,9 @@ impl App {
             .as_ref()
             .is_none_or(|(cached, _)| *cached != key)
         {
-            self.selection_summary = Some((key, selection_summary::SummaryScan::new(sheet, range)));
+            let mut scan = selection_summary::SummaryScan::new(sheet, range);
+            scan.areas = self.selection_areas.clone();
+            self.selection_summary = Some((key, scan));
         }
         let (_, scan) = self.selection_summary.as_mut().unwrap();
         if !scan.advance(sheet, &self.hidden_rows) {
@@ -2192,6 +3653,69 @@ impl App {
         Ok(())
     }
 
+    fn go_to_special(&mut self, selection: book::SpecialSelection) -> book::Result<()> {
+        let Some(book) = &self.model else {
+            return Err("Abra uma pasta de trabalho primeiro.".into());
+        };
+        let range = book.special_selection(self.sheet, self.active, selection)?;
+        if self.selection_areas.take().is_some() {
+            self.selection_summary = None;
+        }
+        if selection == book::SpecialSelection::LastCell {
+            return self.go_to_target(go_to::Target {
+                sheet: self.sheet,
+                range,
+            });
+        }
+        let start = (range.top, range.left);
+        self.selection_anchor = (self.active != start).then_some(start);
+        self.selection_end = (range.bottom, range.right);
+        self.dragging_selection = false;
+        self.reveal_cell(self.active);
+        self.load_active();
+        Ok(())
+    }
+
+    fn select_areas(&mut self, areas: book::CellAreas, keep_active: bool) {
+        let count = areas.count();
+        let range = areas.first_range();
+        let previous = self.active;
+        let keep_active = keep_active && areas.contains(previous.0, previous.1);
+        self.select_cell((range.top, range.left), false);
+        if range.top != range.bottom || range.left != range.right {
+            self.select_cell((range.bottom, range.right), true);
+        }
+        if keep_active && self.active != previous {
+            self.selection_anchor = Some((range.top, range.left));
+            self.active = previous;
+        }
+        let needs_areas = areas.rectangle().is_none_or(|rectangle| {
+            self.merged_cells().iter().any(|merge| {
+                merge.intersects(
+                    rectangle.top,
+                    rectangle.left,
+                    rectangle.right - rectangle.left + 1,
+                    rectangle.bottom - rectangle.top + 1,
+                ) && (merge.row < rectangle.top
+                    || merge.column < rectangle.left
+                    || merge.last_row() > rectangle.bottom
+                    || merge.last_column() > rectangle.right)
+            })
+        });
+        if needs_areas {
+            self.selection_areas = Some(Arc::new(areas));
+        }
+        self.selection_summary = None;
+        self.dragging_selection = false;
+        self.reveal_cell(self.active);
+        self.load_active();
+        self.status = if count == 1 {
+            "1 célula encontrada".to_owned()
+        } else {
+            format!("{count} células encontradas")
+        };
+    }
+
     fn show_address_box(&mut self, ui: &mut egui::Ui, display: String, enabled: bool) {
         let editing_address = self.address_draft.is_some();
         let mut draft = self.address_draft.take().unwrap_or_else(|| display.clone());
@@ -2241,6 +3765,7 @@ impl App {
         if let Err(error) = self.go_to(&draft) {
             let name = draft.trim();
             if self.limitations.is_empty()
+                && self.selection_areas.is_none()
                 && self
                     .model
                     .as_ref()
@@ -2331,9 +3856,63 @@ impl App {
                     .err()
                     .map(|error| go_to::Dialog::new(address, Some(error)));
             }
+            Some(go_to::Action::ApplySpecial(options)) => {
+                self.go_to_dialog = None;
+                match options.mode {
+                    go_to::SpecialMode::Range(selection) => {
+                        if let Err(error) = self.go_to_special(selection) {
+                            self.go_to_dialog =
+                                Some(go_to::Dialog::special_with(options, Some(error)));
+                        }
+                    }
+                    go_to::SpecialMode::ByType(_)
+                    | go_to::SpecialMode::Blanks
+                    | go_to::SpecialMode::Differences(_)
+                    | go_to::SpecialMode::Visible => {
+                        self.start_special_search(ctx, options);
+                    }
+                }
+            }
             Some(go_to::Action::Close) => self.go_to_dialog = None,
             None => {}
         }
+    }
+
+    fn start_special_search(&mut self, ctx: &egui::Context, options: go_to::SpecialOptions) {
+        let sheet = self.sheet;
+        let active = self.active;
+        let range = self.selection();
+        let search_sheet = self.single_selection()
+            && matches!(
+                options.mode,
+                go_to::SpecialMode::ByType(_) | go_to::SpecialMode::Blanks
+            );
+        let areas = self.selection_areas.clone();
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        self.start(ctx.clone(), "Localizando células…", move || {
+            use book::CellScope;
+            let scope = if let Some(areas) = &areas {
+                CellScope::Areas(areas)
+            } else if search_sheet {
+                CellScope::Sheet
+            } else {
+                CellScope::Range(range)
+            };
+            let result = match options.mode {
+                go_to::SpecialMode::ByType(criteria) => {
+                    model.select_by_type(sheet, scope, criteria, options.kinds)
+                }
+                go_to::SpecialMode::Blanks => model.select_blank_cells(sheet, scope),
+                go_to::SpecialMode::Differences(axis) => {
+                    model.select_differences(sheet, scope, active, axis)
+                }
+                go_to::SpecialMode::Visible => model.select_visible_cells(sheet, scope),
+                go_to::SpecialMode::Range(_) => unreachable!(),
+            };
+            Finished::SpecialSelected(model, result, options)
+        });
     }
 
     fn copy_cells(&mut self, ctx: &egui::Context, range: GridRange, visible_only: bool) {
@@ -2341,8 +3920,11 @@ impl App {
             return;
         };
         let sheet = self.sheet;
+        let areas = self.selection_areas.clone();
         self.start(ctx.clone(), "Copiando seleção…", move || {
-            let result = if visible_only {
+            let result = if let Some(areas) = &areas {
+                model.copy_cell_areas(sheet, areas, visible_only)
+            } else if visible_only {
                 model.copy_visible_grid(sheet, range)
             } else {
                 model.copy_grid(sheet, range)
@@ -2362,7 +3944,168 @@ impl App {
     }
 
     fn paste(&mut self, ctx: &egui::Context, text: String, formatted: bool) {
-        if !self.limitations.is_empty() {
+        let internal = self.current_clipboard_block().filter(|block| {
+            formatted && (text == block.text || text == block.text.replace("\r\n", "\n"))
+        });
+        let source = match internal {
+            Some(block) => PasteSource::Cells(
+                Arc::clone(block),
+                PasteChoice::All,
+                book::PasteOptions::default(),
+            ),
+            None => PasteSource::Text(text),
+        };
+        self.start_paste(ctx, source);
+    }
+
+    fn current_clipboard_block(&self) -> Option<&Arc<ClipboardBlock>> {
+        self.clipboard.as_ref().and_then(|(sequence, block)| {
+            (clipboard_sequence() == Some(*sequence)).then_some(block)
+        })
+    }
+
+    fn open_paste_special(&mut self) {
+        if !self.require_single_area() {
+            return;
+        }
+        if self.current_clipboard_block().is_some() {
+            self.paste_special = Some(PasteSpecial {
+                choice: PasteChoice::All,
+                options: book::PasteOptions::default(),
+                operation: None,
+            });
+        } else {
+            self.status = "Copie células no RUSTCEL para usar Colar especial.".into();
+        }
+    }
+
+    fn paste_copied_cells(&mut self, ctx: &egui::Context, choice: PasteChoice) {
+        self.paste_copied_cells_with(ctx, choice, book::PasteOptions::default(), None);
+    }
+
+    fn paste_copied_cells_with(
+        &mut self,
+        ctx: &egui::Context,
+        choice: PasteChoice,
+        options: book::PasteOptions,
+        operation: Option<book::PasteOperation>,
+    ) {
+        if let Some(block) = self.current_clipboard_block().cloned() {
+            let source = match (choice.arithmetic_content(), operation) {
+                (Some(content), Some(operation)) => {
+                    PasteSource::Arithmetic(block, content, options, operation)
+                }
+                _ => PasteSource::Cells(block, choice, options),
+            };
+            self.start_paste(ctx, source);
+        } else {
+            self.status = "Copie células no RUSTCEL para usar Colar especial.".into();
+        }
+    }
+
+    fn show_paste_special(&mut self, ctx: &egui::Context) {
+        let Some(PasteSpecial {
+            choice,
+            options,
+            operation,
+        }) = &mut self.paste_special
+        else {
+            return;
+        };
+        let modal = egui::Modal::new("paste_special".into()).show(ctx, |ui| {
+            ui.set_width(260.);
+            ui.heading("Colar especial");
+            ui.separator();
+            if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::V)) {
+                *choice = PasteChoice::Values;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::F)) {
+                *choice = PasteChoice::Formulas;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::T)) {
+                *choice = PasteChoice::Formats;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::N)) {
+                *choice = PasteChoice::Validation;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::W)) {
+                *choice = PasteChoice::ColumnWidths;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::L)) {
+                *choice = PasteChoice::FormulasAndNumberFormats;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::U)) {
+                *choice = PasteChoice::ValuesAndNumberFormats;
+            } else if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::X)) {
+                *choice = PasteChoice::AllExceptBorders;
+            }
+            ui.radio_value(choice, PasteChoice::All, "Tudo");
+            ui.radio_value(choice, PasteChoice::Formulas, "Fórmulas")
+                .on_hover_text("Colar fórmulas escalares e dados com a formatação do destino · F");
+            ui.radio_value(choice, PasteChoice::Values, "Valores")
+                .on_hover_text("Colar os valores calculados com a formatação do destino · V");
+            ui.radio_value(choice, PasteChoice::Formats, "Formatos")
+                .on_hover_text("Aplicar a formatação de origem às células selecionadas · T");
+            ui.radio_value(choice, PasteChoice::Validation, "Validação")
+                .on_hover_text("Colar as regras de lista suspensa · N");
+            ui.radio_value(choice, PasteChoice::ColumnWidths, "Larguras de coluna")
+                .on_hover_text("Colar somente as larguras das colunas · W");
+            ui.radio_value(choice, PasteChoice::AllExceptBorders, "Tudo, exceto bordas")
+                .on_hover_text("Colar conteúdo e formatação preservando as bordas do destino · X");
+            ui.radio_value(
+                choice,
+                PasteChoice::FormulasAndNumberFormats,
+                "Fórmulas e formatos de número",
+            )
+            .on_hover_text("Colar fórmulas escalares e formatos numéricos · L");
+            ui.radio_value(
+                choice,
+                PasteChoice::ValuesAndNumberFormats,
+                "Valores e formatos de número",
+            )
+            .on_hover_text("Colar os resultados calculados e os formatos numéricos · U");
+            ui.separator();
+            ui.add_enabled_ui(choice.arithmetic_content().is_some(), |ui| {
+                ui.label("Operação");
+                ui.horizontal_wrapped(|ui| {
+                    use book::PasteOperation;
+                    for (value, label) in [
+                        (None, "Nenhuma"),
+                        (Some(PasteOperation::Add), "Somar"),
+                        (Some(PasteOperation::Subtract), "Subtrair"),
+                        (Some(PasteOperation::Multiply), "Multiplicar"),
+                        (Some(PasteOperation::Divide), "Dividir"),
+                    ] {
+                        ui.radio_value(operation, value, label);
+                    }
+                });
+            });
+            ui.separator();
+            ui.add_enabled(
+                *choice != PasteChoice::ColumnWidths,
+                egui::Checkbox::new(&mut options.skip_blanks, "Ignorar em branco"),
+            );
+            ui.add_enabled(
+                *choice != PasteChoice::ColumnWidths,
+                egui::Checkbox::new(&mut options.transpose, "Transpor"),
+            );
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let apply =
+                    ui.button("OK").clicked() || ui.input(|input| input.key_pressed(Key::Enter));
+                let cancel = ui.button("Cancelar").clicked();
+                let link = ui.button("Colar vínculo").clicked();
+                (apply, cancel, link)
+            })
+            .inner
+        });
+        if modal.inner.1 || modal.should_close() {
+            self.paste_special = None;
+        } else if modal.inner.2 {
+            self.paste_special = None;
+            self.paste_copied_cells(ctx, PasteChoice::Link);
+        } else if modal.inner.0 {
+            let options = self.paste_special.take().unwrap();
+            self.paste_copied_cells_with(ctx, options.choice, options.options, options.operation);
+        }
+    }
+
+    fn start_paste(&mut self, ctx: &egui::Context, source: PasteSource) {
+        if !self.limitations.is_empty() || !self.require_single_area() {
             return;
         }
         let Some(mut model) = self.model.take() else {
@@ -2370,24 +4113,75 @@ impl App {
         };
         let range = self.selection();
         let (sheet, origin) = (self.sheet, (range.top, range.left));
-        let internal = self.clipboard.as_ref().and_then(|(sequence, block)| {
-            (formatted
-                && clipboard_sequence() == Some(*sequence)
-                && (text == block.text || text == block.text.replace("\r\n", "\n")))
-            .then(|| Arc::clone(block))
-        });
         self.start(ctx.clone(), "Colando células…", move || {
-            let result = match internal {
-                Some(block) => model.paste_grid(sheet, origin, &block),
-                None => model.paste_text(sheet, origin, &text),
-            }
-            .map(|(edit, range)| (edit, Some(range)));
-            Finished::BlockEdited(model, result, "Seleção colada")
+            let (result, message) = match source {
+                PasteSource::Cells(block, choice, options) => {
+                    use book::PasteContent;
+                    let (content, message) = match choice {
+                        PasteChoice::All if options.transpose => {
+                            (PasteContent::All, "Seleção transposta")
+                        }
+                        PasteChoice::All => (PasteContent::All, "Seleção colada"),
+                        PasteChoice::AllExceptBorders => (
+                            PasteContent::AllExceptBorders,
+                            "Seleção colada com as bordas do destino",
+                        ),
+                        PasteChoice::Values => (PasteContent::Values, "Valores colados"),
+                        PasteChoice::Formulas => (PasteContent::Formulas, "Fórmulas coladas"),
+                        PasteChoice::ValuesAndNumberFormats => (
+                            PasteContent::ValuesAndNumberFormats,
+                            "Valores e formatos numéricos colados",
+                        ),
+                        PasteChoice::FormulasAndNumberFormats => (
+                            PasteContent::FormulasAndNumberFormats,
+                            "Fórmulas e formatos numéricos colados",
+                        ),
+                        PasteChoice::Formats => {
+                            let result = model
+                                .paste_formats_with(sheet, origin, &block, options)
+                                .map(|(edit, range)| (edit, Some(range)));
+                            return Finished::Styled(model, result);
+                        }
+                        PasteChoice::Validation => {
+                            let result = model.paste_validation_with(sheet, range, &block, options);
+                            return Finished::ValidationPasted(model, result);
+                        }
+                        PasteChoice::ColumnWidths => {
+                            let result = model.paste_column_widths(sheet, range, &block);
+                            return Finished::ColumnWidthsPasted(model, result);
+                        }
+                        PasteChoice::Link => {
+                            let result = model.paste_link(sheet, origin, &block);
+                            return Finished::BlockEdited(
+                                model,
+                                result.map(|(edit, range)| (edit, Some(range))),
+                                "Vínculos colados",
+                            );
+                        }
+                    };
+                    (
+                        model.paste_cell_contents(sheet, origin, &block, content, options),
+                        message,
+                    )
+                }
+                PasteSource::Arithmetic(block, content, options, operation) => (
+                    model.paste_arithmetic(sheet, range, &block, content, options, operation),
+                    "Operação de colagem aplicada",
+                ),
+                PasteSource::Text(text) => {
+                    (model.paste_text(sheet, origin, &text), "Seleção colada")
+                }
+            };
+            Finished::BlockEdited(
+                model,
+                result.map(|(edit, range)| (edit, Some(range))),
+                message,
+            )
         });
     }
 
     fn fill_selection(&mut self, ctx: &egui::Context, direction: FillDirection) {
-        if !self.limitations.is_empty() {
+        if !self.limitations.is_empty() || !self.require_single_area() {
             return;
         }
         let Some(mut model) = self.model.take() else {
@@ -2402,8 +4196,46 @@ impl App {
         });
     }
 
+    fn open_series_dialog(&mut self) {
+        if !self.limitations.is_empty() || !self.require_single_area() {
+            return;
+        }
+        let Some(model) = &self.model else { return };
+        let range = self.selection();
+        match model.series_starts_with_date(self.sheet, range.top, range.left) {
+            Ok(date) => self.series_dialog = Some(SeriesDialog::new(range, date)),
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn show_series_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.series_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.is_none()) {
+            Some(SeriesAction::Close) => self.series_dialog = None,
+            Some(SeriesAction::Fill(options)) => {
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                let selection = dialog.selection;
+                dialog.error = None;
+                let sheet = self.sheet;
+                self.start(ctx.clone(), "Preenchendo série…", move || {
+                    let result = model.fill_series(sheet, selection, options);
+                    Finished::SeriesFilled(model, result)
+                });
+            }
+            None => {}
+        }
+    }
+
     fn autosum(&mut self, ctx: &egui::Context) {
-        if !self.limitations.is_empty() || self.cell_editor.is_some() || self.task.is_some() {
+        if !self.limitations.is_empty()
+            || self.cell_editor.is_some()
+            || self.task.is_some()
+            || !self.require_single_area()
+        {
             return;
         }
         let Some(model) = &self.model else { return };
@@ -2440,8 +4272,20 @@ impl App {
             return;
         };
         let sheet = self.sheet;
+        if let Some(areas) = self.selection_areas.clone() {
+            self.start(ctx.clone(), "Limpando seleção…", move || {
+                let result = model
+                    .clear_cell_areas(sheet, &areas)
+                    .map(|edit| (edit, None));
+                Finished::BlockEdited(model, result, "Seleção limpa")
+            });
+            return;
+        }
         if range.top == range.bottom
             && range.left == range.right
+            && model
+                .data_table_at(sheet, (range.top, range.left))
+                .is_none()
             && model.workbook.worksheets[sheet as usize]
                 .cell(range.top, range.left)
                 .is_some_and(|cell| {
@@ -2638,6 +4482,55 @@ impl App {
         self.start_save(ctx, path, None, None);
     }
 
+    fn change_calculation_options(
+        &mut self,
+        ctx: &egui::Context,
+        mut options: book::CalculationOptions,
+    ) {
+        if self
+            .model
+            .as_ref()
+            .is_none_or(|book| book.calculation_options() == options)
+        {
+            return;
+        }
+        let mut book = self.model.take().unwrap();
+        self.start(
+            ctx.clone(),
+            "Atualizando opções de cálculo…",
+            move || {
+                book.swap_calculation_options(&mut options);
+                Finished::CalculationChanged(book, options)
+            },
+        );
+    }
+
+    fn calculate_now(&mut self, ctx: &egui::Context, sheet: Option<u32>) {
+        let Some(mut book) = self.model.take() else {
+            return;
+        };
+        let has_formulas = book
+            .workbook
+            .worksheets
+            .iter()
+            .enumerate()
+            .any(|(index, tab)| {
+                sheet.is_none_or(|sheet| sheet as usize == index) && !tab.shared_formulas.is_empty()
+            });
+        self.start(ctx.clone(), "Recalculando fórmulas…", move || {
+            let result = book.calculate_now(sheet);
+            Finished::Calculated(book, sheet, has_formulas, result)
+        });
+    }
+
+    fn finish_calculation(&mut self, status: &str) {
+        self.formula_checker = None;
+        self.formula_evaluation = None;
+        self.selection_summary = None;
+        self.load_active();
+        self.status = status.into();
+    }
+
     fn start_save(
         &mut self,
         ctx: &egui::Context,
@@ -2648,16 +4541,23 @@ impl App {
         self.remember_sheet_position();
         let mut model = self.model.take().unwrap();
         model.set_tab_strip_view(self.tab_strip_view);
-        let saving = WorkbookProgress::new(&path, book::SaveProgress::Preparing);
+        let stage = if model.calculation_required_on_save() {
+            book::SaveProgress::Recalculating
+        } else {
+            book::SaveProgress::Preparing
+        };
+        let saving = WorkbookProgress::new(&path, stage);
         let progress = Arc::clone(&saving.progress);
         self.saving_workbook = Some(saving);
         let repaint = ctx.clone();
         self.start(ctx.clone(), "Salvando…", move || {
-            let result = book::save_with_revision(&model, &path, revision, |next| {
-                if let Ok(mut current) = progress.lock() {
-                    *current = next;
-                }
-                repaint.request_repaint();
+            let result = model.prepare_calculation_for_save().and_then(|()| {
+                book::save_with_revision(&model, &path, revision, |next| {
+                    if let Ok(mut current) = progress.lock() {
+                        *current = next;
+                    }
+                    repaint.request_repaint();
+                })
             });
             Finished::Saved(model, path, result, transition)
         });
@@ -2695,13 +4595,27 @@ impl App {
         }
     }
 
+    fn editor_selection(&self) -> Option<EditorSelection> {
+        (!self.single_selection()).then(|| EditorSelection {
+            range: self.selection(),
+            areas: self.selection_areas.clone(),
+            anchor: self.selection_anchor,
+            end: self.selection_end,
+        })
+    }
+
     fn begin_cell_editor(&mut self, ctx: &egui::Context, start: EditorStart) {
         self.load_active();
         let origin = EditorOrigin {
             sheet: self.sheet,
             cell: self.active,
         };
-        self.cell_editor = Some(CellEditor::new(origin, self.input.clone(), start));
+        self.cell_editor = Some(CellEditor::new(
+            origin,
+            self.input.clone(),
+            start,
+            self.editor_selection(),
+        ));
         self.reveal_cell(self.active);
         self.status = "Editando célula · Enter para confirmar · Esc para cancelar".into();
         ctx.request_repaint();
@@ -2805,6 +4719,12 @@ impl App {
         let Some(mut editor) = self.cell_editor.take() else {
             return;
         };
+        let command = match command {
+            EditorCommand::FillSelection if editor.selection.is_none() => {
+                EditorCommand::Commit(AfterEdit::Stay)
+            }
+            command => command,
+        };
         ctx.memory_mut(|memory| memory.surrender_focus(CellEditor::id()));
         if self.sheet != editor.origin.sheet {
             self.tab_request(ctx, TabRequest::Select(editor.origin.sheet));
@@ -2830,9 +4750,62 @@ impl App {
                     ctx.memory_mut(|memory| memory.request_focus(CellEditor::id()));
                 }
             }
+            EditorCommand::FillSelection => {
+                self.enter_selection(ctx, editor);
+            }
             EditorCommand::Point { .. } | EditorCommand::CycleReference => unreachable!(),
         }
         ctx.request_repaint();
+    }
+
+    fn enter_selection(&mut self, ctx: &egui::Context, editor: CellEditor) {
+        let Some(selection) = editor.selection.as_ref() else {
+            return;
+        };
+        if !self.limitations.is_empty() {
+            return;
+        }
+        self.active = editor.origin.cell;
+        self.selection_anchor = selection.anchor;
+        self.selection_end = selection.end;
+        self.selection_areas = selection.areas.clone();
+        self.selection_summary = None;
+        self.reveal_cell(self.active);
+        let Some(mut model) = self.model.take() else {
+            return;
+        };
+        self.start(ctx.clone(), "Preenchendo seleção…", move || {
+            use book::CellScope;
+            let selection = editor.selection.as_ref().expect("selection snapshot");
+            let scope = selection
+                .areas
+                .as_deref()
+                .map_or(CellScope::Range(selection.range), CellScope::Areas);
+            let result = model.prepare_selection_entry(
+                editor.origin.sheet,
+                editor.origin.cell,
+                scope,
+                &editor.draft,
+            );
+            Finished::SelectionEntry(model, result, editor)
+        });
+    }
+
+    fn finish_block_edit(&mut self, edit: BlockEdit, range: Option<GridRange>, action: &str) {
+        if edit.is_empty() {
+            self.status = "Nenhuma célula foi alterada.".into();
+            return;
+        }
+        self.status = format!("{action} · {} células · Ctrl+Z para desfazer", edit.len());
+        if edit.changed_table_view() {
+            self.filter = self.model.as_ref().unwrap().saved_view(self.sheet);
+        }
+        self.history.record(Some(SheetEdit::Cells(edit)));
+        if let Some(range) = range {
+            self.select_cell((range.top, range.left), false);
+            self.select_cell((range.bottom, range.right), true);
+        }
+        self.load_active();
     }
 
     fn after_cell_edit(&mut self, after: AfterEdit) {
@@ -2856,11 +4829,12 @@ impl App {
                 self.filter = book.saved_view(self.sheet);
             }
             self.status = if edit.resized_table() {
-                "Tabela ampliada · Ctrl+Z para desfazer"
+                "Tabela ampliada · Ctrl+Z para desfazer".into()
+            } else if edit.len() > 1 {
+                format!("{} células atualizadas · Ctrl+Z para desfazer", edit.len())
             } else {
-                "Célula atualizada · Ctrl+Z para desfazer"
-            }
-            .into();
+                "Célula atualizada · Ctrl+Z para desfazer".into()
+            };
         } else {
             self.status = "Célula atualizada.".into();
         }
@@ -2883,20 +4857,75 @@ impl App {
     }
 
     fn open_validation_setup(&mut self) {
-        if !self.limitations.is_empty() {
+        if !self.limitations.is_empty() || !self.require_single_area() {
             return;
         }
         if let Some(book) = &self.model {
             let area = self.selection();
             self.validation_setup = Some(ValidationDialog::new(
                 area,
-                book.list_settings(self.sheet, area),
-                book.has_list_in_area(self.sheet, area),
+                book.validation_settings(self.sheet, area),
+                book.validation_messages(self.sheet, area)
+                    .unwrap_or_default(),
+                book.has_validation_in_area(self.sheet, area),
             ));
         }
     }
 
+    fn validation_sheet_id(&self) -> Option<u32> {
+        Some(
+            self.model
+                .as_ref()?
+                .workbook
+                .worksheet(self.sheet)
+                .ok()?
+                .sheet_id,
+        )
+    }
+
+    fn start_validation_check(&mut self, ctx: &egui::Context, requested: bool) {
+        if self.task.is_some() {
+            return;
+        }
+        let Some(id) = self.validation_sheet_id() else {
+            return;
+        };
+        let Some(mut book) = self.model.take() else {
+            return;
+        };
+        let sheet = self.sheet;
+        self.start(ctx.clone(), "Verificando dados inválidos…", move || {
+            let result = book.invalid_validation_cells(sheet);
+            Finished::ValidationChecked(book, id, requested, result)
+        });
+    }
+
+    fn clear_validation_circles(&mut self) {
+        if let Some(id) = self.validation_sheet_id() {
+            self.validation_circles.remove(&id);
+            self.status = "Círculos de validação limpos.".into();
+        }
+    }
+
+    fn refresh_validation_circles(&mut self, ctx: &egui::Context) {
+        if self.task.is_none()
+            && self.pending_transition.is_none()
+            && self.cell_editor.is_none()
+            && self.validation_confirmation.is_none()
+            && self.validation_setup.is_none()
+            && self
+                .validation_sheet_id()
+                .and_then(|id| self.validation_circles.get(&id))
+                .is_some_and(|audit| audit.revision != Some(self.history.current))
+        {
+            self.start_validation_check(ctx, false);
+        }
+    }
+
     fn open_text_columns(&mut self) {
+        if !self.require_single_area() {
+            return;
+        }
         let source = self.selection();
         if source.left != source.right {
             self.status = "Selecione os dados de uma única coluna.".into();
@@ -2909,6 +4938,44 @@ impl App {
             }
             Ok(_) => self.status = "A seleção está vazia.".into(),
             Err(error) => self.status = error,
+        }
+    }
+
+    fn open_duplicates_dialog(&mut self, ctx: &egui::Context) {
+        if !self.limitations.is_empty() || !self.require_single_area() {
+            return;
+        }
+        let selection = self.selection();
+        let (sheet, active) = (self.sheet, self.active);
+        let Some(model) = self.model.take() else {
+            return;
+        };
+        self.start(ctx.clone(), "Identificando as colunas…", move || {
+            let result = model
+                .sort_target(sheet, selection, active)
+                .map(|target| DuplicatesDialog::new(&model, sheet, target));
+            Finished::DuplicateOptions(model, result)
+        });
+    }
+
+    fn show_duplicates_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.duplicates_dialog else {
+            return;
+        };
+        match dialog.show(ctx, self.model.is_none()) {
+            Some(DuplicatesAction::Close) => self.duplicates_dialog = None,
+            Some(DuplicatesAction::Apply(columns)) => {
+                let Some(mut model) = self.model.take() else {
+                    return;
+                };
+                dialog.error = None;
+                let target = dialog.target.clone();
+                self.start(ctx.clone(), "Removendo duplicatas…", move || {
+                    let result = model.remove_duplicates(target, &columns);
+                    Finished::DuplicatesRemoved(model, result)
+                });
+            }
+            None => {}
         }
     }
 
@@ -2950,7 +5017,7 @@ impl App {
         };
         match dialog.show(ctx) {
             Some(SplitAction::Close) => self.text_columns = None,
-            Some(SplitAction::Prepare(split, destination, as_text)) => {
+            Some(SplitAction::Prepare(split, destination, formats)) => {
                 let selection = dialog.source;
                 let Some(model) = self.model.take() else {
                     return;
@@ -2958,7 +5025,7 @@ impl App {
                 let sheet = self.sheet;
                 self.start(ctx.clone(), "Conferindo destino…", move || {
                     let result =
-                        model.plan_text_columns(sheet, selection, destination, &split, as_text);
+                        model.plan_text_columns(sheet, selection, destination, &split, &formats);
                     Finished::TextColumns(model, result)
                 });
             }
@@ -2985,7 +5052,7 @@ impl App {
             return;
         };
         let (settings, description) = match action {
-            ValidationAction::Apply(settings) => (Some(settings), "Lista de validação aplicada."),
+            ValidationAction::Apply(settings) => (Some(settings), "Validação aplicada."),
             ValidationAction::Remove => (None, "Validação da seleção removida."),
             ValidationAction::Close => {
                 self.validation_setup = None;
@@ -2993,7 +5060,12 @@ impl App {
             }
         };
         let Some(book) = &mut self.model else { return };
-        match book.edit_validation_list(self.sheet, dialog.area, settings) {
+        match book.edit_validation_with_messages(
+            self.sheet,
+            dialog.area,
+            settings,
+            Some(&dialog.messages),
+        ) {
             Ok(edit) => {
                 if let Some(edit) = edit {
                     self.history.record(Some(SheetEdit::Validation(edit)));
@@ -3115,6 +5187,9 @@ impl App {
     }
 
     fn toggle_auto_filter(&mut self, ctx: &egui::Context) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(mut model) = self.model.take() else {
             return;
         };
@@ -3440,126 +5515,74 @@ impl App {
     }
 
     fn open_sort_dialog(&mut self, ctx: &egui::Context) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(model) = self.model.take() else {
             return;
         };
         let (sheet, active, selected) = (self.sheet, self.active, self.selection());
         self.start(ctx.clone(), "Identificando intervalo…", move || {
-            let result = model.sort_target(sheet, selected, active).map(|target| {
-                let columns = (target.area.left..=target.area.right)
-                    .map(|column| {
-                        let letter = number_to_column(column).unwrap();
-                        let name = model
-                            .get_formatted_cell_value(sheet, target.area.top, column)
-                            .unwrap_or_default();
-                        let label = if name.is_empty() {
-                            letter
-                        } else {
-                            format!("{letter} · {name}")
-                        };
-                        (column, label)
-                    })
-                    .collect();
-                let primary = SortKey {
-                    column: active.1.clamp(target.area.left, target.area.right),
-                    direction: SortDirection::Ascending,
-                };
-                SortDialog {
-                    target,
-                    columns,
-                    primary,
-                    secondary: None,
-                }
-            });
+            let result = model
+                .sort_target(sheet, selected, active)
+                .map(|mut target| {
+                    let columns = (target.area.left..=target.area.right)
+                        .map(|column| {
+                            let letter = number_to_column(column).unwrap();
+                            let name = model
+                                .get_formatted_cell_value(sheet, target.area.top, column)
+                                .unwrap_or_default();
+                            let label = if name.is_empty() {
+                                letter
+                            } else {
+                                format!("{letter} · {name}")
+                            };
+                            (column, label)
+                        })
+                        .collect();
+                    let saved = model.saved_sort_levels(&mut target);
+                    SortDialog::new(target, columns, active, saved)
+                });
             Finished::SortOptions(model, result)
         });
     }
 
     fn show_sort_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &mut self.sort_dialog else {
+        let (Some(dialog), Some(_)) = (&mut self.sort_dialog, &self.model) else {
             return;
         };
-        let mut apply = false;
-        let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::new("sort_values")).show(ctx, |ui| {
-            let GridRange {
-                top,
-                bottom,
-                left,
-                right,
-            } = dialog.target.area;
-            let left = number_to_column(left).unwrap();
-            let right = number_to_column(right).unwrap();
-            ui.heading(format!("Classificar {left}{top}:{right}{bottom}"));
-            ui.add_enabled_ui(!dialog.target.fixed_header, |ui| {
-                ui.checkbox(
-                    &mut dialog.target.has_header,
-                    "A primeira linha é o cabeçalho",
-                );
-            });
-            ui.label("Classificar por");
-            select_sort_column(
-                ui,
-                "primary_sort",
-                &mut dialog.primary,
-                &dialog.columns,
-                None,
-            );
-            let first_other = dialog
-                .columns
-                .iter()
-                .find(|(c, _)| *c != dialog.primary.column);
-            if let Some((first_other, _)) = first_other {
-                if let Some(secondary) = &mut dialog.secondary {
-                    if secondary.column == dialog.primary.column {
-                        secondary.column = *first_other;
-                    }
-                    ui.label("Depois por");
-                    select_sort_column(
-                        ui,
-                        "secondary_sort",
-                        secondary,
-                        &dialog.columns,
-                        Some(dialog.primary.column),
-                    );
-                    if ui.button("Remover segundo critério").clicked() {
-                        dialog.secondary = None;
-                    }
-                } else if ui.button("Adicionar segundo critério").clicked() {
-                    dialog.secondary = Some(SortKey {
-                        column: *first_other,
-                        direction: SortDirection::Ascending,
-                    });
-                }
+        match dialog.show(ctx) {
+            Some(sort_ui::Action::Cancel) => self.sort_dialog = None,
+            Some(sort_ui::Action::Apply(levels)) => {
+                let dialog = self.sort_dialog.take().unwrap();
+                self.apply_sort(ctx, dialog.target, levels);
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                apply = ui.button(RichText::new("Classificar").strong()).clicked();
-                cancel = ui.button("Cancelar").clicked();
-            });
-        });
-        if apply {
-            let dialog = self.sort_dialog.take().unwrap();
-            self.apply_sort(ctx, dialog.target, dialog.primary, dialog.secondary);
-        } else if cancel || modal.should_close() {
-            self.sort_dialog = None;
+            Some(sort_ui::Action::Load(key)) => {
+                let target = dialog.target.clone();
+                let model = self.model.take().unwrap();
+                self.start(ctx.clone(), "Lendo cores e ícones…", move || {
+                    let appearance = model.sort_appearance(&target, key.0);
+                    Finished::SortAppearance(model, key, appearance)
+                });
+            }
+            None => {}
         }
     }
 
-    fn apply_sort(
-        &mut self,
-        ctx: &egui::Context,
-        target: SortTarget,
-        primary: SortKey,
-        secondary: Option<SortKey>,
-    ) {
+    fn apply_sort(&mut self, ctx: &egui::Context, target: SortTarget, levels: Vec<SortLevel>) {
         let Some(mut model) = self.model.take() else {
             return;
         };
         let started = Instant::now();
-        self.start(ctx.clone(), "Classificando linhas…", move || {
-            let result =
-                book::sort_rows(&model, target, primary, secondary).and_then(|mut edit| {
+        let label = if target.orientation == book::SortOrientation::Columns {
+            "Classificando colunas…"
+        } else {
+            "Classificando linhas…"
+        };
+        self.start(ctx.clone(), label, move || {
+            let result = model
+                .plan_sort_levels(target, &levels)
+                .and_then(|mut edit| {
                     if edit.changed() {
                         edit.swap(&mut model)?;
                     }
@@ -3570,6 +5593,9 @@ impl App {
     }
 
     fn open_table_dialog(&mut self, ctx: &egui::Context) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(model) = self.model.take() else {
             return;
         };
@@ -3631,6 +5657,9 @@ impl App {
     }
 
     fn open_find_dialog(&mut self, replace: bool) {
+        if !self.require_single_area() {
+            return;
+        }
         if let Some(dialog) = &mut self.find_dialog {
             dialog.change_mode(replace);
         } else {
@@ -3798,12 +5827,12 @@ impl App {
             return;
         };
         if let ConditionalAction::OpenEdit(index) = action {
-            if editable && let Some(rule) = book.value_conditional_rule(self.sheet, index) {
+            if editable && let Some(rule) = book.highlight_rule(self.sheet, index) {
                 self.conditional_dialog = Some(ConditionalDialog::edit(index, rule));
             }
             return;
         }
-        self.conditional_dialog = match (&action, dialog) {
+        let next = match (&action, dialog) {
             (ConditionalAction::Save(index, ..) | ConditionalAction::Move(index, _), _) => {
                 Some(ConditionalDialog::manage(Some(*index)))
             }
@@ -3813,9 +5842,16 @@ impl App {
             }
             _ => None,
         };
+        let previous = std::mem::replace(&mut self.conditional_dialog, next);
         if !editable || matches!(action, ConditionalAction::Close) {
             return;
         }
+        let draft = matches!(
+            action,
+            ConditionalAction::Apply(..) | ConditionalAction::Save(..)
+        )
+        .then_some(previous)
+        .flatten();
         let mut book = self.model.take().unwrap();
         let sheet = self.sheet;
         self.start(
@@ -3824,11 +5860,11 @@ impl App {
             move || {
                 let (result, description) = match action {
                     ConditionalAction::Apply(rule, colors) => (
-                        book.add_value_rule(sheet, rule, colors),
+                        book.add_highlight_rule(sheet, rule, colors),
                         "Regra de formatação aplicada.",
                     ),
                     ConditionalAction::Save(index, rule, colors) => (
-                        book.edit_value_rule(sheet, index, rule, colors),
+                        book.edit_highlight_rule(sheet, index, rule, colors),
                         "Regra de formatação atualizada.",
                     ),
                     ConditionalAction::Move(index, up) => (
@@ -3841,12 +5877,15 @@ impl App {
                     ),
                     ConditionalAction::OpenEdit(_) | ConditionalAction::Close => unreachable!(),
                 };
-                Finished::Conditional(book, result, description)
+                Finished::Conditional(book, result, description, draft)
             },
         );
     }
 
     fn open_dimension_dialog(&mut self, first: Dimension, last: i32) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(worksheet) = self
             .model
             .as_ref()
@@ -3975,8 +6014,14 @@ impl App {
     ) {
         if let Some(mut model) = self.model.take() {
             let sheet = self.sheet;
+            let areas = self.selection_areas.clone();
             self.start(ctx.clone(), "Formatando células…", move || {
-                let result = model.format_grid(sheet, range, &patch);
+                let result = if let Some(areas) = &areas {
+                    model.format_cell_areas(sheet, areas, &patch)
+                } else {
+                    model.format_grid(sheet, range, &patch)
+                }
+                .map(|edit| (edit, None));
                 Finished::Styled(model, result)
             });
         }
@@ -3993,7 +6038,11 @@ impl App {
         action: MergeAction,
         confirmed: bool,
     ) {
-        if !self.limitations.is_empty() || self.task.is_some() || self.cell_editor.is_some() {
+        if !self.limitations.is_empty()
+            || self.task.is_some()
+            || self.cell_editor.is_some()
+            || !self.require_single_area()
+        {
             return;
         }
         if let Some(mut model) = self.model.take() {
@@ -4077,6 +6126,9 @@ impl App {
         last: i32,
         action: StructureAction,
     ) {
+        if !self.require_single_area() {
+            return;
+        }
         let Some(mut model) = self.model.take() else {
             return;
         };
@@ -4157,16 +6209,26 @@ impl App {
             let rows = self.model.as_ref().unwrap().visible_filter_rows(&target);
             self.filter = Some((target, rows));
         }
-        let Some((_, rows)) = &self.filter else {
+        let Some((filter, rows)) = &self.filter else {
             return;
         };
         if rows.is_empty() {
             return;
         }
         let span = self.selection();
+        let selected = if let Some(areas) = &self.selection_areas {
+            let rows = self
+                .model
+                .as_ref()
+                .unwrap()
+                .visible_filter_rows_in_areas(filter, rows, areas);
+            DeletionRows::Exact(rows)
+        } else {
+            DeletionRows::Span(book::visible_row_span(rows, span.top, span.bottom))
+        };
         let selection_only = !self.single_selection();
         self.delete_dialog = Some(DeleteDialog {
-            selected: book::visible_row_span(rows, span.top, span.bottom),
+            selected,
             selection_only,
             scope: self.default_delete_scope(),
             keep_filter: selection_only,
@@ -4203,7 +6265,8 @@ impl App {
                     area.range,
                 ));
             }
-            let selected = dialog.selected.len();
+            let selected_rows = dialog.selected.as_slice(rows);
+            let selected = selected_rows.len();
             if ui
                 .radio_value(
                     &mut dialog.selection_only,
@@ -4242,7 +6305,7 @@ impl App {
                 "Manter filtro aplicado após excluir",
             );
             let chosen = if dialog.selection_only {
-                &rows[dialog.selected.clone()]
+                selected_rows
             } else {
                 rows.as_slice()
             };
@@ -4301,17 +6364,19 @@ impl App {
         &mut self,
         ctx: &egui::Context,
         scope: Scope,
-        selected: Option<Range<usize>>,
+        selected: Option<DeletionRows>,
         keep_filter: bool,
     ) {
         let started = Instant::now();
         let Some((filter, visible)) = &self.filter else {
             return;
         };
-        let range = selected.clone().unwrap_or(0..visible.len());
-        let Some(rows) = visible.get(range.clone()).filter(|rows| !rows.is_empty()) else {
+        let rows = selected
+            .as_ref()
+            .map_or(visible.as_slice(), |selected| selected.as_slice(visible));
+        if rows.is_empty() {
             return;
-        };
+        }
         let count = rows.len();
         let anchor = if selected.is_some() {
             (rows[0], self.active.1)
@@ -4323,17 +6388,17 @@ impl App {
         };
         let (filter, visible) = self.filter.take().unwrap();
         self.start(ctx.clone(), "Excluindo linhas visíveis…", move || {
-            let result =
-                book::deletion_with_filter(&model, &filter, &visible[range], scope, keep_filter)
-                    .and_then(|mut edit| {
-                        edit.swap(&mut model)?;
-                        let view = keep_filter
-                            .then(|| {
-                                model.saved_view_at(filter.sheet, filter.first - 1, filter.column)
-                            })
-                            .flatten();
-                        Ok(DeletedResult { edit, view, anchor })
-                    });
+            let rows = selected
+                .as_ref()
+                .map_or(visible.as_slice(), |selected| selected.as_slice(&visible));
+            let result = book::deletion_with_filter(&model, &filter, rows, scope, keep_filter)
+                .and_then(|mut edit| {
+                    edit.swap(&mut model)?;
+                    let view = keep_filter
+                        .then(|| model.saved_view_at(filter.sheet, filter.first - 1, filter.column))
+                        .flatten();
+                    Ok(DeletedResult { edit, view, anchor })
+                });
             Finished::Deleted(model, result, count, started)
         });
     }
@@ -4345,7 +6410,7 @@ impl App {
         let Some(mut entry) = self.history.take(redo) else {
             return;
         };
-        if matches!(entry.edit, SheetEdit::Tabs(_)) {
+        if matches!(entry.edit, SheetEdit::Tabs(_) | SheetEdit::TextImported(_)) {
             self.remember_sheet_position();
         }
         let mut model = self.model.take().unwrap();
@@ -4365,7 +6430,9 @@ impl App {
                     | SheetEdit::Columns(_)
                     | SheetEdit::Table(_)
                     | SheetEdit::Filter(_)
-            ) || matches!(edit, SheetEdit::Cells(cells) if cells.changed_table_view());
+                    | SheetEdit::Subtotals(_)
+            ) || matches!(edit, SheetEdit::Cells(cells) if cells.changed_table_view())
+                || matches!(edit, SheetEdit::Scenario(changes) if changes.changed_table_view());
             let view = view
                 .then(|| {
                     model
@@ -4646,6 +6713,18 @@ impl App {
                     .filter(|row| row.hidden && (1..=1_048_576).contains(&row.r))
                     .map(|row| row.r),
             );
+            if !sheet.outline.rows.hidden_spans().is_empty() {
+                self.hidden_rows
+                    .retain(|&row| !sheet.outline.rows.hides(row));
+                self.hidden_rows.extend(
+                    sheet
+                        .outline
+                        .rows
+                        .hidden_spans()
+                        .iter()
+                        .flat_map(|&(first, last)| first..=last),
+                );
+            }
             self.hidden_rows.sort_unstable();
             self.hidden_rows.dedup();
             self.row_styles.extend(
@@ -4864,6 +6943,7 @@ impl App {
             self.move_column(left, -1)
         };
         let width = self.grid_viewport.width.max(COL);
+        let column_scale = grid_style::formula_column_scale(book.sheet_shows_formulas(self.sheet));
         let page_from = |start: i32| {
             let mut column = start;
             let mut remaining = width;
@@ -4873,7 +6953,7 @@ impl App {
                     break;
                 }
                 let crossed = if direction > 0 { column } else { next };
-                let size = grid_column_width(worksheet, crossed);
+                let size = grid_column_width(worksheet, crossed, column_scale);
                 if size > remaining && column != start {
                     break;
                 }
@@ -5007,6 +7087,7 @@ impl App {
 impl App {
     fn update_view(&mut self, ctx: &egui::Context) {
         self.receive(ctx);
+        self.formula_audit.sync(self.history.current);
         if self.header_resize.is_some()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
         {
@@ -5030,7 +7111,11 @@ impl App {
                 }));
             }
         }
-        let ready = self.task.is_none() && self.model.is_some();
+        let picking_print_titles = self
+            .print_titles
+            .as_ref()
+            .is_some_and(|dialog| dialog.picking());
+        let ready = self.task.is_none() && self.model.is_some() && !picking_print_titles;
         let editable = ready && self.limitations.is_empty();
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_close
@@ -5044,6 +7129,7 @@ impl App {
             && self.go_to_dialog.is_none()
             && self.names_dialog.is_none()
             && self.formula_names.is_none()
+            && !self.adding_watch()
             && self.selection_names_dialog.is_none()
             && self.delete_dialog.is_none()
             && self.merge_confirmation.is_none()
@@ -5055,17 +7141,54 @@ impl App {
             && self.color_filter.is_none()
             && self.conditions.is_none()
             && self.sort_dialog.is_none()
+            && self.advanced_filter_dialog.is_none()
+            && self.consolidate_dialog.is_none()
+            && self.goal_seek_dialog.is_none()
+            && self.data_table_dialog.is_none()
+            && self.text_import_dialog.is_none()
+            && self.text_export_dialog.is_none()
+            && self.scenarios_dialog.is_none()
             && self.format_dialog.is_none()
             && self.conditional_dialog.is_none()
             && self.dimension_dialog.is_none()
             && self.zoom_dialog.is_none()
+            && self.paste_special.is_none()
             && self.table_dialog.is_none()
             && self.totals_dialog.is_none()
+            && self.subtotal_dialog.is_none()
+            && self.print_titles.is_none()
+            && self.page_setup.is_none()
+            && self.print_preview.is_none()
             && self.tab_dialog.is_none()
             && self.structure_dialog.is_none()
             && self.pending_transition.is_none()
         {
+            if self.find_dialog.is_none()
+                && !ctx.wants_keyboard_input()
+                && self.model.as_ref().is_some_and(|book| {
+                    book.validation_input_message(self.sheet, self.active.0, self.active.1)
+                        .is_some()
+                })
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+            {
+                self.validation_prompt_dismissed = Some((self.sheet, self.active));
+            }
             if self.find_dialog.is_none() {
+                let calculation = ctx.input_mut(|input| {
+                    if input.consume_key(egui::Modifiers::SHIFT, Key::F9) {
+                        Some(Some(self.sheet))
+                    } else if input.consume_key(egui::Modifiers::NONE, Key::F9) {
+                        Some(None)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(sheet) = calculation {
+                    self.calculate_now(ctx, sheet);
+                }
+                if ctx.input_mut(take_show_formulas_shortcut) {
+                    self.toggle_sheet_formulas();
+                }
                 if ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::F3)
                 }) {
@@ -5084,6 +7207,16 @@ impl App {
             {
                 self.address_draft = None;
                 self.go_to_dialog = Some(go_to::Dialog::new(String::new(), None));
+            } else if self.find_dialog.is_none()
+                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::ALT, Key::Semicolon))
+            {
+                self.start_special_search(
+                    ctx,
+                    go_to::SpecialOptions {
+                        mode: go_to::SpecialMode::Visible,
+                        kinds: book::CellKinds::default(),
+                    },
+                );
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::F)) {
                 self.open_find_dialog(false);
@@ -5095,6 +7228,11 @@ impl App {
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::O))
             {
                 self.choose_file(ctx);
+            }
+            if self.find_dialog.is_none()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::P))
+            {
+                self.open_print_preview();
             }
             if self.find_dialog.is_none() {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::S)) {
@@ -5152,6 +7290,13 @@ impl App {
                         }
                     }
                 }
+                let paste_special = editable
+                    && ctx.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, Key::V)
+                    });
+                if paste_special {
+                    self.open_paste_special();
+                }
                 let clipboard_event = ctx.input_mut(|input| {
                     input
                         .events
@@ -5163,7 +7308,7 @@ impl App {
                 });
                 match clipboard_event {
                     Some(egui::Event::Copy) => self.copy_cells(ctx, self.selection(), false),
-                    Some(egui::Event::Paste(text)) => self.paste(ctx, text, true),
+                    Some(egui::Event::Paste(text)) if !paste_special => self.paste(ctx, text, true),
                     _ => {}
                 }
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Z)) {
@@ -5172,7 +7317,11 @@ impl App {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Y)) {
                     self.history(ctx, true);
                 }
-                if editable && self.task.is_none() && self.validation_choices.is_none() {
+                if editable
+                    && self.task.is_none()
+                    && self.validation_choices.is_none()
+                    && !paste_special
+                {
                     let sum = ctx.input_mut(|input| {
                         let pressed = input.consume_key(egui::Modifiers::ALT, Key::Equals);
                         if pressed {
@@ -5325,6 +7474,8 @@ impl App {
                         let top = address(range.top, range.left);
                         let name = if let Some(editor) = &self.cell_editor {
                             address(editor.origin.cell.0, editor.origin.cell.1)
+                        } else if self.selection_areas.is_some() {
+                            address(self.active.0, self.active.1)
                         } else if let Some(name) = self
                             .model
                             .as_ref()
@@ -5483,6 +7634,7 @@ impl App {
                                 draft,
                                 ctx,
                                 formula_id,
+                                self.editor_selection(),
                             ));
                             self.status =
                                 "Editando célula · Enter para confirmar · Esc para cancelar".into();
@@ -5545,6 +7697,13 @@ impl App {
             self.formula_drag = None;
         }
 
+        if picking_print_titles && self.pending_transition.is_none() {
+            let selection = self.selection();
+            self.print_titles
+                .as_mut()
+                .unwrap()
+                .show_picker(ctx, selection);
+        }
         let editing = self.cell_editor.is_some();
         let pointing = self.pending_transition.is_none()
             && self.formula_names.is_none()
@@ -5559,9 +7718,33 @@ impl App {
             .show(ctx, |ui| {
                 let (zoom, grid_lines) = self.sheet_view();
                 let mut requested_zoom = None;
-                let range = self.selection();
+                let mut requested_view = None;
+                let page_break_view = self.page_break_view_enabled();
+                let range = self
+                    .selection_areas
+                    .as_ref()
+                    .map_or_else(|| self.selection(), |areas| areas.bounds());
                 let (metrics, pending) = self.selection_metrics(ctx, range);
-                let status = if pointing
+                let busy_status = self.busy_started.map(|started| {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                    let seconds = started.elapsed().as_secs();
+                    if let Some(progress) = &self.text_file_progress {
+                        let percent = progress.load(std::sync::atomic::Ordering::Relaxed);
+                        format!("{} {percent}% · {seconds} s", self.busy)
+                    } else if seconds > 0 {
+                        format!("{} · {seconds} s", self.busy)
+                    } else {
+                        self.busy.to_owned()
+                    }
+                });
+                let calculation_status = self
+                    .model
+                    .as_ref()
+                    .filter(|book| book.calculation_pending())
+                    .map(|_| format!("{} · Cálculo pendente", self.status));
+                let status = if let Some(status) = &busy_status {
+                    status
+                } else if pointing
                     && self
                         .cell_editor
                         .as_ref()
@@ -5569,9 +7752,13 @@ impl App {
                 {
                     "Selecione células para a fórmula · F2 para editar o texto"
                 } else {
-                    &self.status
+                    calculation_status.as_deref().unwrap_or(&self.status)
                 };
-                let dimensions = (range.bottom - range.top + 1, range.right - range.left + 1);
+                let dimensions = if self.selection_areas.is_some() {
+                    (1, 1)
+                } else {
+                    (range.bottom - range.top + 1, range.right - range.left + 1)
+                };
                 selection_summary::show(
                     ui,
                     status,
@@ -5580,10 +7767,15 @@ impl App {
                     &mut self.preferences.status_metrics,
                     dimensions,
                     |ui| {
+                        requested_view =
+                            workspace_ui::status_sheet_view(ui, page_break_view, ready && !editing);
                         requested_zoom =
                             workspace_ui::status_zoom_controls(ui, zoom, editable && !editing);
                     },
                 );
+                if let Some(enabled) = requested_view {
+                    self.set_page_break_view(enabled);
+                }
                 match requested_zoom {
                     Some(workspace_ui::ZoomAction::Level(zoom)) => {
                         self.change_sheet_view(zoom, grid_lines)
@@ -5600,12 +7792,22 @@ impl App {
                 bottom: 3,
             }))
             .show(ctx, |ui| {
-                self.show_sheet_tabs(ui, ctx, editable, editing, pointing)
+                if self.model.is_some() {
+                    let capture = busy_view::Capture::begin(ui);
+                    ui.add_enabled_ui(!picking_print_titles, |ui| {
+                        self.show_sheet_tabs(ui, ctx, editable, editing, pointing);
+                    });
+                    capture.finish(ui, &mut self.last_tabs);
+                } else {
+                    self.last_tabs.paint(ui, true);
+                }
             });
 
+        self.show_watch_panel(ctx, true);
         let picker_header = self.picker.as_ref().and_then(|pane| pane.header);
         let mut filter_menu_anchor = None;
         let mut validation_anchor = None;
+        let mut validation_prompt_anchor = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::WHITE))
             .show(ctx, |ui| {
@@ -5638,15 +7840,24 @@ impl App {
                     return;
                 }
                 let Some(model) = &self.model else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(self.busy);
-                    });
+                    if !self.last_grid.paint(ui, false) {
+                        ui.centered_and_justified(|ui| ui.label(self.busy));
+                    }
                     return;
                 };
+                if let Some(error) =
+                    self.page_break_view
+                        .prepare(model, self.sheet, self.history.current)
+                {
+                    self.status = error;
+                }
+                let capture = busy_view::Capture::begin(ui);
                 let mut clicked = None;
                 let mut table_filter = None;
+                let mut outline_command = None;
                 let mut copy_visible_from_menu = None;
                 let mut delete_from_menu = None;
+                let mut check_error_from_menu = None;
                 let mut filter_from_menu = None;
                 let mut header_command = None;
                 let mut drag_start = None;
@@ -5656,6 +7867,7 @@ impl App {
                 let mut editor_bounds = None;
                 let mut header_resize = None;
                 let mut fit_column = None;
+                let mut fit_row = None;
                 let outside_ribbon = |position: &egui::Pos2| {
                     ribbon_overlay.is_none_or(|overlay| !overlay.contains(*position))
                 };
@@ -5674,19 +7886,36 @@ impl App {
                     && !editing
                     && model.has_list_choices(self.sheet, self.active.0, self.active.1);
                 let worksheet = &model.workbook.worksheets[self.sheet as usize];
+                let invalid_cells = self
+                    .validation_circles
+                    .get(&worksheet.sheet_id)
+                    .filter(|audit| audit.revision == Some(self.history.current))
+                    .map(|audit| &audit.cells);
                 let table_outlines = model.table_outlines(self.sheet);
                 let auto_filter = model.range_auto_filter(self.sheet);
                 let zoom = f32::from(model.sheet_zoom(self.sheet)) / f32::from(book::DEFAULT_ZOOM);
+                let show_formulas = model.sheet_shows_formulas(self.sheet);
+                let column_scale = grid_style::formula_column_scale(show_formulas);
                 let headings = model.sheet_headings(self.sheet);
                 let header_size = grid_heading_size(zoom, headings);
-                let row_header_width = header_size.x;
+                let row_outline = workspace_ui::OutlineGutter::new(
+                    &worksheet.outline,
+                    book::OutlineAxis::Rows,
+                    headings,
+                );
+                let column_outline = workspace_ui::OutlineGutter::new(
+                    &worksheet.outline,
+                    book::OutlineAxis::Columns,
+                    headings,
+                );
+                let row_header_width = header_size.x + row_outline.size();
                 let (frozen_rows, frozen_columns) = self.frozen_panes();
                 let grid_origin = ui.cursor().min;
                 let available_width = (ui.available_width() - row_header_width - 10.).max(30.);
                 let mut used_width = 0.;
                 let mut frozen_width = 0.;
                 self.first_col = self.first_col.max(frozen_columns + 1);
-                let column_width = |col| grid_column_width(worksheet, col) * zoom;
+                let column_width = |col| grid_column_width(worksheet, col, column_scale) * zoom;
                 if let Some(target) = self
                     .restore_column
                     .take()
@@ -5735,6 +7964,22 @@ impl App {
                 let mut column_bounds = Vec::with_capacity(columns.len());
                 if headings {
                     let column_header_height = header_size.y;
+                    if column_outline.size() > 0. {
+                        ui.horizontal(|ui| {
+                            let (corner, _) = ui.allocate_exact_size(
+                                Vec2::new(row_header_width, column_outline.size()),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(corner, 0., HEADER);
+                            for &(col, width, _) in &columns {
+                                if let Some(group) =
+                                    column_outline.show(ui, col, width, editable && !editing)
+                                {
+                                    outline_command = Some((book::OutlineAxis::Columns, group));
+                                }
+                            }
+                        });
+                    }
                     ui.horizontal(|ui| {
                         draw_header(
                             ui,
@@ -5751,7 +7996,10 @@ impl App {
                                 width,
                                 column_header_height,
                                 &number_to_column(col).unwrap(),
-                                (range.left..=range.right).contains(&col),
+                                self.selection_areas.as_ref().map_or_else(
+                                    || (range.left..=range.right).contains(&col),
+                                    |areas| areas.has_column(col),
+                                ),
                                 false,
                                 zoom,
                             );
@@ -5761,7 +8009,7 @@ impl App {
                                     ui,
                                     header.rect,
                                     Dimension::Column(col),
-                                    zoom,
+                                    zoom * column_scale,
                                     mouse_press,
                                 );
                                 header_resize = drag.or(header_resize);
@@ -5814,6 +8062,12 @@ impl App {
                     area = area.vertical_scroll_offset((pos * zoom - frozen_height).max(0.));
                 }
                 let sheet = self.sheet;
+                let draw_audit = self.formula_audit.visible_at(self.history.current) && !editing;
+                let breaks = model.page_breaks(sheet);
+                let show_manual_breaks = !model.print_fits_to_pages(sheet);
+                let page_break_view = self.page_break_view.active(sheet);
+                let draw_breaks = page_break_view || !breaks.0.is_empty() || !breaks.1.is_empty();
+                let mut visible_rows = Vec::new();
                 let formula_reference = self
                     .cell_editor
                     .as_ref()
@@ -5839,33 +8093,57 @@ impl App {
                 let mut render_row = |ui: &mut egui::Ui, index: usize, merges: &VisibleMerges| {
                     let row = self.row_at(index);
                     let height = self.row_heights.height(index, ROW) * zoom;
+                    if draw_audit || draw_breaks {
+                        let top = ui.cursor().min.y;
+                        let visible = egui::Rangef::new(
+                            top.max(ui.clip_rect().top()),
+                            (top + height).min(ui.clip_rect().bottom()),
+                        );
+                        if visible.min < visible.max {
+                            visible_rows.push((row, visible));
+                        }
+                    }
                     let inherited = self.row_styles.get(&row).copied();
                     ui.allocate_ui_with_layout(
                         Vec2::new(ui.available_width(), height),
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             if headings {
+                                if row_outline.size() > 0.
+                                    && let Some(group) =
+                                        row_outline.show(ui, row, height, editable && !editing)
+                                {
+                                    outline_command = Some((book::OutlineAxis::Rows, group));
+                                }
                                 let row_header = draw_header(
                                     ui,
-                                    row_header_width,
+                                    header_size.x,
                                     height,
                                     &row.to_string(),
-                                    (range.top..=range.bottom).contains(&row),
+                                    self.selection_areas.as_ref().map_or_else(
+                                        || (range.top..=range.bottom).contains(&row),
+                                        |areas| areas.has_row(row),
+                                    ),
                                     true,
                                     zoom,
                                 );
                                 if editable && !editing {
-                                    header_resize = workspace_ui::HeaderResize::interact(
+                                    let (drag, fit) = workspace_ui::HeaderResize::interact(
                                         ui,
                                         row_header.rect,
                                         Dimension::Row(row),
                                         zoom,
                                         mouse_press,
-                                    )
-                                    .0
-                                    .or(header_resize);
+                                    );
+                                    header_resize = drag.or(header_resize);
+                                    if fit {
+                                        fit_row = Some(row);
+                                    }
                                 }
-                                if row_header.clicked() {
+                                if row_header.clicked()
+                                    && self.header_resize.is_none()
+                                    && header_resize.is_none()
+                                {
                                     clicked = Some((row, self.active.1, false));
                                 }
                                 if editable && !editing {
@@ -5909,17 +8187,26 @@ impl App {
                                 } else {
                                     None
                                 };
-                                let in_selection = (range.top..=range.bottom).contains(&row)
-                                    && (range.left..=range.right).contains(&col);
+                                let in_selection = self.selection_areas.as_ref().map_or_else(
+                                    || {
+                                        (range.top..=range.bottom).contains(&row)
+                                            && (range.left..=range.right).contains(&col)
+                                    },
+                                    |areas| {
+                                        areas.contains(anchor.0, anchor.1)
+                                            || areas.contains(row, col)
+                                    },
+                                );
                                 let (slot, response) = ui.allocate_exact_size(
                                     Vec2::new(width, height),
                                     Sense::click_and_drag(),
                                 );
+                                let mut formula_error = false;
                                 if fragment.is_none_or(|(_, first)| first) {
                                     let rect = fragment.map_or(slot, |(part, _)| part.rect);
                                     let (value_row, value_col) = anchor;
                                     let cell = worksheet.cell(value_row, value_col);
-                                    let kind = CellKind::of(cell.as_deref());
+                                    let mut kind = CellKind::of(cell.as_deref());
                                     let (row_style, column_style) = if anchor == (row, col) {
                                         (inherited, column_style)
                                     } else {
@@ -5968,20 +8255,38 @@ impl App {
                                     });
                                     let show_value =
                                         fragment.is_none_or(|(part, _)| part.show_value);
-                                    let value = cell.as_deref().filter(|_| show_value).map_or_else(
-                                        String::new,
-                                        |cell| {
-                                            grid_style::formatted_cell_text(
-                                                model,
-                                                sheet,
-                                                value_row,
-                                                value_col,
-                                                cell,
-                                                kind,
-                                                conditional.as_ref(),
-                                            )
-                                        },
-                                    );
+                                    formula_error = show_value
+                                        && cell
+                                            .as_deref()
+                                            .and_then(book::evaluated_formula_error)
+                                            .is_some()
+                                        && !model
+                                            .formula_error_is_ignored(sheet, value_row, value_col);
+                                    let formula = (show_formulas
+                                        && show_value
+                                        && cell.as_deref().is_some_and(|cell| cell.has_formula()))
+                                    .then(|| model.shown_formula(sheet, value_row, value_col))
+                                    .flatten();
+                                    let shows_formula = formula.is_some();
+                                    let value = formula.unwrap_or_else(|| {
+                                        cell.as_deref().filter(|_| show_value).map_or_else(
+                                            String::new,
+                                            |cell| {
+                                                grid_style::formatted_cell_text(
+                                                    model,
+                                                    sheet,
+                                                    value_row,
+                                                    value_col,
+                                                    cell,
+                                                    kind,
+                                                    conditional.as_ref(),
+                                                )
+                                            },
+                                        )
+                                    });
+                                    if shows_formula {
+                                        kind = CellKind::Text;
+                                    }
                                     let is_active = self.active == anchor;
                                     let filter_inset =
                                         if show_arrow { FILTER_ARROW_SPACE } else { 0. };
@@ -6002,22 +8307,35 @@ impl App {
                                             validation_anchor = Some(anchor);
                                         }
                                     }
-                                    let edges = merge.map_or(
+                                    let edges = if let Some(areas) = &self.selection_areas {
+                                        let (top, left, bottom, right) = merge
+                                            .map_or((row, col, row, col), |m| {
+                                                (m.row, m.column, m.last_row(), m.last_column())
+                                            });
                                         [
-                                            col == range.left,
-                                            index == selection_rows.start,
-                                            col == range.right,
-                                            index + 1 == selection_rows.end,
-                                        ],
-                                        |merge| {
+                                            !areas.contains(row, left - 1),
+                                            !areas.contains(top - 1, col),
+                                            !areas.contains(row, right + 1),
+                                            !areas.contains(bottom + 1, col),
+                                        ]
+                                    } else {
+                                        merge.map_or(
                                             [
-                                                merge.column == range.left,
-                                                merge.row == range.top,
-                                                merge.last_column() == range.right,
-                                                merge.last_row() == range.bottom,
-                                            ]
-                                        },
-                                    );
+                                                col == range.left,
+                                                index == selection_rows.start,
+                                                col == range.right,
+                                                index + 1 == selection_rows.end,
+                                            ],
+                                            |merge| {
+                                                [
+                                                    merge.column == range.left,
+                                                    merge.row == range.top,
+                                                    merge.last_column() == range.right,
+                                                    merge.last_row() == range.bottom,
+                                                ]
+                                            },
+                                        )
+                                    };
                                     GridCell {
                                         zoom,
                                         value,
@@ -6025,7 +8343,7 @@ impl App {
                                         style,
                                         conditional: conditional
                                             .as_ref()
-                                            .filter(|_| show_value)
+                                            .filter(|_| show_value && !shows_formula)
                                             .map(|style| (style, &model.workbook.theme)),
                                         in_selection,
                                         selection_edges: edges,
@@ -6035,6 +8353,20 @@ impl App {
                                         trailing_space: filter_inset + validation_inset,
                                     }
                                     .paint(ui, rect, LINE, ACCENT);
+                                    if formula_error {
+                                        formula_errors_ui::mark(ui, rect, zoom);
+                                    }
+                                    if show_value
+                                        && invalid_cells.is_some_and(|cells| {
+                                            cells.contains(&(value_row, value_col))
+                                        })
+                                    {
+                                        validation_ui::draw_invalid_circle(ui, rect, zoom);
+                                    }
+                                    if is_active && show_value && ui.is_rect_visible(rect) {
+                                        validation_prompt_anchor =
+                                            Some((sheet, anchor, rect.intersect(ui.clip_rect())));
+                                    }
                                     if is_active
                                         && editing
                                         && !editing_in_bar
@@ -6106,7 +8438,22 @@ impl App {
                                 }
                                 if editable && !editing {
                                     response.context_menu(|ui| {
-                                        if workspace_ui::copy_visible_menu_item(ui).clicked() {
+                                        if formula_error
+                                            && ui.button("Verificar erro de fórmula").clicked()
+                                        {
+                                            check_error_from_menu = Some(anchor);
+                                            ui.close();
+                                        }
+                                        let can_copy =
+                                            in_selection || self.selection_areas.is_none();
+                                        if ui
+                                            .add_enabled_ui(
+                                                can_copy,
+                                                workspace_ui::copy_visible_menu_item,
+                                            )
+                                            .inner
+                                            .clicked()
+                                        {
                                             copy_visible_from_menu = Some(if in_selection {
                                                 range
                                             } else {
@@ -6224,6 +8571,43 @@ impl App {
                         Stroke::new(1.5_f32, ACCENT),
                     );
                 }
+                let mut page_drag = (false, None);
+                if draw_audit || draw_breaks {
+                    let clip = egui::Rect::from_min_max(
+                        grid_origin
+                            + Vec2::new(row_header_width, header_size.y + column_outline.size()),
+                        body.inner_rect.right_bottom(),
+                    );
+                    if page_break_view {
+                        page_drag = self.page_break_view.paint(
+                            ui,
+                            clip,
+                            &visible_rows,
+                            &column_bounds,
+                            page_break_ui::Pointer {
+                                position: pointer,
+                                press: mouse_press
+                                    .filter(|&p| ctx.layer_id_at(p) == Some(ui.layer_id())),
+                                down,
+                                released,
+                                can_edit: editable && !editing,
+                            },
+                        );
+                    } else if draw_breaks {
+                        page_break_ui::draw(
+                            ui,
+                            clip,
+                            breaks,
+                            show_manual_breaks,
+                            &visible_rows,
+                            &column_bounds,
+                        );
+                    }
+                    if draw_audit {
+                        self.formula_audit
+                            .draw(ui, sheet, clip, &visible_rows, &column_bounds);
+                    }
+                }
                 if let Some(drag) = header_resize {
                     self.header_resize = Some(drag);
                 }
@@ -6266,6 +8650,8 @@ impl App {
                     ),
                 };
                 let mut validation_arrow_clicked = false;
+                capture.finish(ui, &mut self.last_grid);
+                self.last_grid_zoom = model.sheet_zoom(sheet);
                 if let Some(anchor) = validation_anchor {
                     let response = anchor.arrow(ui, self.validation_choices.is_some());
                     validation_arrow_clicked = response.clicked();
@@ -6278,7 +8664,13 @@ impl App {
                 if !down {
                     self.dragging_selection = false;
                 }
-                if let Some(command) = editor_command.take() {
+                if page_drag.0 {
+                    self.dragging_selection = false;
+                    if let Some(action) = page_drag.1 {
+                        self.move_page_break(action);
+                        ctx.request_repaint();
+                    }
+                } else if let Some(command) = editor_command.take() {
                     self.finish_cell_editor(ctx, command);
                 } else if editing {
                     if self.formula_names.is_some() {
@@ -6332,14 +8724,22 @@ impl App {
                         };
                         self.finish_cell_editor(ctx, EditorCommand::Commit(after));
                     }
+                } else if let Some((axis, group)) = outline_command {
+                    self.change_outline(ctx, axis, book::OutlineAction::Toggle(group));
                 } else if validation_arrow_clicked {
                     if self.validation_choices.take().is_none() {
                         self.open_validation_choices();
                     }
                 } else if let Some((dimension, pixels)) = resize {
                     self.resize_dimension(dimension, pixels);
+                } else if let Some(row) = fit_row {
+                    self.fit_row_selection(ctx, Some(row));
                 } else if let Some(column) = fit_column {
                     self.fit_column(ctx, column);
+                } else if let Some(anchor) = check_error_from_menu {
+                    self.select_cell(anchor, false);
+                    self.load_active();
+                    self.start_formula_check(ctx, self.sheet);
                 } else if let Some(range) = copy_visible_from_menu {
                     self.copy_cells(ctx, range, true);
                 } else if let Some((row, column)) = filter_from_menu {
@@ -6359,6 +8759,7 @@ impl App {
                             self.open_dimension_dialog(dimension, last);
                         }
                         HeaderCommand::FitColumn(col) => self.fit_column(ctx, col),
+                        HeaderCommand::FitRows(row) => self.fit_row_selection(ctx, Some(row)),
                         HeaderCommand::Visibility(StructureAxis::Columns, first, last, hidden) => {
                             self.edit_column_visibility(first, last, hidden);
                         }
@@ -6398,22 +8799,62 @@ impl App {
 
         self.show_filter_picker(ctx, filter_menu_anchor);
         self.show_validation_choices(ctx, validation_anchor);
+        let current = (self.sheet, self.active);
+        if self.validation_prompt_dismissed != Some(current) {
+            self.validation_prompt_dismissed = None;
+        }
+        if self.validation_choices.is_none()
+            && self.validation_setup.is_none()
+            && self.validation_confirmation.is_none()
+            && self.pending_transition.is_none()
+            && self.validation_prompt_dismissed.is_none()
+            && !editing
+            && let Some((sheet, cell, rect)) = validation_prompt_anchor
+            && (sheet, cell) == current
+            && let Some(message) = self
+                .model
+                .as_ref()
+                .and_then(|book| book.validation_input_message(sheet, cell.0, cell.1))
+        {
+            validation_ui::draw_input_message(ctx, rect, message);
+        }
 
         self.show_color_filter(ctx);
         self.show_condition_dialog(ctx);
         self.show_tab_dialog(ctx);
         self.show_sort_dialog(ctx);
+        self.show_advanced_filter(ctx);
+        self.show_consolidation(ctx);
+        self.show_goal_seek(ctx);
+        self.show_data_table(ctx);
+        self.show_text_import(ctx);
+        self.show_text_export(ctx);
+        self.show_scenarios(ctx);
+        self.show_duplicates_dialog(ctx);
+        self.show_series_dialog(ctx);
         self.show_format_dialog(ctx);
         self.show_conditional_dialog(ctx);
         self.show_dimension_dialog(ctx);
         self.show_zoom_dialog(ctx);
+        self.show_paste_special(ctx);
         self.show_find_dialog(ctx);
         self.show_names(ctx);
         self.show_formula_names(ctx);
+        self.show_formula_audit(ctx);
+        self.show_formula_checker(ctx);
+        self.show_formula_evaluation(ctx);
+        self.show_watch_panel(ctx, false);
+        self.show_add_watch(ctx);
         self.show_selection_names(ctx);
         self.show_go_to_dialog(ctx);
         self.show_table_dialog(ctx);
         self.show_totals_dialog(ctx);
+        self.show_subtotal_dialog(ctx);
+        if !picking_print_titles {
+            self.show_print_titles(ctx);
+        }
+        self.show_page_setup(ctx);
+        self.show_print_preview(ctx);
         self.show_structure_dialog(ctx);
         self.show_merge_confirmation(ctx);
 
@@ -6435,6 +8876,7 @@ impl App {
                 self.status = format!("Não foi possível gravar a medição em {}.", path.display());
             }
         }
+        self.refresh_validation_circles(ctx);
         workspace_ui::resize_window_from_border(ctx);
     }
 }
@@ -6466,6 +8908,31 @@ fn draw_formula_reference(ui: &egui::Ui, rect: egui::Rect, range: GridRange, row
             painter.line_segment(points, outline);
         }
     }
+}
+
+fn take_show_formulas_shortcut(input: &mut egui::InputState) -> bool {
+    let mut pressed = false;
+    input.events.retain(|event| {
+        if let egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat,
+            modifiers,
+        } = event
+            && modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.shift
+            && !modifiers.mac_cmd
+            && (*key == Key::Backtick || *physical_key == Some(Key::Backtick))
+        {
+            pressed |= !repeat;
+            false
+        } else {
+            true
+        }
+    });
+    pressed
 }
 
 fn primary_pointer_press(input: &egui::InputState) -> Option<egui::Pos2> {
@@ -6631,6 +9098,223 @@ mod tests {
             },
             |ctx| app.update_view(ctx),
         )
+    }
+
+    #[test]
+    fn row_autofit_works_from_ribbon_header_menu_and_double_click() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut sheet = book::blank();
+        sheet.set_user_input(0, 1, 1, "Grande".into()).unwrap();
+        sheet
+            .set_user_input(0, 2, 1, "Título girado".into())
+            .unwrap();
+        sheet
+            .format_grid(
+                0,
+                GridRange::between((1, 1), (1, 1)),
+                &book::FormatPatch {
+                    font_size: Some(32),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        sheet
+            .format_grid(
+                0,
+                GridRange::between((2, 1), (2, 1)),
+                &book::FormatPatch {
+                    orientation: Some(book::TextOrientation::Degrees(90)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        app.load(sheet, "Autoajuste".into());
+        app.go_to("A1:A2").unwrap();
+        let selection = app.selection();
+        let heights = |app: &App| [0, 1].map(|row| app.row_heights.height(row, ROW));
+        let paint = |app: &mut App| {
+            frame(app, &ctx, vec![]);
+            frame(app, &ctx, vec![])
+        };
+        let confirm = |app: &mut App| {
+            let output = paint(app);
+            let item = visible_label(&output, "AutoAjuste da Altura da Linha").unwrap();
+            click_position(app, &ctx, item, egui::PointerButton::Primary);
+            finish_job(app, &ctx);
+        };
+        let output = paint(&mut app);
+        let format = visible_label(&output, "Formatar").unwrap();
+        click_position(&mut app, &ctx, format, egui::PointerButton::Primary);
+        confirm(&mut app);
+        let fitted = heights(&app);
+        assert!(fitted[0] >= 40. && fitted[1] > fitted[0], "{fitted:?}");
+        assert_eq!(app.history.undo.len(), 1);
+        assert_eq!(app.selection(), selection);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(heights(&app), [ROW, ROW]);
+
+        let output = paint(&mut app);
+        let center = visible_label(&output, "1").unwrap();
+        click_position(&mut app, &ctx, center, egui::PointerButton::Secondary);
+        confirm(&mut app);
+        assert_eq!(heights(&app), fitted);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+
+        // The ribbon and context-menu clicks happened in simulated time.
+        // Start an independent mouse gesture after their multi-click window.
+        let next_time = ctx.input(|input| input.time) + 1.;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1120., 720.),
+                )),
+                time: Some(next_time),
+                ..Default::default()
+            },
+            |ctx| app.update_view(ctx),
+        );
+        let output = paint(&mut app);
+        let edge = visible_label(&output, "1").unwrap() + Vec2::new(0., ROW / 2. - 2.);
+        click_position(&mut app, &ctx, edge, egui::PointerButton::Primary);
+        click_position(&mut app, &ctx, edge, egui::PointerButton::Primary);
+        if app.task.is_some() {
+            finish_job(&mut app, &ctx);
+        }
+        assert_eq!(heights(&app), fitted, "duplo clique em {edge:?}");
+        assert_eq!(app.selection(), selection);
+    }
+
+    #[test]
+    fn text_orientation_ribbon_rotates_grid_cells_and_undo_restores_them() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .set_user_input(0, 1, 1, "Título norte".into())
+            .unwrap();
+        model
+            .resize_dimension(0, book::Dimension::Row(1), 90.)
+            .unwrap();
+        app.load(model, "Orientação".into());
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let icon = visible_label(&output, "ab").unwrap();
+        click_position(&mut app, &ctx, icon, egui::PointerButton::Primary);
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let preset = visible_label(&output, "Inclinar para cima").unwrap();
+        click_position(&mut app, &ctx, preset, egui::PointerButton::Primary);
+        finish_job(&mut app, &ctx);
+        let title_angles = |output: egui::FullOutput| {
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == "Título norte" => {
+                        Some(text.angle)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let applied = title_angles(frame(&mut app, &ctx, vec![]));
+        assert!(
+            applied
+                .iter()
+                .any(|angle| (angle + std::f32::consts::FRAC_PI_4).abs() < 0.001),
+            "{applied:?}"
+        );
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        let restored = title_angles(frame(&mut app, &ctx, vec![]));
+        assert!(!restored.is_empty() && restored.iter().all(|&angle| angle == 0.));
+    }
+
+    #[test]
+    fn page_break_view_ribbon_drag_updates_the_print_plan_and_preserves_selection() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .set_user_input(0, 2, 2, "Relatório de compras".into())
+            .unwrap();
+        model
+            .edit_print_area(0, Some(GridRange::between((2, 2), (30, 6))))
+            .unwrap();
+        model
+            .edit_page_breaks(
+                0,
+                GridRange::between((4, 4), (4, 4)),
+                PageBreakAction::Insert,
+            )
+            .unwrap();
+        app.load(model, "Paginação".into());
+        app.commands = Commands::Exibicao;
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let toggle = visible_label(&output, "Quebra de Página").unwrap();
+        click_position(&mut app, &ctx, toggle, egui::PointerButton::Primary);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(app.page_break_view_enabled());
+        assert!(visible_label(&output, "Página 1").is_some());
+        assert!(visible_label(&output, "Relatório de compras").is_some());
+
+        let x = visible_label(&output, "C").unwrap().x;
+        let cell_top = |row| visible_label(&output, row).unwrap().y - ROW / 2.;
+        let row_from = egui::pos2(x, cell_top("4"));
+        let row_to = egui::pos2(x, cell_top("7"));
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let drag = |app: &mut App, from, to| {
+            frame(app, &ctx, vec![egui::Event::PointerMoved(from)]);
+            frame(app, &ctx, vec![press(from, true)]);
+            frame(app, &ctx, vec![egui::Event::PointerMoved(to)]);
+            frame(app, &ctx, vec![press(to, false)]);
+        };
+        drag(&mut app, row_from, row_to);
+        let cut = |app: &App| app.model.as_ref().unwrap().page_breaks(0).0[0].before;
+        assert_eq!(cut(&app), 7);
+        assert_eq!(app.active, (1, 1));
+        let plan = app.model.as_ref().unwrap().print_preview(0).unwrap();
+        assert_eq!(plan.page(0).unwrap().body.bottom, 6);
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(cut(&app), 4);
+        let heading = |label| visible_label(&output, label).unwrap().x;
+        let y = visible_label(&output, "3").unwrap().y;
+        let col_from = egui::pos2((heading("C") + heading("D")) / 2., y);
+        let col_to = egui::pos2((heading("D") + heading("E")) / 2., y);
+        drag(&mut app, col_from, col_to);
+        let column = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .page_breaks(0)
+                .1
+                .first()
+                .map(|entry| entry.before)
+        };
+        assert_eq!(column(&app), Some(5));
+        frame(&mut app, &ctx, vec![]);
+        drag(&mut app, col_to, egui::pos2(11., y));
+        assert_eq!(column(&app), None);
+        assert_eq!(app.active, (1, 1));
+        let output = frame(&mut app, &ctx, vec![]);
+        let normal = visible_label(&output, "Normal").unwrap();
+        click_position(&mut app, &ctx, normal, egui::PointerButton::Primary);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(!app.page_break_view_enabled());
+        assert!(visible_label(&output, "Página 1").is_none());
+        assert_eq!(cut(&app), 4);
     }
 
     #[test]
@@ -7380,6 +10064,220 @@ mod tests {
     }
 
     #[test]
+    fn insert_ribbon_edits_the_first_page_footer_and_supports_undo() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Inserir;
+        let click = |app: &mut App, label: &str| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Cabeçalho e Rodapé");
+        click(&mut app, "Primeira página diferente");
+        click(&mut app, "Primeira página");
+        click(&mut app, "Rodapé");
+        click(&mut app, "Inserir campo");
+        click(&mut app, "Página X de Y");
+        click(&mut app, "OK");
+
+        let settings = |app: &App| app.model.as_ref().unwrap().print_header_footer(0).unwrap();
+        assert!(app.page_setup.is_none());
+        let saved = settings(&app);
+        assert!(saved.different_first);
+        assert_eq!(saved.first.footer.center, "Página &P de &N");
+        assert!(saved.regular.footer.center.is_empty());
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(!settings(&app).different_first);
+        assert!(settings(&app).first.footer.center.is_empty());
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(settings(&app), saved);
+    }
+
+    #[test]
+    fn page_setup_ribbon_edits_printing_without_hiding_lines_on_screen() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Pagina;
+        let click = |app: &mut App, label: &str| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        let print_lines = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .page_settings(0)
+                .print_grid_lines
+        };
+        click(&mut app, "Configurar Página");
+        click(&mut app, "Planilha");
+        click(&mut app, "Imprimir linhas de grade");
+        click(&mut app, "Cancelar");
+        assert!(!print_lines(&app));
+        click(&mut app, "Configurar Página");
+        click(&mut app, "Planilha");
+        click(&mut app, "Imprimir linhas de grade");
+        click(&mut app, "Preto e branco");
+        click(&mut app, "À direita e depois para baixo");
+        click(&mut app, "OK");
+        assert!(app.page_setup.is_none());
+        assert!(print_lines(&app));
+        let output = |app: &App| app.model.as_ref().unwrap().page_settings(0);
+        assert!(output(&app).black_and_white);
+        assert_eq!(output(&app).page_order, book::PrintPageOrder::OverThenDown);
+        assert!(app.model.as_ref().unwrap().workbook.worksheets[0].show_grid_lines);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(!print_lines(&app));
+        assert!(!output(&app).black_and_white);
+        assert_eq!(output(&app).page_order, book::PrintPageOrder::DownThenOver);
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert!(print_lines(&app));
+        assert!(output(&app).black_and_white);
+    }
+
+    #[test]
+    fn print_titles_ribbon_picks_from_the_grid_and_commits_one_history_edit() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Pagina;
+        let click = |app: &mut App, label: &str| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        let titles = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .print_title_references(0)
+                .unwrap()
+        };
+        click(&mut app, "Imprimir Títulos");
+        click(&mut app, "Selecionar linhas");
+        click(&mut app, "3");
+        click(&mut app, "Confirmar seleção");
+        assert_eq!(app.print_titles.as_ref().unwrap().rows, "$3:$3");
+        click(&mut app, "Selecionar colunas");
+        click(&mut app, "D");
+        click(&mut app, "Voltar");
+        assert!(app.print_titles.as_ref().unwrap().columns.is_empty());
+        assert_eq!(app.sheet, 0);
+        assert_eq!(titles(&app), ["", ""]);
+        app.print_titles.as_mut().unwrap().columns = "A,C".into();
+        click(&mut app, "OK");
+        assert!(app.print_titles.as_ref().unwrap().error.is_some());
+        assert_eq!(titles(&app), ["", ""]);
+        click(&mut app, "Selecionar colunas");
+        click(&mut app, "B");
+        click(&mut app, "Confirmar seleção");
+        assert_eq!(app.print_titles.as_ref().unwrap().columns, "$B:$B");
+        click(&mut app, "OK");
+        assert!(app.print_titles.is_none());
+        assert_eq!(titles(&app), ["$3:$3", "$B:$B"]);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(titles(&app), ["", ""]);
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(titles(&app), ["$3:$3", "$B:$B"]);
+    }
+
+    #[test]
+    fn fitting_print_pages_hides_manual_guides_until_percentage_mode_is_restored() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Pagina;
+        app.select_cell((4, 3), false);
+        app.change_page_breaks(PageBreakAction::Insert);
+        let guides = |app: &mut App| {
+            frame(app, &ctx, vec![]).shapes.iter().any(|item|
+            matches!(&item.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == Color32::from_rgb(83, 104, 124)))
+        };
+        assert!(guides(&mut app));
+        let click = |app: &mut App, label: &str| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Configurar Página");
+        click(&mut app, "Ajustar a páginas");
+        click(&mut app, "OK");
+        assert!(app.model.as_ref().unwrap().print_fits_to_pages(0));
+        assert_eq!(app.model.as_ref().unwrap().page_breaks(0).0[0].before, 4);
+        assert!(!guides(&mut app));
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(guides(&mut app));
+        assert!(!app.model.as_ref().unwrap().print_fits_to_pages(0));
+    }
+
+    #[test]
+    fn page_break_menu_draws_both_axes_and_supports_undo() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Pagina;
+        app.select_cell((4, 3), false);
+        let click = |app: &mut App, label: &str| {
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+            frame(app, &ctx, vec![])
+        };
+        frame(&mut app, &ctx, vec![]);
+        click(&mut app, "Quebras");
+        click(&mut app, "Inserir quebra de página");
+        let state = |app: &App| {
+            let (rows, cols) = app.model.as_ref().unwrap().page_breaks(0);
+            (
+                rows.first().map(|r| r.before),
+                cols.first().map(|c| c.before),
+            )
+        };
+        assert_eq!(state(&app), (Some(4), Some(3)));
+        let output = frame(&mut app, &ctx, vec![]);
+        let mut axes = (false, false);
+        for item in output.shapes {
+            if let egui::Shape::LineSegment { points, stroke } = item.shape
+                && stroke.color == Color32::from_rgb(83, 104, 124)
+            {
+                axes.0 |= points[0].y == points[1].y;
+                axes.1 |= points[0].x == points[1].x;
+            }
+        }
+        assert_eq!(axes, (true, true));
+        click(&mut app, "Quebras");
+        click(&mut app, "Redefinir todas as quebras");
+        assert_eq!(state(&app), (None, None));
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(state(&app), (Some(4), Some(3)));
+    }
+
+    #[test]
     fn interface_profile_restores_controls_without_leaving_a_temporary_ribbon_open() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("preferencias.json");
@@ -7505,12 +10403,188 @@ mod tests {
             for (section, tab) in Commands::SECTIONS {
                 app.commands = section;
                 let output = frame_at(&mut app, &ctx, size, vec![]);
+                if section == Commands::Formulas {
+                    assert!(visible_label(&output, "Mostrar fórmulas").is_some());
+                }
                 for (label, expected) in ["fx", "A"].into_iter().zip(baseline) {
                     let actual = visible_label(&output, label).unwrap().y;
                     assert!((actual - expected).abs() < 0.5, "{tab}: {label}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn grouped_sort_and_undo_refresh_the_visible_rows() {
+        use book::{OutlineAction, OutlineAxis, SortDirection, SortKey};
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let book = app.model.as_mut().unwrap();
+        book.paste_text(0, (1, 1), "Grupo\nZ2\nZ1\nZ\nA1\nA")
+            .unwrap();
+        for (first, last) in [(2, 3), (5, 5)] {
+            book.edit_outline(0, OutlineAxis::Rows, OutlineAction::Group(first, last))
+                .unwrap();
+        }
+        let group = book.workbook.worksheets[0].outline.rows.groups()[0];
+        book.edit_outline(0, OutlineAxis::Rows, OutlineAction::Toggle(group))
+            .unwrap();
+        let mut target = book
+            .sort_target(0, GridRange::between((1, 1), (6, 1)), (1, 1))
+            .unwrap();
+        target.has_header = true;
+        app.sync_hidden_rows();
+        assert_eq!(app.hidden_rows, [2, 3]);
+        app.apply_sort(
+            &ctx,
+            target,
+            vec![
+                SortKey {
+                    column: 1,
+                    direction: SortDirection::Ascending,
+                }
+                .into(),
+            ],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.hidden_rows, [4, 5]);
+        assert!(app.status.contains("classificadas em grupos"));
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.hidden_rows, [2, 3]);
+    }
+
+    #[test]
+    fn sort_dialog_accepts_a_single_row_and_can_restore_it_with_undo() {
+        use book::{SortDirection, SortLevel, SortOrder, SortOrientation};
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.model
+            .as_mut()
+            .unwrap()
+            .paste_text(0, (1, 1), "Março\tJaneiro\tFevereiro")
+            .unwrap();
+        app.open_sort_dialog(&ctx);
+        finish_job(&mut app, &ctx);
+        let dialog = app.sort_dialog.take().unwrap();
+        assert_eq!(dialog.target.orientation, SortOrientation::Columns);
+        app.apply_sort(
+            &ctx,
+            dialog.target,
+            vec![SortLevel {
+                column: 1,
+                order: SortOrder::Value(SortDirection::Ascending),
+            }],
+        );
+        finish_job(&mut app, &ctx);
+        let label = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 1, 1)
+                .unwrap()
+        };
+        assert_eq!(label(&app), "Fevereiro");
+        assert!(app.status.contains("colunas visíveis classificadas"));
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(label(&app), "Março");
+    }
+
+    #[test]
+    fn subtotal_is_one_history_edit_and_refreshes_the_group_controls() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.model
+            .as_mut()
+            .unwrap()
+            .paste_text(0, (1, 1), "Grupo\tValor\nA\t10\nA\t20\nB\t90")
+            .unwrap();
+        app.open_subtotal_dialog(&ctx);
+        finish_job(&mut app, &ctx);
+        assert!(app.subtotal_dialog.take().is_some());
+        app.change_subtotals(
+            &ctx,
+            subtotal_ui::Action::Apply(
+                book::SubtotalOptions {
+                    area: GridRange::between((1, 1), (4, 2)),
+                    group_by: 1,
+                    subgroup_by: None,
+                    columns: vec![2],
+                    function: book::SubtotalFunction::Sum,
+                    summary_below: true,
+                    page_break_between_groups: false,
+                },
+                None,
+            ),
+        );
+        finish_job(&mut app, &ctx);
+        assert!(app.status.contains("2 subtotais"));
+        assert_eq!(
+            app.model.as_ref().unwrap().workbook.worksheets[0]
+                .outline
+                .rows
+                .max_depth(),
+            2
+        );
+        app.open_subtotal_dialog(&ctx);
+        finish_job(&mut app, &ctx);
+        assert!(app.subtotal_dialog.take().is_some());
+        let active = app.active;
+        let mut replacement = app
+            .model
+            .as_ref()
+            .unwrap()
+            .existing_subtotals(0, active)
+            .unwrap()
+            .unwrap();
+        replacement.function = book::SubtotalFunction::Average;
+        app.change_subtotals(&ctx, subtotal_ui::Action::Apply(replacement, Some(active)));
+        finish_job(&mut app, &ctx);
+        assert!(app.status.contains("total geral substituídos"));
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 7, 2)
+                .unwrap(),
+            "40"
+        );
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 7, 2)
+                .unwrap(),
+            "120"
+        );
+        app.change_subtotals(&ctx, subtotal_ui::Action::Remove(active));
+        finish_job(&mut app, &ctx);
+        assert!(app.status.contains("total geral removidos"));
+        assert_eq!(
+            app.model.as_ref().unwrap().workbook.worksheets[0]
+                .outline
+                .rows
+                .max_depth(),
+            0
+        );
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 7, 2)
+                .unwrap(),
+            "120"
+        );
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        assert_eq!(model.workbook.worksheets[0].outline.rows.max_depth(), 0);
+        assert_eq!(model.get_formatted_cell_value(0, 4, 2).unwrap(), "90");
     }
 
     #[test]
@@ -8001,6 +11075,37 @@ mod tests {
         assert!(app.status.contains("Salvar como (F12)"));
         assert_eq!(get_a1(app.model.as_ref().unwrap()), "Edição local pendente");
         assert_eq!(get_a1(&book::open(&second).unwrap().0), "Alteração externa");
+    }
+
+    #[test]
+    fn advanced_filter_ribbon_opens_the_dialog_and_filters_the_grid() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(0, (5, 1), "Nome\tValor\nAna\t40\nBia\t80\nCaio\t120")
+            .unwrap();
+        model.paste_text(0, (1, 5), "Valor\n>=80").unwrap();
+        app.load(model, "Exemplo".into());
+        app.go_to("A5").unwrap();
+        for label in ["Dados", "Filtrar", "Filtro Avançado…"] {
+            let output = frame(&mut app, &ctx, vec![]);
+            let pos = visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(&mut app, &ctx, pos, egui::PointerButton::Primary);
+        }
+        finish_job(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("advanced_filter_criteria")));
+        let output = frame(&mut app, &ctx, vec![egui::Event::Text("E1:E2".into())]);
+        let apply = visible_label(&output, "Aplicar filtro avançado").unwrap();
+        click_position(&mut app, &ctx, apply, egui::PointerButton::Primary);
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        assert_eq!(model.saved_view(0).unwrap().1, [7, 8]);
+        assert!(model.is_row_hidden(0, 6).unwrap());
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(!app.model.as_ref().unwrap().is_row_hidden(0, 6).unwrap());
     }
 
     #[test]
@@ -8619,7 +11724,7 @@ mod tests {
         assert!(count.x > delete.x);
         click_position(&mut app, &ctx, delete, egui::PointerButton::Primary);
         let expected = app.delete_dialog.take().unwrap();
-        assert_eq!(expected.selected, 1..3);
+        assert_eq!(expected.selected, DeletionRows::Span(1..3));
 
         app.commands = Commands::Planilha;
         frame(&mut app, &ctx, vec![]);
@@ -8728,6 +11833,746 @@ mod tests {
     }
 
     #[test]
+    fn error_checking_ribbon_marks_formulas_and_can_ignore_and_restore_them() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 1), "0\t=1/A1\t9\t=B1*2").unwrap();
+        app.load(book, "Verificação".into());
+        app.commands = Commands::Formulas;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let pos = visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, pos, egui::PointerButton::Primary);
+        };
+        let count_markers = |output: &egui::FullOutput| {
+            output.shapes.iter().filter(|shape| {
+            matches!(&shape.shape, egui::Shape::Path(path) if path.fill == formula_errors_ui::MARKER)
+        }).count()
+        };
+        assert_eq!(count_markers(&frame(&mut app, &ctx, vec![])), 2);
+        click(&mut app, "Verificar erros…");
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.active, (1, 2));
+        assert!(visible_label(&frame(&mut app, &ctx, vec![]), "Planilha1!B1").is_some());
+        click(&mut app, "Próximo");
+        assert_eq!(app.active, (1, 4));
+        click(&mut app, "Anterior");
+        click(&mut app, "Ignorar erro");
+        assert_eq!(app.active, (1, 4));
+        assert_eq!(count_markers(&frame(&mut app, &ctx, vec![])), 1);
+        assert!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .formula_error_at(0, 1, 2)
+                .is_some()
+        );
+        click(&mut app, "Restaurar erros de fórmula ignorados");
+        finish_job(&mut app, &ctx);
+        assert_eq!(count_markers(&frame(&mut app, &ctx, vec![])), 2);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(count_markers(&frame(&mut app, &ctx, vec![])), 1);
+    }
+
+    #[test]
+    fn text_export_menu_writes_the_current_filter_without_changing_the_workbook() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 1), "Estado\tValor\nNÃO\t7\nSIM\t8")
+            .unwrap();
+        let area = GridRange::between((1, 1), (3, 2));
+        book.create_table(0, area, "Registros", true).unwrap();
+        let target = book.filter_target(0, 1, 1).unwrap();
+        book.apply_filter_values(target, vec!["NÃO".into()])
+            .unwrap();
+        app.load(book, "Exportação".into());
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        click(&mut app, "Arquivo");
+        click(&mut app, "Exportar texto/CSV…");
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&output, "Somente linhas e colunas visíveis").is_some());
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("visiveis.csv");
+        app.start_text_export(&ctx, path.clone());
+        finish_job(&mut app, &ctx);
+        assert!(app.text_export_dialog.is_none());
+        assert!(app.status.starts_with("2 linhas × 2 colunas exportadas"));
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "\u{feff}Estado;Valor\r\nNÃO;7\r\n"
+        );
+        assert!(app.model.as_ref().unwrap().has_active_filters(0));
+        assert!(!app.history.is_dirty());
+        assert!(app.file.is_none());
+    }
+
+    #[test]
+    fn text_import_preview_creates_a_filterable_tab_and_supports_undo() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Lançamentos.csv");
+        std::fs::write(
+            &path,
+            "Id;Nome;Valor;Data\n0007;Ana;12,50;02/12/2026\n0008;Bia;20,00;03/12/2026\n",
+        )
+        .unwrap();
+        app.commands = Commands::Dados;
+        frame(&mut app, &ctx, vec![]);
+        let ribbon = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&ribbon, "De Texto/CSV…").is_some());
+        app.start_text_import(&ctx, path);
+        finish_job(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        let preview = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&preview, "0007").is_some());
+        let load = visible_label(&preview, "Carregar em nova aba").unwrap();
+        click_position(&mut app, &ctx, load, egui::PointerButton::Primary);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet, 1);
+        assert!(app.text_import_dialog.is_none());
+        assert!(app.status.starts_with("2 registros importados"));
+        let imported = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&imported, "02/12/2026").is_some());
+        let book = app.model.as_ref().unwrap();
+        assert_eq!(book.workbook.worksheet(1).unwrap().name, "Lançamentos");
+        assert_eq!(book.get_formatted_cell_value(1, 2, 1).unwrap(), "0007");
+        assert!(book.filter_target(1, 1, 2).is_ok());
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet, 0);
+        assert_eq!(app.model.as_ref().unwrap().workbook.worksheets.len(), 1);
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet, 1);
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(1, 3, 2)
+                .unwrap(),
+            "Bia"
+        );
+    }
+
+    #[test]
+    fn calculation_ribbon_and_shortcuts_defer_updates_until_requested() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.add_sheet("Resumo").unwrap();
+        book.paste_text(0, (1, 1), "2\t=A1*3").unwrap();
+        book.paste_text(1, (1, 1), "3\t=A1*5").unwrap();
+        app.load(book, "Cálculo".into());
+        app.commands = Commands::Formulas;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let pos = visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, pos, egui::PointerButton::Primary);
+        };
+        click(&mut app, "Opções de cálculo");
+        click(&mut app, "Manual");
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.model.as_ref().unwrap().calculation_mode(),
+            book::CalculationMode::Manual
+        );
+        assert!(app.edit_cell("4".into()));
+        let read = |app: &App, sheet| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(sheet, 1, 2)
+                .unwrap()
+        };
+        assert_eq!(read(&app, 0), "6");
+        app.tab_request(&ctx, TabRequest::Select(1));
+        assert!(app.edit_cell("5".into()));
+        assert_eq!(read(&app, 1), "15");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::F9, egui::Modifiers::SHIFT)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(read(&app, 1), "25");
+        assert_eq!(read(&app, 0), "6");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::F9, egui::Modifiers::NONE)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(read(&app, 0), "12");
+        assert!(!app.model.as_ref().unwrap().calculation_pending());
+        assert!(app.edit_cell("6".into()));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("manual.xlsx");
+        app.save_path(&ctx, path.clone());
+        finish_job(&mut app, &ctx);
+        assert_eq!(read(&app, 1), "30");
+        let (saved, limits) = book::open(&path).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        assert_eq!(saved.get_formatted_cell_value(1, 1, 2).unwrap(), "30");
+        assert_eq!(saved.calculation_mode(), book::CalculationMode::Manual);
+        assert!(!app.history.is_dirty());
+    }
+
+    #[test]
+    fn evaluate_formula_opens_a_referenced_formula_and_keeps_the_workbook_unchanged() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.add_sheet("Resumo").unwrap();
+        book.paste_text(1, (1, 1), "=3*4").unwrap();
+        book.paste_text(0, (1, 1), "=Resumo!A1+2").unwrap();
+        app.load(book, "Avaliação".into());
+        app.commands = Commands::Formulas;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let pos = visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, pos, egui::PointerButton::Primary);
+        };
+        for width in [860., 1024., 1120.] {
+            frame_at(&mut app, &ctx, Vec2::new(width, 720.), vec![]);
+            let output = frame_at(&mut app, &ctx, Vec2::new(width, 720.), vec![]);
+            assert!(
+                visible_label(&output, "Avaliar fórmula…").is_some(),
+                "{width}"
+            );
+        }
+        click(&mut app, "Avaliar fórmula…");
+        finish_job(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&frame(&mut app, &ctx, vec![]), "Planilha1!A1").is_some());
+        click(&mut app, "Entrar na referência");
+        finish_job(&mut app, &ctx);
+        frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&frame(&mut app, &ctx, vec![]), "Resumo!A1").is_some());
+        click(&mut app, "Avaliar");
+        assert!(visible_label(&frame(&mut app, &ctx, vec![]), "Resultado").is_some());
+        click(&mut app, "Sair da referência");
+        click(&mut app, "Avaliar");
+        click(&mut app, "Avaliar");
+        assert!(visible_label(&frame(&mut app, &ctx, vec![]), "Resultado").is_some());
+        click(&mut app, "Reiniciar");
+        assert!(visible_label(&frame(&mut app, &ctx, vec![]), "Etapa 1 de 2").is_some());
+        click(&mut app, "Fechar");
+        assert!(app.formula_evaluation.is_none());
+        assert_eq!((app.sheet, app.active), (0, (1, 1)));
+        assert!(!app.history.is_dirty());
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 1, 1)
+                .unwrap(),
+            "14"
+        );
+    }
+
+    #[test]
+    fn watch_window_follows_other_tabs_and_recalculates_without_leaving_the_grid() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.add_sheet("Resumo").unwrap();
+        book.paste_text(0, (1, 1), "7\t=A1*6").unwrap();
+        book.paste_text(1, (2, 3), "=Planilha1!B1+1").unwrap();
+        book.edit_defined_name(
+            book::NameChange::Create {
+                name: "Resultado".into(),
+                scope: None,
+            },
+            Some((1, GridRange::between((2, 3), (2, 3)))),
+        )
+        .unwrap();
+        app.load(book, "Modelo".into());
+        app.commands = Commands::Formulas;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let pos = visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, pos, egui::PointerButton::Primary);
+        };
+        click(&mut app, "Janela de Inspeção");
+        click(&mut app, "Adicionar inspeção…");
+        frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("watch_address")));
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                shortcut(Key::A, egui::Modifiers::COMMAND),
+                egui::Event::Text("Resultado".into()),
+            ],
+        );
+        click(&mut app, "Adicionar");
+        assert_eq!(
+            app.model.as_ref().unwrap().watch_addresses(),
+            [SearchAddress {
+                sheet: 1,
+                row: 2,
+                column: 3
+            }]
+        );
+        let watched = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&watched, "43").is_some());
+        assert!(visible_label(&watched, "Resultado").is_some());
+        assert_eq!(app.sheet, 0);
+        assert!(app.edit_cell("9".into()));
+        let updated = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&updated, "55").is_some());
+        click(&mut app, "Fixar no rodapé");
+        let docked = frame(&mut app, &ctx, vec![]);
+        let row = visible_label(&docked, "$C$2").unwrap();
+        click_position(&mut app, &ctx, row, egui::PointerButton::Primary);
+        click_position(&mut app, &ctx, row, egui::PointerButton::Primary);
+        assert_eq!((app.sheet, app.active), (1, (2, 3)));
+        click(&mut app, "Excluir inspeção");
+        assert!(app.model.as_ref().unwrap().watch_addresses().is_empty());
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.model.as_ref().unwrap().watch_addresses().len(), 1);
+    }
+
+    #[test]
+    fn busy_filter_keeps_the_sheet_visible_through_redraws_and_resize() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.add_sheet("Resumo do teste").unwrap();
+        book.paste_text(
+            0,
+            (1, 1),
+            "Status\tRegistro\nSIM\tRegistro anterior\nNÃO\tRegistro filtrado",
+        )
+        .unwrap();
+        book.set_sheet_zoom(0, 125).unwrap();
+        app.load(book, "Teste".into());
+        app.select_cell((1, 1), false);
+        let normal = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&normal, "Registro anterior").is_some());
+        let mut book = app.model.take().unwrap();
+        let (release, wait) = mpsc::channel();
+        app.start(ctx.clone(), "Aplicando filtro…", move || {
+            wait.recv().unwrap();
+            let result = book
+                .filter_target(0, 1, 1)
+                .and_then(|target| book.edit_filter_values(target, vec!["NÃO".into()]));
+            Finished::Filtered(book, result)
+        });
+        for width in [1120., 950., 1300.] {
+            let running = frame_at(&mut app, &ctx, Vec2::new(width, 740.), vec![]);
+            for label in [
+                "Registro anterior",
+                "Resumo do teste",
+                "Aplicando filtro…",
+                "125%",
+            ] {
+                assert!(
+                    visible_label(&running, label).is_some(),
+                    "{label} at {width}"
+                );
+            }
+            assert!(app.task.is_some());
+        }
+        release.send(()).unwrap();
+        finish_job(&mut app, &ctx);
+        let done = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&done, "Registro anterior").is_none());
+        assert!(visible_label(&done, "Registro filtrado").is_some());
+        assert!(visible_label(&done, "Aplicando filtro…").is_none());
+        assert_eq!(app.filter.as_ref().unwrap().1, vec![3]);
+    }
+
+    #[test]
+    fn failed_work_uses_the_returned_book_or_preserves_a_recoverable_preview() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 1), "Antes da edição").unwrap();
+        app.load(book, "Teste".into());
+        frame(&mut app, &ctx, vec![]);
+        let book = app.model.take().unwrap();
+        app.start(ctx.clone(), "Formatando células…", move || {
+            Finished::Styled(book, Err("Ajuste indisponível".into()))
+        });
+        finish_job(&mut app, &ctx);
+        assert!(app.model.is_some());
+        assert_eq!(app.active, (1, 1));
+        assert!(app.status.contains("Ajuste indisponível"));
+
+        let (send, recv) = mpsc::channel();
+        app.model = None;
+        app.task = Some(recv);
+        drop(send);
+        let after = frame(&mut app, &ctx, vec![]);
+        assert!(app.can_recover_view());
+        assert!(app.status.contains("Última visualização"));
+        assert!(visible_label(&after, "Antes da edição").is_some());
+        app.load(book::blank(), "Outra pasta".into());
+        let replacement = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&replacement, "Antes da edição").is_none());
+        assert!(!app.can_recover_view());
+    }
+
+    #[test]
+    fn show_formulas_ribbon_and_shortcut_switch_the_grid_and_preserve_the_worksheet() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.add_sheet("Conferência").unwrap();
+        book.paste_text(0, (1, 1), "7\t=A1*6").unwrap();
+        book.paste_text(1, (1, 1), "9\t=A1*4").unwrap();
+        app.load(book, "Fórmulas".into());
+        app.commands = Commands::Formulas;
+        let has_mode = |app: &App| app.model.as_ref().unwrap().sheet_shows_formulas(app.sheet);
+        let column_distance = |output: &egui::FullOutput| {
+            visible_label(output, "B").unwrap().x - visible_label(output, "A").unwrap().x
+        };
+        let value_view = frame(&mut app, &ctx, vec![]);
+        let width = column_distance(&value_view);
+        assert!(visible_label(&value_view, "42").is_some());
+        click_position(
+            &mut app,
+            &ctx,
+            visible_label(&value_view, "Mostrar fórmulas").unwrap(),
+            egui::PointerButton::Primary,
+        );
+        let formula_view = frame(&mut app, &ctx, vec![]);
+        assert!(has_mode(&app));
+        assert!(visible_label(&formula_view, "=A1*6").is_some());
+        assert!(visible_label(&formula_view, "42").is_none());
+        assert!((column_distance(&formula_view) - 2. * width).abs() < 2.);
+        assert_eq!(app.active, (1, 1));
+        assert_eq!(app.input, "7");
+
+        let grave = || egui::Event::Key {
+            key: Key::Backtick,
+            physical_key: Some(Key::Backtick),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        let result_view = frame(&mut app, &ctx, vec![grave()]);
+        assert!(!has_mode(&app));
+        assert!(visible_label(&result_view, "42").is_some());
+        assert!((column_distance(&result_view) - width).abs() < 2.);
+        frame(&mut app, &ctx, vec![grave()]);
+        assert!(!has_mode(&app), "holding the shortcut only toggles once");
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(has_mode(&app));
+        app.go_to_target(go_to::Target {
+            sheet: 1,
+            range: GridRange::between((1, 1), (1, 1)),
+        })
+        .unwrap();
+        let other = frame(&mut app, &ctx, vec![]);
+        assert!(!has_mode(&app));
+        assert!(visible_label(&other, "36").is_some());
+    }
+
+    #[test]
+    fn formula_view_fits_the_expression_and_can_be_used_in_read_only_mode() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 2), "=123456789+987654321-1111111111")
+            .unwrap();
+        app.load(book, "Exibição".into());
+        app.limitations.push("Abrir somente para leitura".into());
+        frame(&mut app, &ctx, vec![]);
+        let fonts = ctx.fonts(|fonts| fonts.definitions().clone());
+        let width = |app: &App| {
+            grid_style::fit_column(app.model.as_ref().unwrap(), 0, 2, &[], fonts.clone())
+                .unwrap()
+                .unwrap()
+        };
+        let result_width = width(&app);
+        app.toggle_sheet_formulas();
+        assert!(app.model.as_ref().unwrap().sheet_shows_formulas(0));
+        assert!(!app.history.is_dirty());
+        assert!(width(&app) * 2. > result_width);
+    }
+
+    #[test]
+    fn formula_audit_ribbon_draws_arrows_navigates_and_clears_on_edit() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.add_sheet("Resumo").unwrap();
+        book.paste_text(0, (1, 1), "4\t=A1*2").unwrap();
+        book.paste_text(1, (1, 1), "=Planilha1!B1").unwrap();
+        app.load(book, "Auditoria".into());
+        app.select_cell((1, 1), false);
+        app.commands = Commands::Formulas;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        click(&mut app, "Rastrear dependentes");
+        finish_job(&mut app, &ctx);
+        assert!(app.status.ends_with("Nível 1"));
+        let painted = frame(&mut app, &ctx, vec![]);
+        assert!(
+            painted.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Circle(circle)
+                if circle.fill == Color32::from_rgb(42, 100, 173))
+            }),
+            "expected a blue origin marker in the grid"
+        );
+        click(&mut app, "Rastrear dependentes");
+        finish_job(&mut app, &ctx);
+        assert!(app.status.ends_with("Nível 2"));
+        click(&mut app, "Remover setas");
+        click(&mut app, "Remover setas dependentes");
+        click(&mut app, "Rastrear dependentes");
+        finish_job(&mut app, &ctx);
+        assert!(app.status.ends_with("Nível 2"));
+        assert!(!app.history.is_dirty());
+        click(&mut app, "Referências rastreadas…");
+        click(&mut app, "Resumo!A1");
+        assert_eq!((app.sheet, app.active), (1, (1, 1)));
+        click(&mut app, "Rastrear precedentes");
+        finish_job(&mut app, &ctx);
+        assert!(app.formula_audit.visible_at(app.history.current));
+        app.edit_cell("12".into());
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.formula_audit.visible_at(app.history.current));
+    }
+
+    #[test]
+    fn what_if_menu_creates_a_data_table_and_undoes_its_results() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 1), "7\t8").unwrap();
+        book.paste_text(0, (2, 4), "=A1*B1\t2\t3\n4\n5").unwrap();
+        app.load(book, "Simulação".into());
+        app.commands = Commands::Dados;
+        app.select_cell((2, 4), false);
+        app.select_cell((4, 6), true);
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        click(&mut app, "Hipóteses");
+        click(&mut app, "Tabela de Dados…");
+        for (id, text) in [("data_table_row", "A1"), ("data_table_column", "B1")] {
+            frame(&mut app, &ctx, vec![]);
+            ctx.memory_mut(|state| state.request_focus(egui::Id::new(id)));
+            frame(&mut app, &ctx, vec![egui::Event::Text(text.into())]);
+        }
+        click(&mut app, "Calcular tabela");
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        assert_eq!(model.get_formatted_cell_value(0, 3, 5).unwrap(), "8");
+        assert_eq!(model.get_formatted_cell_value(0, 4, 6).unwrap(), "15");
+        assert_eq!(app.input, "=TABELA(A1;B1)");
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .data_table_at(0, (3, 5))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn scenario_manager_creates_changes_and_summarizes_a_scenario_from_the_ribbon() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 1), "4\t=A1*5").unwrap();
+        app.load(book, "Previsão".into());
+        app.commands = Commands::Dados;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        let edit = |app: &mut App, id: egui::Id, text: &str| {
+            frame(app, &ctx, vec![]);
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            frame(
+                app,
+                &ctx,
+                vec![
+                    shortcut(Key::A, egui::Modifiers::COMMAND),
+                    egui::Event::Text(text.into()),
+                ],
+            );
+        };
+        click(&mut app, "Hipóteses");
+        click(&mut app, "Gerenciador de Cenários…");
+        click(&mut app, "Adicionar…");
+        edit(&mut app, egui::Id::new("scenario_name"), "Pico");
+        click(&mut app, "Avançar");
+        edit(&mut app, egui::Id::new(("scenario_value", 0usize)), "7");
+        click(&mut app, "Salvar cenário");
+        finish_job(&mut app, &ctx);
+        let value = |app: &App, sheet, row, col| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(sheet, row, col)
+                .unwrap()
+        };
+        assert_eq!(value(&app, 0, 1, 2), "20");
+        click(&mut app, "Mostrar");
+        finish_job(&mut app, &ctx);
+        assert_eq!(value(&app, 0, 1, 2), "35");
+        click(&mut app, "Resumo…");
+        edit(&mut app, egui::Id::new("scenario_results"), "B1");
+        click(&mut app, "Gerar resumo");
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet, 1);
+        assert_eq!(value(&app, 1, 6, 3), "35");
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet, 0);
+        assert_eq!(app.model.as_ref().unwrap().workbook.worksheets.len(), 1);
+    }
+
+    #[test]
+    fn goal_seek_ribbon_previews_applies_and_undoes_a_hypothesis() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.paste_text(0, (1, 1), "4\t=A1*5").unwrap();
+        app.load(model, "Hipóteses".into());
+        app.select_cell((1, 2), false);
+        app.commands = Commands::Dados;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        let search = |app: &mut App| {
+            click(app, "Hipóteses");
+            click(app, "Atingir Meta…");
+            for (id, text) in [("goal_seek_target", "50"), ("goal_seek_input", "A1")] {
+                frame(app, &ctx, vec![]);
+                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(id)));
+                frame(app, &ctx, vec![egui::Event::Text(text.into())]);
+            }
+            click(app, "Buscar valor");
+            finish_job(app, &ctx);
+        };
+        let value = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_cell_value_by_index(0, 1, 1)
+                .unwrap()
+        };
+        search(&mut app);
+        let preview = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&preview, "Meta atingida").is_some());
+        assert_eq!(value(&app), ironcalc::base::cell::CellValue::Number(4.));
+        click(&mut app, "Fechar");
+        assert!(!app.history.is_dirty());
+        search(&mut app);
+        click(&mut app, "Aplicar valor");
+        finish_job(&mut app, &ctx);
+        let ironcalc::base::cell::CellValue::Number(applied) = value(&app) else {
+            panic!("invalid input")
+        };
+        assert!((applied - 10.).abs() < 1e-7);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(value(&app), ironcalc::base::cell::CellValue::Number(4.));
+    }
+
+    #[test]
+    fn consolidation_ribbon_adds_a_reference_and_confirms_existing_data() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.add_sheet("Movimentos").unwrap();
+        model.paste_text(1, (1, 1), "7\n13").unwrap();
+        model.paste_text(0, (1, 1), "Atual").unwrap();
+        app.load(model, "Resumo".into());
+        app.commands = Commands::Dados;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            let position =
+                visible_label(&output, label).unwrap_or_else(|| panic!("Missing {label}"));
+            click_position(app, &ctx, position, egui::PointerButton::Primary);
+        };
+        click(&mut app, "Consolidar");
+        assert!(app.consolidate_dialog.is_some());
+        frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("consolidation_reference")));
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("Movimentos!A1:A2".into())],
+        );
+        click(&mut app, "Adicionar");
+        click(&mut app, "Consolidar");
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.consolidate_dialog
+                .as_ref()
+                .unwrap()
+                .review
+                .as_ref()
+                .unwrap()
+                .overwrites,
+            1
+        );
+        click(&mut app, "Voltar");
+        assert!(app.consolidate_dialog.as_ref().unwrap().review.is_none());
+        click(&mut app, "Consolidar");
+        finish_job(&mut app, &ctx);
+        click(&mut app, "Substituir dados");
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        assert_eq!(model.get_formatted_cell_value(0, 1, 1).unwrap(), "7");
+        assert_eq!(model.get_formatted_cell_value(0, 2, 1).unwrap(), "13");
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 1, 1)
+                .unwrap(),
+            "Atual"
+        );
+    }
+
+    #[test]
     fn text_to_columns_previews_and_requires_confirmation_before_replacing_neighbors() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
@@ -8749,9 +12594,13 @@ mod tests {
             );
         };
         click(&mut app, "Texto para Colunas");
+        click(&mut app, "Avançar");
+        click(&mut app, "Avançar");
         let dialog = frame(&mut app, &ctx, vec![]);
         assert!(visible_label(&dialog, "Concluído").is_some());
-        click(&mut app, "Converter");
+        click(&mut app, "Geral");
+        click(&mut app, "Texto");
+        click(&mut app, "Concluir");
         finish_job(&mut app, &ctx);
         assert_eq!(app.text_columns_review.as_ref().unwrap().overwrites, 1);
         let value = |app: &App, col| {
@@ -8765,7 +12614,7 @@ mod tests {
         click(&mut app, "Voltar");
         assert!(app.text_columns_review.is_none());
         assert_eq!(value(&app, 2), "Anterior");
-        click(&mut app, "Converter");
+        click(&mut app, "Concluir");
         finish_job(&mut app, &ctx);
         click(&mut app, "Substituir dados");
         finish_job(&mut app, &ctx);
@@ -8896,6 +12745,162 @@ mod tests {
     }
 
     #[test]
+    fn data_ribbon_blocks_entries_outside_a_configured_decimal_limit() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Dados;
+        app.select_cell((2, 2), false);
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Rótulo ausente: {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Validação de Dados");
+        click(&mut app, "Lista");
+        click(&mut app, "Decimal");
+        click(&mut app, "Entre");
+        click(&mut app, "Menor ou igual a");
+        click(&mut app, "Ex. 1,5");
+        frame(&mut app, &ctx, vec![egui::Event::Text("1,5".into())]);
+        click(&mut app, "Aplicar regra");
+        assert!(app.validation_setup.is_none(), "{}", app.status);
+        assert!(app.edit_cell("1,5".into()));
+        assert!(!app.edit_cell("1,6".into()));
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_cell_value_by_index(0, 2, 2)
+                .unwrap(),
+            ironcalc::base::cell::CellValue::Number(1.5)
+        );
+    }
+
+    #[test]
+    fn data_ribbon_applies_a_custom_validation_formula() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.commands = Commands::Dados;
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Rótulo ausente: {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Validação de Dados");
+        click(&mut app, "Lista");
+        click(&mut app, "Personalizado");
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("=A1>0".into())]);
+        click(&mut app, "Aplicar regra");
+        assert!(app.validation_setup.is_none(), "{}", app.status);
+        assert!(app.edit_cell("1".into()));
+        assert!(!app.edit_cell("-1".into()));
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_cell_value_by_index(0, 1, 1)
+                .unwrap(),
+            ironcalc::base::cell::CellValue::Number(1.)
+        );
+    }
+
+    #[test]
+    fn validation_prompt_follows_selection_and_can_be_dismissed() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let area = GridRange::between((1, 1), (2, 1));
+        let mut model = book::blank();
+        let settings = book::ValidationSettings::Custom(book::CustomValidationSettings {
+            formula: "=A1>0".into(),
+            allow_blank: true,
+            alert: book::ListAlert::Stop,
+        });
+        model
+            .edit_validation_with_messages(
+                0,
+                area,
+                Some(settings),
+                Some(&book::ValidationMessages {
+                    show_input: true,
+                    input_title: "Limite contratado".into(),
+                    input: "Digite um valor positivo.".into(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        app.load(model, "Conferência".into());
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&output, "Digite um valor positivo.").is_some());
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Escape, egui::Modifiers::NONE)],
+        );
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&output, "Digite um valor positivo.").is_none());
+        app.select_cell((2, 1), false);
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&output, "Digite um valor positivo.").is_some());
+    }
+
+    #[test]
+    fn circling_invalid_values_keeps_the_workbook_clean_and_refreshes_after_correction() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.update_cell_with_number(0, 1, 1, -1.).unwrap();
+        model.update_cell_with_number(0, 2, 1, -2.).unwrap();
+        model
+            .edit_validation(
+                0,
+                GridRange::between((1, 1), (2, 1)),
+                Some(book::ValidationSettings::Custom(
+                    book::CustomValidationSettings {
+                        formula: "=A1>0".into(),
+                        allow_blank: true,
+                        alert: book::ListAlert::Stop,
+                    },
+                )),
+            )
+            .unwrap();
+        app.load(model, "Conferência".into());
+        let id = app.validation_sheet_id().unwrap();
+        app.start_validation_check(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.validation_circles[&id].cells,
+            HashSet::from([(1, 1), (2, 1)])
+        );
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| matches!(shape.shape, egui::Shape::Ellipse(_)))
+        );
+        assert!(!app.history.is_dirty());
+        assert!(app.edit_cell("10".into()));
+        frame(&mut app, &ctx, vec![]);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.validation_circles[&id].cells, HashSet::from([(2, 1)]));
+        app.clear_validation_circles();
+        assert!(!app.validation_circles.contains_key(&id));
+    }
+
+    #[test]
     fn conditional_rule_from_ribbon_recalculates_and_survives_removal_and_save() {
         use ironcalc::base::types::Color;
 
@@ -8963,6 +12968,180 @@ mod tests {
         assert!(limitations.is_empty(), "{limitations:?}");
         assert_eq!(fill(&saved, 2), green);
         assert_eq!(saved.get_localized_cell_content(0, 2, 1).unwrap(), "=A1*2");
+    }
+
+    #[test]
+    fn data_sort_ribbon_loads_colors_and_orders_two_levels() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(0, (1, 1), "Item\tNota\nA\t20\nB\t10\nC\t5")
+            .unwrap();
+        model
+            .format_grid(
+                0,
+                GridRange::between((3, 1), (4, 1)),
+                &book::FormatPatch {
+                    fill: Some("#E00000".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        app.load(model, "Notas".into());
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Can’t find {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Dados");
+        click(&mut app, "Classificar…");
+        finish_job(&mut app, &ctx);
+        click(&mut app, "Valores de célula");
+        click(&mut app, "Cor da célula");
+        finish_job(&mut app, &ctx);
+        click(&mut app, "Adicionar nível");
+        click(&mut app, "Classificar");
+        finish_job(&mut app, &ctx);
+        let ids = |app: &App| {
+            (2..=4)
+                .map(|row| {
+                    app.model
+                        .as_ref()
+                        .unwrap()
+                        .get_formatted_cell_value(0, row, 1)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&app), ["C", "B", "A"]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Z, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(ids(&app), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn duplicate_highlight_from_ribbon_can_be_changed_to_unique_and_undone() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.paste_text(0, (1, 1), "Ana\nana\nBia").unwrap();
+        app.load(model, "Registros".into());
+        app.select_cell((1, 1), false);
+        app.select_cell((4, 1), true);
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Can’t find {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        let highlighted = |app: &App, row| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_extended_style_for_cell(0, row, 1)
+                .unwrap()
+                .style
+                .fill
+                .color
+                == Color::from_rgb("#F5E1DE").unwrap()
+        };
+        click(&mut app, "Condicional");
+        click(&mut app, "Valores Duplicados…");
+        click(&mut app, "Aplicar regra");
+        finish_job(&mut app, &ctx);
+        assert!(highlighted(&app, 1) && highlighted(&app, 2));
+        assert!(!highlighted(&app, 3) && !highlighted(&app, 4));
+
+        click(&mut app, "Condicional");
+        click(&mut app, "Gerenciar regras…");
+        click(&mut app, "Editar regra");
+        click(&mut app, "Exclusivos");
+        click(&mut app, "Salvar regra");
+        finish_job(&mut app, &ctx);
+        assert!(highlighted(&app, 3));
+        assert!(!highlighted(&app, 1) && !highlighted(&app, 4));
+        click(&mut app, "Fechar");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Z, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert!(highlighted(&app, 1) && !highlighted(&app, 3));
+    }
+
+    #[test]
+    fn formula_highlight_from_ribbon_preserves_an_invalid_draft_and_updates_on_edit() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.paste_text(0, (1, 1), "10\tAna\n20\tBia").unwrap();
+        app.load(model, "Valores".into());
+        app.select_cell((1, 2), false);
+        app.select_cell((2, 2), true);
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Can’t find {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Condicional");
+        click(&mut app, "Nova Regra por Fórmula…");
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("=1+*".into())]);
+        click(&mut app, "Aplicar regra");
+        finish_job(&mut app, &ctx);
+        let result = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&result, "Aplicar regra").is_some());
+        assert!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_conditional_formatting_list(0)
+                .unwrap()
+                .is_empty()
+        );
+        click(&mut app, "Cancelar");
+
+        click(&mut app, "Condicional");
+        click(&mut app, "Nova Regra por Fórmula…");
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("=$A1>15".into())]);
+        click(&mut app, "Aplicar regra");
+        finish_job(&mut app, &ctx);
+        let highlighted = |app: &App, row| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_extended_style_for_cell(0, row, 2)
+                .unwrap()
+                .style
+                .fill
+                .color
+                == Color::from_rgb("#E0F0E6").unwrap()
+        };
+        assert!(!highlighted(&app, 1) && highlighted(&app, 2));
+        app.select_cell((1, 1), false);
+        assert!(app.edit_cell("30".into()));
+        assert!(highlighted(&app, 1));
     }
 
     #[test]
@@ -9178,6 +13357,439 @@ mod tests {
         app.go_to("A1:AM9000").unwrap();
         app.zoom_to_selection();
         assert_eq!(app.sheet_view().0, book::MIN_ZOOM);
+    }
+
+    #[test]
+    fn paste_formulas_updates_the_grid_selection_and_supports_history() {
+        use ironcalc::base::cell::CellValue;
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        book.update_cell_with_number(0, 1, 1, 2.).unwrap();
+        book.set_user_input(0, 1, 2, "=A1*5".into()).unwrap();
+        book.update_cell_with_text(0, 2, 2, "Manter").unwrap();
+        book.update_cell_with_number(0, 5, 3, 7.).unwrap();
+        book.update_cell_with_number(0, 5, 4, 42.).unwrap();
+        book.update_cell_with_text(0, 6, 4, "Anterior").unwrap();
+        book.evaluate();
+        let copy = book
+            .copy_grid(0, GridRange::between((1, 2), (2, 2)))
+            .unwrap();
+        app.load(book, "Colagem".into());
+        app.select_cell((5, 4), false);
+        app.load_active();
+
+        app.start_paste(
+            &ctx,
+            PasteSource::Cells(
+                Arc::new(copy),
+                PasteChoice::Formulas,
+                book::PasteOptions::default(),
+            ),
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.selection(), GridRange::between((5, 4), (6, 4)));
+        assert_eq!(app.active, (5, 4));
+        assert_eq!(app.input, "=C5*5");
+        assert!(app.status.starts_with("Fórmulas coladas"));
+        let values = |app: &App| {
+            let book = app.model.as_ref().unwrap();
+            [5, 6].map(|row| book.get_cell_value_by_index(0, row, 4).unwrap())
+        };
+        let pasted = [CellValue::Number(35.), CellValue::String("Manter".into())];
+        assert_eq!(values(&app), pasted);
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            values(&app),
+            [CellValue::Number(42.), CellValue::String("Anterior".into())]
+        );
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(values(&app), pasted);
+    }
+
+    #[test]
+    fn paste_formats_selects_the_destination_and_integrates_with_history() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        let source = GridRange::between((1, 1), (2, 1));
+        book.format_grid(
+            0,
+            source,
+            &book::FormatPatch {
+                bold: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        book.set_user_input(0, 5, 4, "=2+3".into()).unwrap();
+        book.evaluate();
+        let copy = book.copy_grid(0, source).unwrap();
+        app.load(book, "Colagem".into());
+        app.go_to("D5").unwrap();
+        app.start_paste(
+            &ctx,
+            PasteSource::Cells(
+                Arc::new(copy),
+                PasteChoice::Formats,
+                book::PasteOptions::default(),
+            ),
+        );
+        finish_job(&mut app, &ctx);
+        let bold = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_style_for_cell(0, 5, 4)
+                .unwrap()
+                .font
+                .b
+        };
+        assert_eq!(app.selection(), GridRange::between((5, 4), (6, 4)));
+        assert_eq!(app.input, "=2+3");
+        assert!(bold(&app));
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(!bold(&app));
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert!(bold(&app));
+        assert_eq!(app.input, "=2+3");
+    }
+
+    #[test]
+    fn paste_validation_uses_the_selected_range_and_records_history() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        let source = GridRange::between((2, 1), (2, 1));
+        book.edit_validation_list(
+            0,
+            source,
+            Some(book::ListSettings {
+                origin: book::ListOrigin::Values(vec!["Pendente".into(), "Concluído".into()]),
+                allow_blank: true,
+                show_dropdown: true,
+                alert: book::ListAlert::Stop,
+            }),
+        )
+        .unwrap();
+        book.set_user_input(0, 5, 4, "=2+3".into()).unwrap();
+        let copy = book.copy_grid(0, source).unwrap();
+        app.load(book, "Colagem".into());
+        app.go_to("D5:D8").unwrap();
+        app.start_paste(
+            &ctx,
+            PasteSource::Cells(
+                Arc::new(copy),
+                PasteChoice::Validation,
+                book::PasteOptions::default(),
+            ),
+        );
+        finish_job(&mut app, &ctx);
+        let has_list = |app: &App, row| app.model.as_ref().unwrap().has_list_choices(0, row, 4);
+        assert_eq!(app.selection(), GridRange::between((5, 4), (8, 4)));
+        assert!(has_list(&app, 5) && has_list(&app, 8));
+        assert!(!has_list(&app, 9));
+        assert_eq!(app.input, "=2+3");
+        assert!(app.status.starts_with("Validação colada"));
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(!has_list(&app, 5) && !has_list(&app, 8));
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert!(has_list(&app, 5) && has_list(&app, 8));
+        assert_eq!(app.input, "=2+3");
+    }
+
+    #[test]
+    fn paste_link_displays_the_formula_and_integrates_with_history() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        book.update_cell_with_number(0, 2, 1, 17.).unwrap();
+        book.update_cell_with_text(0, 5, 4, "Anterior").unwrap();
+        let copy = book
+            .copy_grid(0, GridRange::between((2, 1), (2, 1)))
+            .unwrap();
+        app.load(book, "Vínculo".into());
+        app.go_to("D5").unwrap();
+        app.start_paste(
+            &ctx,
+            PasteSource::Cells(
+                Arc::new(copy),
+                PasteChoice::Link,
+                book::PasteOptions::default(),
+            ),
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.input, "=$A$2");
+        assert!(app.status.starts_with("Vínculos colados"));
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.input, "Anterior");
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.input, "=$A$2");
+    }
+
+    #[test]
+    fn paste_column_widths_updates_the_grid_and_preserves_the_selection() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        book.set_column_width(0, 4, 72.).unwrap();
+        book.set_column_width(0, 5, 90.).unwrap();
+        book.set_column_width(0, 2, 162.).unwrap();
+        book.set_user_input(0, 5, 4, "=2+3".into()).unwrap();
+        let copy = book
+            .copy_grid(0, GridRange::between((1, 2), (1, 2)))
+            .unwrap();
+        app.load(book, "Larguras".into());
+        app.go_to("D5:E7").unwrap();
+        let selection = app.selection();
+        let widths = |app: &App| {
+            let worksheet = app.model.as_ref().unwrap().workbook.worksheet(0).unwrap();
+            [4, 5].map(|column| grid_column_width(worksheet, column, 1.))
+        };
+        assert_eq!(widths(&app), [72., 90.]);
+        app.start_paste(
+            &ctx,
+            PasteSource::Cells(
+                Arc::new(copy),
+                PasteChoice::ColumnWidths,
+                book::PasteOptions::default(),
+            ),
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(widths(&app), [162., 162.]);
+        assert_eq!(app.selection(), selection);
+        assert_eq!(app.input, "=2+3");
+
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(widths(&app), [72., 90.]);
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(widths(&app), [162., 162.]);
+    }
+
+    #[test]
+    fn transposed_paste_selects_the_new_rectangle_and_integrates_with_history() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        book.paste_text(0, (1, 1), "1\t2\t3\n4\t5\t6").unwrap();
+        let copy = book
+            .copy_grid(0, GridRange::between((1, 1), (2, 3)))
+            .unwrap();
+        app.load(book, "Transpor".into());
+        app.go_to("D5").unwrap();
+        app.start_paste(
+            &ctx,
+            PasteSource::Cells(
+                Arc::new(copy),
+                PasteChoice::All,
+                book::PasteOptions {
+                    transpose: true,
+                    ..Default::default()
+                },
+            ),
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.selection(), GridRange::between((5, 4), (7, 5)));
+        assert_eq!(app.active, (5, 4));
+        assert!(app.status.starts_with("Seleção transposta"));
+        let cell = |app: &App| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 7, 5)
+                .unwrap()
+        };
+        assert_eq!(cell(&app), "6");
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(cell(&app), "");
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(cell(&app), "6");
+    }
+
+    #[test]
+    fn paste_arithmetic_applies_to_the_selected_range_in_one_history_entry() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        book.update_cell_with_number(0, 1, 1, 2.).unwrap();
+        book.paste_text(0, (5, 4), "10\t12\n14\t16").unwrap();
+        let block = book
+            .copy_grid(0, GridRange::between((1, 1), (1, 1)))
+            .unwrap();
+        app.load(book, "Operação".into());
+        app.go_to("D5:E6").unwrap();
+        let selection = app.selection();
+        app.start_paste(
+            &ctx,
+            PasteSource::Arithmetic(
+                Arc::new(block),
+                book::PasteContent::Values,
+                book::PasteOptions::default(),
+                book::PasteOperation::Subtract,
+            ),
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.selection(), selection);
+        let corners = |app: &App| {
+            let book = app.model.as_ref().unwrap();
+            [(5, 4), (6, 5)].map(|(row, col)| book.get_formatted_cell_value(0, row, col).unwrap())
+        };
+        assert_eq!(corners(&app), ["8", "14"]);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert_eq!(corners(&app), ["10", "16"]);
+        app.history(&ctx, true);
+        finish_job(&mut app, &ctx);
+        assert_eq!(corners(&app), ["8", "14"]);
+    }
+
+    #[test]
+    fn grid_renders_both_dotted_diagonal_borders() {
+        use ironcalc::base::types::{BorderItem, BorderStyle, Color};
+
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = blank_workspace();
+        book.update_cell_with_text(0, 2, 2, "Dados").unwrap();
+        let mut style = book.get_style_for_cell(0, 2, 2).unwrap();
+        style.border.diagonal = Some(BorderItem {
+            style: BorderStyle::Dotted,
+            color: Color::from_rgb("#6B29D2").unwrap(),
+        });
+        style.border.diagonal_up = true;
+        style.border.diagonal_down = true;
+        book.set_cell_style(0, 2, 2, &style).unwrap();
+        app.load(book, "Bordas".into());
+        let screen = frame(&mut app, &ctx, vec![]);
+        let color = Color32::from_rgb(107, 41, 210);
+        let dots: Vec<_> = screen
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if circle.fill == color => Some(circle.center),
+                _ => None,
+            })
+            .collect();
+        let slopes = || {
+            dots.iter()
+                .flat_map(|a| dots.iter().map(move |b| (a.x - b.x) * (a.y - b.y)))
+        };
+        assert!(slopes().any(|slope| slope > 0.));
+        assert!(slopes().any(|slope| slope < 0.));
+    }
+
+    #[test]
+    fn paste_special_shortcuts_select_modes_and_escape_keeps_the_selection() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        app.load(blank_workspace(), "Colagem".into());
+        app.go_to("B3:D8").unwrap();
+        let selection = app.selection();
+        app.paste_special = Some(PasteSpecial {
+            choice: PasteChoice::All,
+            options: book::PasteOptions::default(),
+            operation: None,
+        });
+        let choice = |app: &App| app.paste_special.as_ref().map(|options| options.choice);
+        frame(&mut app, &ctx, vec![]);
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::V, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Valores").is_some());
+        assert!(choice(&app) == Some(PasteChoice::Values));
+        let checkbox = visible_label(&dialog, "Ignorar em branco").unwrap();
+        click_position(&mut app, &ctx, checkbox, egui::PointerButton::Primary);
+        assert!(app.paste_special.as_ref().unwrap().options.skip_blanks);
+        let current = frame(&mut app, &ctx, vec![]);
+        let transpose = visible_label(&current, "Transpor").unwrap();
+        click_position(&mut app, &ctx, transpose, egui::PointerButton::Primary);
+        assert!(app.paste_special.as_ref().unwrap().options.transpose);
+        let current = frame(&mut app, &ctx, vec![]);
+        let multiply = visible_label(&current, "Multiplicar").unwrap();
+        click_position(&mut app, &ctx, multiply, egui::PointerButton::Primary);
+        assert_eq!(
+            app.paste_special.as_ref().unwrap().operation,
+            Some(book::PasteOperation::Multiply)
+        );
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::F, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Fórmulas").is_some());
+        assert!(choice(&app) == Some(PasteChoice::Formulas));
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::T, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Formatos").is_some());
+        assert!(choice(&app) == Some(PasteChoice::Formats));
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::N, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Validação").is_some());
+        assert!(visible_label(&dialog, "Colar vínculo").is_some());
+        assert!(choice(&app) == Some(PasteChoice::Validation));
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::W, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Larguras de coluna").is_some());
+        assert!(choice(&app) == Some(PasteChoice::ColumnWidths));
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::L, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Fórmulas e formatos de número").is_some());
+        assert!(choice(&app) == Some(PasteChoice::FormulasAndNumberFormats));
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::U, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Valores e formatos de número").is_some());
+        assert!(choice(&app) == Some(PasteChoice::ValuesAndNumberFormats));
+        let dialog = frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::X, egui::Modifiers::NONE)],
+        );
+        assert!(visible_label(&dialog, "Tudo, exceto bordas").is_some());
+        assert!(choice(&app) == Some(PasteChoice::AllExceptBorders));
+        assert!(app.paste_special.as_ref().unwrap().options.skip_blanks);
+        assert!(app.paste_special.as_ref().unwrap().options.transpose);
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert!(app.paste_special.is_none());
+        assert!(app.task.is_none());
+        assert_eq!(app.selection(), selection);
     }
 
     #[test]
@@ -9530,6 +14142,49 @@ mod tests {
     }
 
     #[test]
+    fn home_ribbon_series_fills_and_undoes_the_selected_cells() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.paste_text(0, (1, 1), "5\n9").unwrap();
+        app.load(model, "Série".into());
+        app.select_cell((1, 1), false);
+        app.select_cell((4, 1), true);
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Can’t find {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Preencher");
+        click(&mut app, "Série…");
+        assert!(app.series_dialog.is_some());
+        click(&mut app, "Preencher série");
+        finish_job(&mut app, &ctx);
+        let shown = |app: &App, row| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, row, 1)
+                .unwrap()
+        };
+        assert_eq!(shown(&app, 2), "6");
+        assert_eq!(shown(&app, 4), "8");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Z, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(shown(&app, 2), "9");
+        assert_eq!(shown(&app, 4), "");
+    }
+
+    #[test]
     fn fill_shortcuts_rebase_formulas_and_preserve_selection_and_undo() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, None, None);
@@ -9610,7 +14265,511 @@ mod tests {
         assert_eq!(app.selection(), GridRange::between((4, 1), (8, 1)));
         assert!(!app.history.is_dirty());
         app.open_delete_dialog();
-        assert_eq!(app.delete_dialog.as_ref().unwrap().selected, 1..4);
+        assert_eq!(
+            app.delete_dialog.as_ref().unwrap().selected,
+            DeletionRows::Span(1..4)
+        );
+    }
+
+    #[test]
+    fn go_to_special_opens_from_the_ribbon_and_address_dialog() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (2, 2), "Produto\tValor\nItem\t9")
+            .unwrap();
+        book.update_cell_with_number(0, 12, 5, 20.).unwrap();
+        app.load(book, "Seleção".into());
+        app.select_cell((3, 3), false);
+        frame(&mut app, &ctx, vec![]);
+        let output = frame(&mut app, &ctx, vec![]);
+        let click = |app: &mut App, output: &egui::FullOutput, label| {
+            click_position(
+                app,
+                &ctx,
+                visible_label(output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, &output, "Localizar");
+        frame(&mut app, &ctx, vec![]);
+        let menu = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &menu, "Ir para especial…");
+        let dialog = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&dialog, "Ir para especial").is_some());
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(app.go_to_dialog.is_none());
+        assert_eq!(app.active, (3, 3));
+        assert_eq!(app.selection(), GridRange::between((2, 2), (3, 3)));
+
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::G, egui::Modifiers::CTRL)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        let address = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &address, "Especial…");
+        let dialog = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &dialog, "Matriz atual");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(app.go_to_dialog.is_some());
+        assert_eq!(app.active, (3, 3));
+        assert_eq!(app.selection(), GridRange::between((2, 2), (3, 3)));
+        frame(&mut app, &ctx, vec![]);
+        let error = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&error, "A célula ativa não faz parte de uma matriz.").is_some());
+        click(&mut app, &error, "Última célula");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(app.go_to_dialog.is_none());
+        assert_eq!(app.active, (12, 5));
+        assert_eq!(app.selection(), GridRange::between((12, 5), (12, 5)));
+        assert!(!app.history.is_dirty());
+    }
+
+    #[test]
+    fn selects_only_visible_cells_from_the_dialog_and_shortcut_then_deletes_matching_rows() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(
+                0,
+                (1, 1),
+                "ID\tEstado\tCódigo\n1\tNAO\tA\n2\tSIM\tB\n3\tNAO\tC\n4\tSIM\tD\n5\tNAO\tE",
+            )
+            .unwrap();
+        let filter = model.filter_target(0, 1, 2).unwrap();
+        model
+            .apply_filter_values(filter, vec!["NAO".into()])
+            .unwrap();
+        model.set_column_hidden(0, 2, true).unwrap();
+        app.load(model, "Visíveis".into());
+        let select_range = |app: &mut App| {
+            app.select_cell((2, 1), false);
+            app.select_cell((5, 3), true);
+        };
+        select_range(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::G, egui::Modifiers::CTRL)],
+        );
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Especial…");
+        click(&mut app, "Somente células visíveis");
+        click(&mut app, "OK");
+        finish_job(&mut app, &ctx);
+        let expected = [(2, 1), (2, 3), (4, 1), (4, 3)];
+        assert_eq!(
+            app.selection_areas
+                .as_ref()
+                .unwrap()
+                .coordinates()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(!app.history.is_dirty());
+
+        select_range(&mut app);
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Semicolon, egui::Modifiers::ALT)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.selection_areas
+                .as_ref()
+                .unwrap()
+                .coordinates()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        app.open_delete_dialog();
+        let dialog = app.delete_dialog.as_ref().unwrap();
+        assert_eq!(dialog.selected, DeletionRows::Exact(vec![2, 4]));
+        assert!(dialog.selection_only && dialog.keep_filter);
+        click(&mut app, "Excluir");
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        let ids = |model: &Book, last| {
+            (2..=last)
+                .map(|row| model.get_formatted_cell_value(0, row, 1).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(model, 4), ["2", "4", "5"]);
+        assert_eq!(model.saved_view_at(0, 1, 2).unwrap().1, [4]);
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        assert_eq!(ids(model, 6), ["1", "2", "3", "4", "5"]);
+        assert_eq!(model.saved_view_at(0, 1, 2).unwrap().1, [2, 4, 6]);
+    }
+
+    #[test]
+    fn ctrl_enter_fills_separate_blanks_and_keeps_the_selection_for_undo() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(0, (1, 1), "Rótulo\t\nRótulo\tManter\nRótulo\t\nRótulo\t")
+            .unwrap();
+        let blanks = model
+            .select_blank_cells(
+                0,
+                book::CellScope::Range(GridRange::between((1, 2), (4, 2))),
+            )
+            .unwrap();
+        app.load(model, "Preenchimento".into());
+        app.select_areas(blanks, false);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("Novo".into())]);
+        assert_eq!(app.cell_editor.as_ref().unwrap().draft, "Novo");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Enter, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        let values = |model: &Book| {
+            (1..=4)
+                .map(|row| model.get_formatted_cell_value(0, row, 2).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            values(app.model.as_ref().unwrap()),
+            ["Novo", "Manter", "Novo", "Novo"]
+        );
+        assert_eq!(app.active, (1, 2));
+        assert_eq!(app.selection_areas.as_ref().unwrap().count(), 3);
+        assert_eq!(app.history.undo.len(), 1);
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Z, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(values(app.model.as_ref().unwrap()), ["", "Manter", "", ""]);
+    }
+
+    #[test]
+    fn formula_bar_ctrl_enter_fills_the_original_selection_after_pointing_to_another_sheet() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model.add_sheet("Outra").unwrap();
+        model.paste_text(1, (1, 1), "7\n9").unwrap();
+        app.load(model, "Outras abas".into());
+        app.select_cell((1, 2), false);
+        app.select_cell((2, 2), true);
+        frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("formula_bar_input")));
+        frame(&mut app, &ctx, vec![egui::Event::Text("=".into())]);
+        assert!(app.cell_editor.as_ref().unwrap().from_bar);
+        app.tab_request(&ctx, TabRequest::Select(1));
+        assert!(app.point_to_range(&ctx, (1, 1), (1, 1)));
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Enter, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.sheet, 0);
+        assert_eq!(app.selection(), GridRange::between((1, 2), (2, 2)));
+        let model = app.model.as_ref().unwrap();
+        assert_eq!(model.get_formatted_cell_value(0, 1, 2).unwrap(), "7");
+        assert_eq!(model.get_formatted_cell_value(0, 2, 2).unwrap(), "9");
+        assert_eq!(model.get_formatted_cell_value(1, 2, 1).unwrap(), "9");
+    }
+
+    #[test]
+    fn data_ribbon_removes_duplicates_by_selected_columns_and_undo_restores_records() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(0, (1, 1), "Nome\tValor\nAna\t10\nana\t20\nBia\t30")
+            .unwrap();
+        app.load(model, "Registros".into());
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap_or_else(|| panic!("Can’t find {label}")),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Dados");
+        click(&mut app, "Remover Duplicatas");
+        finish_job(&mut app, &ctx);
+        click(&mut app, "B · Valor");
+        click(&mut app, "Remover duplicatas");
+        finish_job(&mut app, &ctx);
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&output, "1 duplicata removida · 2 registros únicos").is_some());
+        click(&mut app, "OK");
+
+        let shown = |app: &App, row, col| {
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, row, col)
+                .unwrap()
+        };
+        assert_eq!(shown(&app, 2, 2), "10");
+        assert_eq!(shown(&app, 3, 1), "Bia");
+        assert_eq!(shown(&app, 4, 1), "");
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Z, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(shown(&app, 3, 1), "ana");
+        assert_eq!(shown(&app, 4, 1), "Bia");
+    }
+
+    #[test]
+    fn go_to_special_selects_differences_from_the_active_cell_axes() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(0, (1, 1), "1\t2\t1\n1\t2\t\n3\t2\t3")
+            .unwrap();
+        app.load(model, "Diferenças".into());
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+        };
+        for (label, expected) in [
+            (
+                "Diferenças de linha",
+                vec![(1, 1), (1, 3), (2, 1), (2, 3), (3, 1), (3, 3)],
+            ),
+            ("Diferenças de coluna", vec![(1, 3), (3, 1), (3, 3)]),
+        ] {
+            app.select_cell((2, 2), false);
+            app.selection_anchor = Some((1, 1));
+            app.selection_end = (3, 3);
+            frame(&mut app, &ctx, vec![]);
+            frame(
+                &mut app,
+                &ctx,
+                vec![shortcut(Key::G, egui::Modifiers::CTRL)],
+            );
+            click(&mut app, "Especial…");
+            click(&mut app, label);
+            click(&mut app, "OK");
+            finish_job(&mut app, &ctx);
+            assert_eq!(
+                app.selection_areas
+                    .as_ref()
+                    .unwrap()
+                    .coordinates()
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(!app.history.is_dirty());
+        }
+    }
+
+    #[test]
+    fn go_to_special_formats_blank_cells_without_touching_empty_formula_results() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut model = book::blank();
+        model
+            .paste_text(0, (1, 1), "ID\tNota\tQtd\n1\t=\"\"\t0\n2\t\t5\n3\t\t8")
+            .unwrap();
+        app.load(model, "Células em branco".into());
+        app.select_cell((2, 2), false);
+        app.select_cell((3, 3), true);
+
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::G, egui::Modifiers::CTRL)],
+        );
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Especial…");
+        click(&mut app, "Em branco");
+        click(&mut app, "OK");
+        finish_job(&mut app, &ctx);
+        assert_eq!(app.active, (3, 2));
+        assert_eq!(app.selection(), GridRange::between((3, 2), (3, 2)));
+        assert_eq!(app.status, "1 célula encontrada");
+        assert!(!app.history.is_dirty());
+
+        app.format_selection(
+            &ctx,
+            app.selection(),
+            book::FormatPatch {
+                bold: Some(true),
+                ..Default::default()
+            },
+        );
+        finish_job(&mut app, &ctx);
+        let model = app.model.as_ref().unwrap();
+        assert!(model.get_style_for_cell(0, 3, 2).unwrap().font.b);
+        assert!(!model.get_style_for_cell(0, 4, 2).unwrap().font.b);
+        assert!(!model.get_style_for_cell(0, 2, 2).unwrap().font.b);
+        assert!(model.get_cell_formula(0, 2, 2).unwrap().is_some());
+        app.history(&ctx, false);
+        finish_job(&mut app, &ctx);
+        assert!(
+            !app.model
+                .as_ref()
+                .unwrap()
+                .get_style_for_cell(0, 3, 2)
+                .unwrap()
+                .font
+                .b
+        );
+    }
+
+    #[test]
+    fn go_to_special_formats_and_clears_only_the_matching_formulas() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let mut book = book::blank();
+        book.paste_text(0, (1, 1), "=2+3\tResguardado\t=1+2\n55\t=1+1\tFim")
+            .unwrap();
+        app.load(book, "Fórmulas".into());
+        app.select_cell((1, 1), false);
+        app.select_cell((1, 3), true);
+        frame(&mut app, &ctx, vec![]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::G, egui::Modifiers::CTRL)],
+        );
+        let click = |app: &mut App, label| {
+            frame(app, &ctx, vec![]);
+            let output = frame(app, &ctx, vec![]);
+            click_position(
+                app,
+                &ctx,
+                visible_label(&output, label).unwrap(),
+                egui::PointerButton::Primary,
+            );
+        };
+        click(&mut app, "Especial…");
+        click(&mut app, "Fórmulas");
+        click(&mut app, "Texto");
+        click(&mut app, "Valores lógicos");
+        click(&mut app, "Erros");
+        click(&mut app, "OK");
+        finish_job(&mut app, &ctx);
+
+        let areas = app.selection_areas.as_deref().unwrap();
+        assert_eq!(
+            areas.coordinates().collect::<Vec<_>>(),
+            vec![(1, 1), (1, 3)]
+        );
+        let output = frame(&mut app, &ctx, vec![]);
+        assert!(visible_label(&output, "2 células encontradas").is_some());
+        assert!(!app.history.is_dirty());
+        frame(&mut app, &ctx, vec![egui::Event::Copy]);
+        let finished = app
+            .task
+            .take()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let Finished::Copied(book, result) = finished else {
+            panic!("Cópia não iniciada");
+        };
+        assert_eq!(result.unwrap().text, "5\t3\r\n");
+        app.model = Some(book);
+        app.format_selection(
+            &ctx,
+            app.selection(),
+            book::FormatPatch {
+                bold: Some(true),
+                ..Default::default()
+            },
+        );
+        finish_job(&mut app, &ctx);
+        let book = app.model.as_ref().unwrap();
+        assert!(book.get_style_for_cell(0, 1, 1).unwrap().font.b);
+        assert!(!book.get_style_for_cell(0, 1, 2).unwrap().font.b);
+        assert!(book.get_style_for_cell(0, 1, 3).unwrap().font.b);
+
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Delete, egui::Modifiers::NONE)],
+        );
+        finish_job(&mut app, &ctx);
+        let book = app.model.as_ref().unwrap();
+        assert!(book.get_localized_cell_content(0, 1, 1).unwrap().is_empty());
+        assert_eq!(
+            book.get_localized_cell_content(0, 1, 2).unwrap(),
+            "Resguardado"
+        );
+        assert!(book.get_localized_cell_content(0, 1, 3).unwrap().is_empty());
+        assert_eq!(book.get_formatted_cell_value(0, 2, 2).unwrap(), "2");
+        assert!(app.selection_areas.is_some());
+        frame(
+            &mut app,
+            &ctx,
+            vec![shortcut(Key::Z, egui::Modifiers::CTRL)],
+        );
+        finish_job(&mut app, &ctx);
+        assert_eq!(
+            app.model
+                .as_ref()
+                .unwrap()
+                .get_formatted_cell_value(0, 1, 3)
+                .unwrap(),
+            "3"
+        );
+        app.start_paste(&ctx, PasteSource::Text("Alteração".into()));
+        assert_eq!(app.status, "Este comando exige uma seleção contínua.");
+        app.select_cell((1, 2), false);
+        assert!(app.selection_areas.is_none());
     }
 
     #[test]
@@ -9816,7 +14975,7 @@ mod tests {
         frame(&mut app, &ctx, vec![shortcut(Key::ArrowDown, extend)]);
         app.open_delete_dialog();
         let dialog = app.delete_dialog.as_ref().unwrap();
-        assert_eq!(dialog.selected, 1..4);
+        assert_eq!(dialog.selected, DeletionRows::Span(1..4));
         assert!(dialog.selection_only && dialog.keep_filter);
     }
 
@@ -10541,7 +15700,7 @@ mod tests {
         app.apply_exact_filter(&ctx);
         finish_job(&mut app, &ctx);
         assert_eq!(app.filter.as_ref().unwrap().1, [2, 4]);
-        app.delete(&ctx, Scope::Table, Some(1..2), true);
+        app.delete(&ctx, Scope::Table, Some(DeletionRows::Span(1..2)), true);
         finish_job(&mut app, &ctx);
         assert_eq!(app.filter.as_ref().unwrap().1, [2]);
         app.clear_filter(&ctx);
@@ -10625,7 +15784,7 @@ mod tests {
         app.open_delete_dialog();
         let dialog = app.delete_dialog.take().unwrap();
         assert_eq!(dialog.scope, Scope::Table);
-        assert_eq!(dialog.selected, 0..1);
+        assert_eq!(dialog.selected, DeletionRows::Span(0..1));
         app.delete(&ctx, dialog.scope, Some(dialog.selected), true);
         finish_job(&mut app, &ctx);
         let model = app.model.as_ref().unwrap();
@@ -10676,7 +15835,7 @@ mod tests {
         app.select_cell((6, 2), true);
         app.open_delete_dialog();
         let dialog = app.delete_dialog.as_ref().unwrap();
-        assert_eq!(dialog.selected, 1..3);
+        assert_eq!(dialog.selected, DeletionRows::Span(1..3));
         assert!(dialog.selection_only && dialog.keep_filter);
 
         frame(&mut app, &ctx, vec![]);

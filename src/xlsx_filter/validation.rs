@@ -1,11 +1,22 @@
-use super::{Result, attr, coordinate};
-use crate::{book::GridRange, formula_rows::GridTransform};
-use ironcalc::base::expressions::utils::number_to_column;
+use super::{Result, attr, coordinate, printing::SUBTOTAL_BREAKS_NS};
+use crate::{
+    book::{GridRange, ValidationCriteria, ValidationKind, ValidationLimit, ValidationOperator},
+    formula_rows::{GridTransform, rewrite_validation_formulas},
+};
+use ironcalc::base::expressions::{
+    parser::{
+        Node, Parser,
+        stringify::{rename_sheet_in_node, to_excel_string},
+    },
+    types::CellReferenceRC,
+    utils::number_to_column,
+};
+use ironcalc::{WORKSHEET_OUTLINE_EXTENSION, export::escape_xml, import::decode_xlsx_escapes};
 use quick_xml::{
     Reader,
     events::{BytesStart, Event},
 };
-use std::fmt::Write;
+use std::{collections::HashMap, fmt::Write, sync::Arc};
 
 const EXTENSION: &str = "{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}";
 const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
@@ -13,7 +24,7 @@ const XM: &str = "http://schemas.microsoft.com/office/excel/2006/main";
 
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct DataValidations {
-    rules: Vec<ListRule>,
+    rules: Vec<ValidationRule>,
     legacy_attributes: Attributes,
     extension_attributes: Attributes,
 }
@@ -21,15 +32,16 @@ pub(crate) struct DataValidations {
 type Attributes = Vec<(String, String)>;
 
 #[derive(Clone, PartialEq)]
-pub(crate) struct ListRule {
+pub(crate) struct ValidationRule {
     areas: Vec<GridRange>,
     attributes: Attributes,
-    pub source: ListSource,
+    pub source: ValidationSource,
     modern: bool,
 }
 
 #[derive(Clone, PartialEq)]
-pub(crate) enum ListSource {
+pub(crate) enum ValidationSource {
+    Any,
     Fixed {
         values: Vec<String>,
         formula: String,
@@ -40,10 +52,62 @@ pub(crate) enum ListSource {
         area: GridRange,
     },
     Named(String),
+    Criteria(ValidationCriteria),
+    Custom(RuleFormula),
     Broken,
 }
 
-impl ListRule {
+#[derive(Clone, PartialEq)]
+pub(crate) enum RuleFormula {
+    Imported(String),
+    Parsed(Arc<Node>),
+}
+
+impl RuleFormula {
+    pub fn excel_at(&self, (row, column): (i32, i32)) -> String {
+        match self {
+            Self::Imported(formula) => formula.clone(),
+            Self::Parsed(node) => to_excel_string(
+                node,
+                &CellReferenceRC {
+                    sheet: String::new(),
+                    row,
+                    column,
+                },
+            ),
+        }
+    }
+
+    fn parse_at(&self, parser: &mut Parser<'_>, context: &CellReferenceRC) -> Result<Node> {
+        let text = self.excel_at((context.row, context.column));
+        let node = parser.parse(text.trim().trim_start_matches('='), context);
+        if matches!(node, Node::ParseErrorKind { .. }) {
+            return Err("Uma fórmula de validação de dados não pôde ser interpretada.".into());
+        }
+        Ok(node)
+    }
+}
+
+impl ValidationRule {
+    fn anchor(&self) -> (i32, i32) {
+        (self.areas[0].top, self.areas[0].left)
+    }
+
+    fn at_destination(mut self, destination: GridRange, repeat_single_cell: bool) -> Self {
+        if repeat_single_cell {
+            self.areas.clear();
+            self.areas.push(destination);
+        } else {
+            for area in &mut self.areas {
+                area.top += destination.top - 1;
+                area.bottom += destination.top - 1;
+                area.left += destination.left - 1;
+                area.right += destination.left - 1;
+            }
+        }
+        self
+    }
+
     pub fn property(&self, key: &str) -> Option<&str> {
         self.attributes
             .iter()
@@ -54,9 +118,57 @@ impl ListRule {
     pub fn flag(&self, key: &str) -> bool {
         matches!(self.property(key), Some("1" | "true"))
     }
+
+    pub fn areas(&self) -> &[GridRange] {
+        &self.areas
+    }
 }
 
 impl DataValidations {
+    pub fn rules(&self) -> &[ValidationRule] {
+        &self.rules
+    }
+
+    pub fn input_message(&self, row: i32, col: i32) -> Option<(&str, &str)> {
+        let rule = self.at(row, col)?;
+        let attributes = if rule.modern {
+            &self.extension_attributes
+        } else {
+            &self.legacy_attributes
+        };
+        if !rule.flag("showInputMessage")
+            || attributes.iter().any(|(name, value)| {
+                name == "disablePrompts" && matches!(value.as_str(), "1" | "true")
+            })
+        {
+            return None;
+        }
+        let title = rule.property("promptTitle").unwrap_or_default();
+        let text = rule.property("prompt").unwrap_or_default();
+        (!(title.is_empty() && text.is_empty())).then_some((title, text))
+    }
+
+    pub fn has_formulas(&self) -> bool {
+        self.rules.iter().any(|rule| rule.source.has_formulas())
+    }
+
+    pub fn compile(&mut self, sheet: &str, parser: &mut Parser<'_>) -> Result<()> {
+        for rule in &mut self.rules {
+            let (row, column) = rule.anchor();
+            let context = CellReferenceRC {
+                sheet: sheet.into(),
+                row,
+                column,
+            };
+            rule.source.visit_formulas(|formula| {
+                let node = formula.parse_at(parser, &context)?;
+                *formula = RuleFormula::Parsed(Arc::new(node));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn read(xml: &str) -> Result<Option<Self>> {
         if !xml.contains("dataValidations") && !xml.contains("extLst") {
             return Ok(None);
@@ -98,6 +210,15 @@ impl DataValidations {
             match reader.read_event().map_err(|e| e.to_string())? {
                 Event::Start(tag)
                     if tag.local_name().as_ref() == "ext"
+                        && matches!(
+                            attr(&tag, "uri")?.as_deref(),
+                            Some(WORKSHEET_OUTLINE_EXTENSION | SUBTOTAL_BREAKS_NS)
+                        ) =>
+                {
+                    reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
+                }
+                Event::Start(tag)
+                    if tag.local_name().as_ref() == "ext"
                         && attr(&tag, "uri")?
                             .is_some_and(|uri| uri.eq_ignore_ascii_case(EXTENSION)) => {}
                 Event::Start(tag) if tag.local_name().as_ref() == "dataValidations" => {
@@ -116,7 +237,7 @@ impl DataValidations {
         }
     }
 
-    pub fn at(&self, row: i32, col: i32) -> Option<&ListRule> {
+    pub fn at(&self, row: i32, col: i32) -> Option<&ValidationRule> {
         self.rules.iter().find(|rule| {
             rule.areas
                 .iter()
@@ -128,7 +249,7 @@ impl DataValidations {
         self.rules.is_empty()
     }
 
-    pub fn covers(&self, selection: GridRange) -> Option<&ListRule> {
+    pub fn covers(&self, selection: GridRange) -> Option<&ValidationRule> {
         self.rules.iter().find(|rule| {
             rule.areas
                 .iter()
@@ -180,23 +301,42 @@ impl DataValidations {
         next
     }
 
-    pub fn with_list(
+    pub fn with_rule(
         &self,
         selection: GridRange,
-        source: ListSource,
+        source: ValidationSource,
         properties: &[(&str, &str)],
     ) -> Self {
         let mut next = self.without_area(selection);
-        let mut attributes = self.covers(selection).map_or_else(
-            || vec![("type".into(), "list".into())],
-            |rule| rule.attributes.clone(),
-        );
+        let mut attributes = self
+            .covers(selection)
+            .map(|rule| rule.attributes.clone())
+            .unwrap_or_default();
+        attributes.retain(|(name, _)| name != "type" && name != "operator");
+        let kind = match &source {
+            ValidationSource::Any => "none",
+            ValidationSource::Criteria(criteria) => {
+                attributes.push(("operator".into(), criteria.operator.xml().into()));
+                criteria.kind.xml()
+            }
+            ValidationSource::Custom(_) => "custom",
+            _ => "list",
+        };
+        attributes.push(("type".into(), kind.into()));
         for &(key, value) in properties {
             attributes.retain(|(name, _)| name != key);
             attributes.push((key.into(), value.into()));
         }
-        let modern = matches!(&source, ListSource::Range { sheet: Some(_), .. });
-        next.rules.push(ListRule {
+        let anchor = (selection.top, selection.left);
+        let modern = match &source {
+            ValidationSource::Range { sheet: Some(_), .. } => true,
+            ValidationSource::Custom(formula) => formula.excel_at(anchor).contains('!'),
+            ValidationSource::Criteria(criteria) => std::iter::once(&criteria.first)
+                .chain(criteria.second.iter())
+                .any(|limit| limit.excel_at(anchor).contains('!')),
+            _ => false,
+        };
+        next.rules.push(ValidationRule {
             areas: vec![selection],
             attributes,
             source,
@@ -205,19 +345,105 @@ impl DataValidations {
         next
     }
 
-    pub fn pasted(&self, destination: GridRange, source: Option<&Self>) -> Self {
+    pub fn pasted(
+        &self,
+        destination: GridRange,
+        source: Option<&Self>,
+        repeat_single_cell: bool,
+    ) -> Self {
         let mut next = self.without_area(destination);
         if let Some(source) = source {
-            next.rules
-                .extend(source.rules.iter().cloned().map(|mut rule| {
-                    for area in &mut rule.areas {
-                        area.top += destination.top - 1;
-                        area.bottom += destination.top - 1;
-                        area.left += destination.left - 1;
-                        area.right += destination.left - 1;
+            next.rules.extend(
+                source
+                    .rules
+                    .iter()
+                    .cloned()
+                    .map(|rule| rule.at_destination(destination, repeat_single_cell)),
+            );
+        }
+        next
+    }
+
+    pub fn pasted_sparse(
+        &self,
+        destination: GridRange,
+        source: Option<&Self>,
+        written: impl Fn(i32, i32) -> bool,
+    ) -> Self {
+        let mut next = self.clone();
+        for rule in &mut next.rules {
+            rule.areas = rule
+                .areas
+                .iter()
+                .flat_map(|&area| {
+                    let Some(overlap) = area.intersection(destination) else {
+                        return vec![area];
+                    };
+                    let untouched = masked_areas(overlap, |row, col| !written(row, col));
+                    if untouched.as_slice() == [overlap] {
+                        return vec![area];
                     }
-                    rule
-                }));
+                    let mut kept = outside(area, destination);
+                    kept.extend(untouched);
+                    kept
+                })
+                .collect();
+        }
+        if let Some(source) = source {
+            next.rules.extend(source.rules.iter().cloned().map(|rule| {
+                let mut rule = rule.at_destination(destination, false);
+                rule.areas = rule
+                    .areas
+                    .iter()
+                    .flat_map(|&area| masked_areas(area, &written))
+                    .collect();
+                rule
+            }));
+        }
+        next.rules.retain(|rule| !rule.areas.is_empty());
+        next
+    }
+
+    pub fn transposed(&self) -> Self {
+        let mut next = self.clone();
+        for rule in &mut next.rules {
+            for area in &mut rule.areas {
+                *area = area.transposed();
+            }
+        }
+        next
+    }
+
+    pub fn tiled(&self, height: i32, width: i32, rows: i32, columns: i32) -> Self {
+        let mut next = self.clone();
+        for rule in &mut next.rules {
+            rule.areas = rule
+                .areas
+                .iter()
+                .flat_map(|area| {
+                    let mut area = *area;
+                    let vertical = if area.top == 1 && area.bottom == height {
+                        area.bottom = height * rows;
+                        1
+                    } else {
+                        rows
+                    };
+                    let horizontal = if area.left == 1 && area.right == width {
+                        area.right = width * columns;
+                        1
+                    } else {
+                        columns
+                    };
+                    (0..vertical).flat_map(move |row| {
+                        (0..horizontal).map(move |column| GridRange {
+                            top: area.top + row * height,
+                            bottom: area.bottom + row * height,
+                            left: area.left + column * width,
+                            right: area.right + column * width,
+                        })
+                    })
+                })
+                .collect();
         }
         next
     }
@@ -335,7 +561,7 @@ impl DataValidations {
 
     pub fn renamed(&mut self, old: &str, new: &str) {
         for rule in &mut self.rules {
-            if let ListSource::Range {
+            if let ValidationSource::Range {
                 sheet: Some(sheet), ..
             } = &mut rule.source
                 && sheet.eq_ignore_ascii_case(old)
@@ -345,9 +571,76 @@ impl DataValidations {
         }
     }
 
-    pub fn remap(&self, owner: &str, edited: &str, transform: &GridTransform<'_>) -> Option<Self> {
-        let mut updated = self.clone();
-        for rule in &mut updated.rules {
+    pub fn renamed_formulas(
+        &mut self,
+        owner: &str,
+        sheet: u32,
+        new_name: &str,
+        parser: &mut Parser<'_>,
+    ) -> Result<()> {
+        for rule in &mut self.rules {
+            let (row, column) = rule.anchor();
+            let context = CellReferenceRC {
+                sheet: owner.into(),
+                row,
+                column,
+            };
+            rule.source.visit_formulas(|formula| {
+                let mut node = formula.parse_at(parser, &context)?;
+                rename_sheet_in_node(&mut node, sheet, new_name);
+                *formula = RuleFormula::Parsed(Arc::new(node));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn remap(
+        &self,
+        owner: &str,
+        owner_index: u32,
+        edited: &str,
+        transform: &GridTransform<'_>,
+        mut parser: Option<&mut Parser<'_>>,
+    ) -> Result<Option<Self>> {
+        let mut updated = Self {
+            rules: Vec::with_capacity(self.rules.len()),
+            legacy_attributes: self.legacy_attributes.clone(),
+            extension_attributes: self.extension_attributes.clone(),
+        };
+        for original in &self.rules {
+            let mut rule = original.clone();
+            if rule.source.has_formulas() {
+                let parser = parser
+                    .as_deref_mut()
+                    .ok_or("O analisador das fórmulas de validação está indisponível.")?;
+                let (row, column) = rule.anchor();
+                let context = CellReferenceRC {
+                    sheet: owner.into(),
+                    row,
+                    column,
+                };
+                let mut nodes = Vec::new();
+                rule.source.visit_formulas(|formula| {
+                    nodes.push(formula.parse_at(parser, &context)?);
+                    Ok(())
+                })?;
+                for (nodes, areas) in
+                    rewrite_validation_formulas(transform, owner_index, &nodes, &rule.areas)?
+                {
+                    let mut variant = rule.clone();
+                    variant.areas = areas;
+                    let mut nodes = nodes.into_iter();
+                    variant.source.visit_formulas(|formula| {
+                        *formula = RuleFormula::Parsed(Arc::new(
+                            nodes.next().expect("validation formula recorded"),
+                        ));
+                        Ok(())
+                    })?;
+                    updated.rules.push(variant);
+                }
+                continue;
+            }
             if owner == edited {
                 rule.areas = rule
                     .areas
@@ -355,7 +648,7 @@ impl DataValidations {
                     .flat_map(|area| transform.map_validation_area(*area))
                     .collect();
             }
-            if let ListSource::Range { sheet, area } = &mut rule.source
+            if let ValidationSource::Range { sheet, area } = &mut rule.source
                 && sheet
                     .as_deref()
                     .unwrap_or(owner)
@@ -373,12 +666,14 @@ impl DataValidations {
                         right,
                     };
                 } else {
-                    rule.source = ListSource::Broken;
+                    rule.source = ValidationSource::Broken;
                 }
             }
+            if !rule.areas.is_empty() {
+                updated.rules.push(rule);
+            }
         }
-        updated.rules.retain(|rule| !rule.areas.is_empty());
-        (updated != *self).then_some(updated)
+        Ok((updated != *self).then_some(updated))
     }
 
     pub fn render(&self, modern: bool) -> String {
@@ -418,13 +713,26 @@ impl DataValidations {
             write_attributes(&mut xml, &rule.attributes);
             if !modern {
                 write!(xml, r#" sqref="{sqref}""#).unwrap();
+                if matches!(rule.source, ValidationSource::Any) {
+                    xml.push_str("/>");
+                    continue;
+                }
             }
             xml.push('>');
-            let formula = rule.source.formula();
+            if matches!(rule.source, ValidationSource::Any) {
+                write!(xml, "<xm:sqref>{sqref}</xm:sqref></{prefix}dataValidation>").unwrap();
+                continue;
+            }
+            let anchor = rule.anchor();
+            let formula = match &rule.source {
+                ValidationSource::Criteria(criteria) => criteria.first.excel_at(anchor),
+                ValidationSource::Custom(formula) => formula.excel_at(anchor),
+                source => source.formula(),
+            };
             let formula = quick_xml::escape::escape(&formula);
             if modern {
-                write!(xml, "<x14:formula1><xm:f>{formula}</xm:f></x14:formula1><xm:sqref>{sqref}</xm:sqref>").unwrap();
-            } else if let ListSource::Fixed {
+                write!(xml, "<x14:formula1><xm:f>{formula}</xm:f></x14:formula1>").unwrap();
+            } else if let ValidationSource::Fixed {
                 quoted_list: Some(list),
                 ..
             } = &rule.source
@@ -433,6 +741,22 @@ impl DataValidations {
                 write!(xml, r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x12ac="http://schemas.microsoft.com/office/spreadsheetml/2011/1/ac"><mc:Choice Requires="x12ac"><x12ac:list>{list}</x12ac:list></mc:Choice><mc:Fallback><formula1>{formula}</formula1></mc:Fallback></mc:AlternateContent>"#).unwrap();
             } else {
                 write!(xml, "<formula1>{formula}</formula1>").unwrap();
+            }
+            if let ValidationSource::Criteria(ValidationCriteria {
+                second: Some(second),
+                ..
+            }) = &rule.source
+            {
+                let text = second.excel_at(anchor);
+                let second = quick_xml::escape::escape(&text);
+                if modern {
+                    write!(xml, "<x14:formula2><xm:f>{second}</xm:f></x14:formula2>").unwrap();
+                } else {
+                    write!(xml, "<formula2>{second}</formula2>").unwrap();
+                }
+            }
+            if modern {
+                write!(xml, "<xm:sqref>{sqref}</xm:sqref>").unwrap();
             }
             write!(xml, "</{prefix}dataValidation>").unwrap();
         }
@@ -444,37 +768,46 @@ impl DataValidations {
     }
 }
 
-fn read_rules(xml: &str, modern: bool, rules: &mut Vec<ListRule>) -> Result<()> {
+fn read_rules(xml: &str, modern: bool, rules: &mut Vec<ValidationRule>) -> Result<()> {
     let mut reader = Reader::from_str(xml);
     loop {
-        match reader.read_event().map_err(|e| e.to_string())? {
-            Event::Start(ref tag) if tag.local_name().as_ref() == "dataValidation" => {
-                if attr(tag, "type")?.as_deref() != Some("list") {
-                    return Err(
-                        "A validação de dados desta planilha contém regras além de listas.".into(),
-                    );
-                }
+        let event = reader.read_event().map_err(|e| e.to_string())?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag)
+                if tag.local_name().as_ref() == "dataValidation" =>
+            {
+                let rule_type = attr(tag, "type")?;
+                let operator = attr(tag, "operator")?;
                 let properties = attributes(tag, &["sqref"])?;
                 let sqref = attr(tag, "sqref")?;
-                let span = reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
-                let rule_xml = &xml[span.start as usize..span.end as usize];
+                let rule_xml = if matches!(event, Event::Start(_)) {
+                    let span = reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
+                    &xml[span.start as usize..span.end as usize]
+                } else {
+                    ""
+                };
                 let mut values = Reader::from_str(rule_xml);
-                let mut formula = None;
+                let mut formulas = [None, None];
+                let mut formula_index = 0;
                 let mut quoted_list = None;
                 let mut area = sqref;
                 loop {
                     match values.read_event().map_err(|e| e.to_string())? {
                         Event::Start(node) => {
                             let field = match node.local_name().as_ref() {
-                                "formula1" if !modern => &mut formula,
-                                "f" if modern => &mut formula,
+                                "formula1" if !modern => &mut formulas[0],
+                                "formula2" if !modern => &mut formulas[1],
+                                tag @ ("formula1" | "formula2") if modern => {
+                                    formula_index = usize::from(tag == "formula2");
+                                    continue;
+                                }
+                                "f" if modern => &mut formulas[formula_index],
                                 "list" if !modern => &mut quoted_list,
                                 "sqref" if modern => &mut area,
                                 "AlternateContent" | "Choice" | "Fallback" if !modern => continue,
-                                "formula1" if modern => continue,
                                 _ => {
                                     return Err(
-                                        "Elemento de lista de validação sem suporte.".into()
+                                        "Elemento de validação de dados sem suporte.".into()
                                     );
                                 }
                             };
@@ -490,20 +823,50 @@ fn read_rules(xml: &str, modern: bool, rules: &mut Vec<ListRule>) -> Result<()> 
                     }
                 }
                 let areas = area
-                    .ok_or("Lista de validação sem intervalo.")?
+                    .ok_or("Regra de validação sem intervalo.")?
                     .split_ascii_whitespace()
                     .map(|s| {
                         parse_area(s).ok_or("Intervalo de validação não reconhecido.".to_owned())
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let source = ListSource::read(
-                    &formula.ok_or("Lista de validação sem fórmula.")?,
-                    quoted_list,
-                )?;
+                let source = if matches!(rule_type.as_deref(), None | Some("none")) {
+                    ValidationSource::Any
+                } else {
+                    let [first, second] = formulas;
+                    let first = first.ok_or("Regra de validação sem fórmula.")?;
+                    if rule_type.as_deref() == Some("list") {
+                        ValidationSource::read(&first, quoted_list)?
+                    } else if rule_type.as_deref() == Some("custom") {
+                        ValidationSource::Custom(RuleFormula::Imported(first))
+                    } else {
+                        let kind = ValidationKind::ALL
+                            .into_iter()
+                            .find(|kind| Some(kind.xml()) == rule_type.as_deref())
+                            .ok_or("Tipo de validação de dados sem suporte.")?;
+                        let operator = ValidationOperator::ALL
+                            .into_iter()
+                            .find(|op| op.xml() == operator.as_deref().unwrap_or("between"))
+                            .ok_or("Operador de validação de dados sem suporte.")?;
+                        let first = ValidationLimit::from_xlsx(first);
+                        let second = if operator.needs_second() {
+                            Some(ValidationLimit::from_xlsx(
+                                second.ok_or("A validação precisa de dois limites.")?,
+                            ))
+                        } else {
+                            None
+                        };
+                        ValidationSource::Criteria(ValidationCriteria {
+                            kind,
+                            operator,
+                            first,
+                            second,
+                        })
+                    }
+                };
                 if areas.is_empty() {
-                    return Err("Lista de validação sem células.".into());
+                    return Err("Regra de validação sem células.".into());
                 }
-                rules.push(ListRule {
+                rules.push(ValidationRule {
                     areas,
                     attributes: properties,
                     source,
@@ -517,7 +880,36 @@ fn read_rules(xml: &str, modern: bool, rules: &mut Vec<ListRule>) -> Result<()> 
     }
 }
 
-impl ListSource {
+impl ValidationSource {
+    pub fn has_formulas(&self) -> bool {
+        match self {
+            Self::Custom(_) => true,
+            Self::Criteria(criteria) => std::iter::once(&criteria.first)
+                .chain(criteria.second.iter())
+                .any(|limit| matches!(limit, ValidationLimit::Formula(_))),
+            _ => false,
+        }
+    }
+
+    fn visit_formulas(
+        &mut self,
+        mut visit: impl FnMut(&mut RuleFormula) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Custom(formula) => visit(formula)?,
+            Self::Criteria(criteria) => {
+                for limit in std::iter::once(&mut criteria.first).chain(criteria.second.iter_mut())
+                {
+                    if let ValidationLimit::Formula(formula) = limit {
+                        visit(formula)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn from_values(values: Vec<String>) -> Result<Self> {
         if !values.iter().any(|value| !value.is_empty())
             || values.iter().any(|value| value.contains(['\r', '\n']))
@@ -638,6 +1030,9 @@ impl ListSource {
     pub fn formula(&self) -> String {
         match self {
             Self::Fixed { formula, .. } | Self::Named(formula) => formula.clone(),
+            Self::Any | Self::Criteria(_) | Self::Custom(_) => {
+                unreachable!("validation source requires a cell anchor")
+            }
             Self::Broken => "#REF!".into(),
             Self::Range { sheet, area } => {
                 let address = render_area(area, true);
@@ -662,6 +1057,44 @@ fn intersection(left: GridRange, right: GridRange) -> Option<GridRange> {
         right: left.right.min(right.right),
     };
     (shared.top <= shared.bottom && shared.left <= shared.right).then_some(shared)
+}
+
+fn masked_areas(area: GridRange, includes: impl Fn(i32, i32) -> bool) -> Vec<GridRange> {
+    let mut spans: Vec<GridRange> = Vec::new();
+    let mut previous: HashMap<(i32, i32), usize> = HashMap::new();
+    let mut current = HashMap::new();
+    for row in area.top..=area.bottom {
+        let mut col = area.left;
+        while col <= area.right {
+            if !includes(row, col) {
+                col += 1;
+                continue;
+            }
+            let left = col;
+            col += 1;
+            while col <= area.right && includes(row, col) {
+                col += 1;
+            }
+            let right = col - 1;
+            let index = if let Some(&index) = previous.get(&(left, right)) {
+                spans[index].bottom = row;
+                index
+            } else {
+                let index = spans.len();
+                spans.push(GridRange {
+                    top: row,
+                    bottom: row,
+                    left,
+                    right,
+                });
+                index
+            };
+            current.insert((left, right), index);
+        }
+        std::mem::swap(&mut previous, &mut current);
+        current.clear();
+    }
+    spans
 }
 
 fn outside(area: GridRange, cut: GridRange) -> Vec<GridRange> {
@@ -718,13 +1151,31 @@ fn attributes(tag: &BytesStart<'_>, skip: &[&str]) -> Result<Attributes> {
         let value = attribute
             .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map_err(|e| e.to_string())?;
-        fields.push((key.into(), value.into_owned()));
+        let text = if is_message_attribute(key) {
+            decode_xlsx_escapes(&value)
+        } else {
+            value.into_owned()
+        };
+        fields.push((key.into(), text));
     }
     Ok(fields)
 }
 
 fn write_attributes(xml: &mut String, attributes: &Attributes) {
     for (name, value) in attributes {
-        write!(xml, r#" {name}="{}""#, quick_xml::escape::escape(value)).unwrap();
+        if is_message_attribute(name) {
+            write!(
+                xml,
+                r#" {name}="{}""#,
+                escape_xml(value).replace('\t', "&#x9;")
+            )
+            .unwrap();
+        } else {
+            write!(xml, r#" {name}="{}""#, quick_xml::escape::escape(value)).unwrap();
+        }
     }
+}
+
+fn is_message_attribute(key: &str) -> bool {
+    matches!(key, "promptTitle" | "prompt" | "errorTitle" | "error")
 }

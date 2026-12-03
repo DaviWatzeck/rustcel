@@ -1,0 +1,4 @@
+bin.name = "rustcel-case"
+args = ["go-to-special"]
+status.code = 0
+fs.sandbox = true

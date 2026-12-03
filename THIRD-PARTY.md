@@ -13,8 +13,10 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | aho-corasick 1.1.5 | Unlicense OR MIT | COPYING (01c266bced4a434da005), LICENSE-MIT (0f96a83840e146e43c0e) |
 | approx 0.5.1 | Apache-2.0 | LICENSE (3ddf9be5c28fe27dad14) |
 | arboard 3.7.0 | MIT OR Apache-2.0 | LICENSE-APACHE.txt (0d542e0c8804e39aa7f3), LICENSE-MIT.txt (f35468024534e0f4f16b) |
+| arrayref 0.3.9 | BSD-2-Clause | LICENSE (1bc7e6f475b3ec99b7e2) |
 | arrayvec 0.7.9 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (4da95ec4ecb65b738d47) |
 | autocfg 1.5.1 | Apache-2.0 OR MIT | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (27995d58ad5c1145c1a8) |
+| base64 0.22.1 | MIT OR Apache-2.0 | LICENSE-APACHE (769f80b5bcb42ed0af4e), LICENSE-MIT (0dd882e53de11566d50f) |
 | bitcode 0.6.9 | MIT OR Apache-2.0 | LICENSE-MIT (d3419a82898ce3b9b136) |
 | bitcode_derive 0.6.9 | MIT OR Apache-2.0 | Ver licença declarada |
 | bitflags 2.13.2 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (6485b8ed310d3f0340bf) |
@@ -39,6 +41,8 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | dpi 0.1.2 | Apache-2.0 AND MIT | LICENSE (6dc0e068dcf3a5bc8e05), LICENSE-LIBM-MIT (9eff396a99bafd208e71) |
 | ecolor 0.33.3 | MIT OR Apache-2.0 | Ver licença declarada |
 | eframe 0.33.3 | MIT OR Apache-2.0 | Ver licença declarada |
+| encoding_rs 0.8.35 | (Apache-2.0 OR MIT) AND BSD-3-Clause | LICENSE-APACHE (cfc7749b96f63bd31c3c), LICENSE-MIT (3fa4ca83dcc9237839b1), LICENSE-WHATWG (838118388fe5c2e7f1db) |
+| encoding_rs_io 0.1.8 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (0f96a83840e146e43c0e) |
 | egui 0.33.3 | MIT OR Apache-2.0 | Ver licença declarada |
 | egui-winit 0.33.3 | MIT OR Apache-2.0 | Ver licença declarada |
 | egui_glow 0.33.3 | MIT OR Apache-2.0 | Ver licença declarada |
@@ -48,10 +52,13 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | epaint_default_fonts 0.33.3 | (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 | Ver licença declarada |
 | equivalent 1.0.3 | Apache-2.0 OR MIT | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (7365cc8878a1d7ce155a) |
 | error-code 3.4.0 | BSL-1.0 | LICENSE (c9bff75738922193e67f) |
+| euclid 0.22.14 | MIT OR Apache-2.0 | COPYRIGHT (ec82b96487e9e778ee61), LICENSE-APACHE (769f80b5bcb42ed0af4e), LICENSE-MIT (62065228e42caebca7e7) |
 | fastrand 2.5.0 | Apache-2.0 OR MIT | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (23f18e03dc49df91622f) |
 | fax 0.2.7 | MIT | LICENSE (7101390b4c8edd752f4c) |
 | fdeflate 0.3.7 | MIT OR Apache-2.0 | LICENSE-APACHE (0d542e0c8804e39aa7f3), LICENSE-MIT (c77a4cf9da729987d0fe) |
 | flate2 1.1.11 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (025436edff4cfcdde17a) |
+| float-cmp 0.9.0 | MIT | LICENSE (40be1e77825d7e49485a) |
+| font-types 0.11.3 | MIT OR Apache-2.0 | LICENSE-APACHE (a14f7d685a79c0f4fb64), LICENSE-MIT (8a62fa27ffdccc3df19d) |
 | form_urlencoded 1.2.3 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (20c7855c364d57ea4c97) |
 | getrandom 0.4.3 | MIT OR Apache-2.0 | LICENSE-APACHE (aaff376532ea30a0cd53), LICENSE-MIT (523a42c25d245dde9c01) |
 | gl_generator 0.14.0 | Apache-2.0 | Ver licença declarada |
@@ -79,6 +86,8 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | itertools 0.15.0 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (7576269ea71f767b9929) |
 | itoa 1.0.19 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (23f18e03dc49df91622f) |
 | khronos_api 3.1.0 | Apache-2.0 | Ver licença declarada |
+| krilla 0.8.2 | MIT OR Apache-2.0 | LICENSE_APACHE (c71d239df91726fc519c), LICENSE_MIT (9d1eb142840c7acfd551), NOTICE.md (7aa87a70e18c9c160b5a) |
+| kurbo 0.13.1 | Apache-2.0 OR MIT | LICENSE-APACHE (c71d239df91726fc519c), LICENSE-MIT (23c23145f6eac25c28cd) |
 | libloading 0.8.9 | ISC | LICENSE (b29f8b01452350c20dd1) |
 | libm 0.2.16 | MIT | LICENSE.txt (3823dda7cf046602f4b4) |
 | litemap 0.8.3 | Unicode-3.0 | LICENSE (f367c1b8e1aa26243525) |
@@ -96,11 +105,13 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | owned_ttf_parser 0.25.1 | Apache-2.0 | LICENSE (a6cba85bc92e0cff7a45) |
 | parking_lot 0.12.5 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (c9a75f18b9ab2927829a) |
 | parking_lot_core 0.9.12 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (c9a75f18b9ab2927829a) |
+| pdf-writer 0.15.0 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (508a77d2e7b51d98adee) |
 | percent-encoding 2.3.2 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (b38f11f6096706e6de55) |
 | phf 0.12.1 | MIT | LICENSE (0ab4d106b6faac07fb6a) |
 | phf_shared 0.12.1 | MIT | LICENSE (0ab4d106b6faac07fb6a) |
 | pin-project-lite 0.2.18 | Apache-2.0 OR MIT | LICENSE-APACHE (0d542e0c8804e39aa7f3), LICENSE-MIT (23f18e03dc49df91622f) |
 | png 0.18.1 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (eaf40297c75da471f7cd) |
+| polycool 0.4.0 | MIT OR Apache-2.0 | LICENSE-APACHE (c71d239df91726fc519c), LICENSE-MIT (23c23145f6eac25c28cd) |
 | potential_utf 0.1.6 | Unicode-3.0 | LICENSE (f367c1b8e1aa26243525) |
 | proc-macro2 1.0.107 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (23f18e03dc49df91622f) |
 | profiling 1.0.18 | MIT OR Apache-2.0 | Ver licença declarada |
@@ -111,10 +122,12 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | rand 0.10.4 | MIT OR Apache-2.0 | COPYRIGHT (90eb64f0279b0d9432ac), LICENSE-APACHE (35242e7a83f69875e6ed), LICENSE-MIT (209fbbe0ad52d9235e37) |
 | rand_core 0.10.1 | MIT OR Apache-2.0 | COPYRIGHT (92b81db30f7ab6d693e0), LICENSE-APACHE (6df43f6f4b5d4587f3d8), LICENSE-MIT (8b6e9feec03e7c9a5fac) |
 | raw-window-handle 0.6.2 | MIT OR Apache-2.0 OR Zlib | LICENSE-APACHE.md (0d542e0c8804e39aa7f3), LICENSE-MIT.md (9c5a80639a57c1c94557), LICENSE-ZLIB.md (ae895c8576e682f310fb) |
+| read-fonts 0.39.2 | MIT OR Apache-2.0 | LICENSE-APACHE (a14f7d685a79c0f4fb64), LICENSE-MIT (8a62fa27ffdccc3df19d) |
 | regex 1.13.2 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (6485b8ed310d3f0340bf) |
 | regex-automata 0.4.19 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (6485b8ed310d3f0340bf) |
 | regex-syntax 0.8.12 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (6485b8ed310d3f0340bf) |
 | rfd 0.17.2 | MIT | LICENSE (65fc947f4bac882a2cd1) |
+| rustc-hash 2.1.3 | Apache-2.0 OR MIT | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (23f18e03dc49df91622f) |
 | rustversion 1.0.23 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (23f18e03dc49df91622f) |
 | ryu 1.0.23 | Apache-2.0 OR BSL-1.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-BOOST (c9bff75738922193e67f) |
 | scopeguard 1.2.0 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (fb77f0a9c53e473abe51) |
@@ -124,11 +137,14 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | serde_json 1.0.154 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (23f18e03dc49df91622f) |
 | simd-adler32 0.3.10 | MIT | LICENSE.md (42a35170233e83e18856) |
 | siphasher 1.0.4 | MIT OR Apache-2.0 | COPYING (c962ee4d1d05ddc138b2), LICENSE-APACHE (cfc7749b96f63bd31c3c), LICENSE-MIT (f9c4c77baa3828004ee5) |
+| skrifa 0.42.1 | MIT OR Apache-2.0 | LICENSE-APACHE (a14f7d685a79c0f4fb64), LICENSE-MIT (8a62fa27ffdccc3df19d) |
 | smallvec 1.16.6 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (0b28172679e0009b655d) |
 | smol_str 0.2.2 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (23f18e03dc49df91622f) |
 | stable_deref_trait 1.2.1 | MIT OR Apache-2.0 | LICENSE-APACHE (a60eea817514531668d7), LICENSE-MIT (5e05b024f653a5ce199e) |
 | static_assertions 1.1.0 | MIT OR Apache-2.0 | LICENSE-APACHE (cfc7749b96f63bd31c3c), LICENSE-MIT (ea084a2373ebc1f0902c) |
 | statrs 0.19.1 | MIT | LICENSE.md (e321cf5a3650292158cc) |
+| strict-num 0.1.1 | MIT | LICENSE (3085885678bb161f6c47) |
+| subsetter 0.2.6 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (508a77d2e7b51d98adee), NOTICE (756e3179c6911701fb3f) |
 | syn 2.0.119 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (23f18e03dc49df91622f) |
 | syn 3.0.10 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (23f18e03dc49df91622f) |
 | synstructure 0.14.0 | MIT | LICENSE (219920e865eee70b7dcf) |
@@ -136,6 +152,7 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | thiserror 2.0.21 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (23f18e03dc49df91622f) |
 | thiserror-impl 2.0.21 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (23f18e03dc49df91622f) |
 | tiff 0.11.3 | MIT | LICENSE (20c097d0de27e2adc179) |
+| tiny-skia-path 0.12.0 | BSD-3-Clause | LICENSE (6d41e05f1d54fe726997) |
 | tinystr 0.8.5 | Unicode-3.0 | LICENSE (f367c1b8e1aa26243525) |
 | tracing 0.1.44 | MIT | LICENSE (898b1ae9821e98daf896) |
 | tracing-core 0.1.36 | MIT | LICENSE (898b1ae9821e98daf896) |
@@ -150,14 +167,21 @@ As cópias adaptadas de IronCalc mantêm os arquivos de licença e atribuição 
 | web-time 1.1.0 | MIT OR Apache-2.0 | LICENSE-APACHE (54a744942eb3fa63a74d), LICENSE-MIT (f428305bbf2e70fbd807) |
 | webbrowser 1.2.8 | MIT OR Apache-2.0 | LICENSE-APACHE (b0f7d40eaa9577d99132), LICENSE-MIT (7f0f4f8802c102d35110) |
 | weezl 0.1.12 | MIT OR Apache-2.0 | LICENSE-APACHE (769f80b5bcb42ed0af4e), LICENSE-MIT (573f5227db835cd30bbd) |
+| windows 0.62.2 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
+| windows-collections 0.3.2 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
+| windows-future 0.3.2 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | windows-link 0.2.1 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
+| windows-numerics 0.3.1 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | windows-sys 0.52.0 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | windows-sys 0.61.2 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | windows-targets 0.52.6 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
+| windows-threading 0.2.1 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | windows_x86_64_msvc 0.52.6 | MIT OR Apache-2.0 | license-apache-2.0 (c16f8dcf1a368b83be78), license-mit (c2cfccb812fe482101a8) |
 | winit 0.30.13 | Apache-2.0 | LICENSE (6dc0e068dcf3a5bc8e05) |
+| write-fonts 0.48.1 | MIT OR Apache-2.0 | LICENSE-APACHE (a14f7d685a79c0f4fb64), LICENSE-MIT (8a62fa27ffdccc3df19d) |
 | writeable 0.6.4 | Unicode-3.0 | LICENSE (f367c1b8e1aa26243525) |
 | xml-rs 0.8.29 | MIT | LICENSE (0dc18d924dc0a5f41172) |
+| xmp-writer 0.3.3 | MIT OR Apache-2.0 | LICENSE-APACHE (62c7a1e35f56406896d7), LICENSE-MIT (508a77d2e7b51d98adee) |
 | yoke 0.8.4 | Unicode-3.0 | LICENSE (f367c1b8e1aa26243525) |
 | yoke-derive 0.8.4 | Unicode-3.0 | LICENSE (f367c1b8e1aa26243525) |
 | zerocopy 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | LICENSE-APACHE (9d185ac6703c4b045397), LICENSE-BSD (83c1763356e822adde0a), LICENSE-MIT (1a2f5c12ddc934d58956) |

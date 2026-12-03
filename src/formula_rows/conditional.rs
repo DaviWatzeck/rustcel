@@ -68,7 +68,8 @@ fn references(node: &Node, list: &mut Vec<Reference>) {
                 });
             }
         }
-        Node::OpConcatenateKind { left, right }
+        Node::OpRangeKind { left, right }
+        | Node::OpConcatenateKind { left, right }
         | Node::OpSumKind { left, right, .. }
         | Node::OpProductKind { left, right, .. }
         | Node::OpPowerKind { left, right }
@@ -76,9 +77,18 @@ fn references(node: &Node, list: &mut Vec<Reference>) {
             references(left, list);
             references(right, list);
         }
-        Node::FunctionKind { args, .. } => args.iter().for_each(|arg| references(arg, list)),
-        Node::UnaryKind { right, .. } | Node::ImplicitIntersection { child: right, .. } => {
+        Node::FunctionKind { args, .. } | Node::NamedFunctionKind { args, .. } => {
+            args.iter().for_each(|arg| references(arg, list));
+        }
+        Node::UnaryKind { right, .. }
+        | Node::ImplicitIntersection { child: right, .. }
+        | Node::SpillRangeOperator { child: right }
+        | Node::LambdaDefKind { body: right, .. } => {
             references(right, list);
+        }
+        Node::LambdaCallKind { lambda, args } => {
+            references(lambda, list);
+            args.iter().for_each(|arg| references(arg, list));
         }
         _ => {}
     }
@@ -152,6 +162,10 @@ fn anchor(areas: &[GridRange]) -> Result<(i32, i32)> {
 }
 
 fn record_cuts(deleted: &DeletedRows<'_>, top: i32, bottom: i32, offset: i32, cuts: &mut Vec<i32>) {
+    let limit = deleted.bottom + 1 - offset;
+    if top < limit && limit <= bottom {
+        cuts.push(limit);
+    }
     let start = deleted
         .blocks
         .partition_point(|&(_, end)| end < top + offset);
@@ -213,6 +227,10 @@ impl RuleGeometry<'_, '_> {
                 })
             });
             let mut rows = vec![area.top, area.bottom + 1];
+            if target_moves && area.top <= self.deleted.bottom && self.deleted.bottom < area.bottom
+            {
+                rows.push(self.deleted.bottom + 1);
+            }
             if changing {
                 if target_moves {
                     record_cuts(self.deleted, area.top, area.bottom, 0, &mut rows);
@@ -305,6 +323,190 @@ fn collect_area(areas: &mut Vec<GridRange>, added: GridRange) {
     } else {
         areas.push(added);
     }
+}
+
+pub(crate) fn rewrite_validation_formulas(
+    transform: &GridTransform<'_>,
+    owner: u32,
+    nodes: &[Node],
+    areas: &[GridRange],
+) -> Result<Vec<(Vec<Node>, Vec<GridRange>)>> {
+    let mut refs = Vec::new();
+    for node in nodes {
+        references(node, &mut refs);
+    }
+    let mut variants: Vec<(Vec<Node>, Vec<GridRange>)> = Vec::new();
+    let mut indices = HashMap::new();
+    let mut save = |before, after: GridRange, end| -> Result<()> {
+        let mut shifted = nodes.to_vec();
+        for node in &mut shifted {
+            rewrite(node, before, (after.top, after.left), transform)?;
+        }
+        if let Some((origin, target)) = end {
+            let mut last = nodes.to_vec();
+            for node in &mut last {
+                rewrite(node, origin, target, transform)?;
+            }
+            if last != shifted {
+                return Err(
+                    "A operação mudaria a fórmula de validação dentro do mesmo intervalo.".into(),
+                );
+            }
+        }
+        let key = shifted.iter().map(to_rc_format).collect::<Vec<_>>();
+        let index = *indices.entry(key).or_insert_with(|| {
+            variants.push((shifted, Vec::new()));
+            variants.len() - 1
+        });
+        collect_area(&mut variants[index].1, after);
+        Ok(())
+    };
+    let deletion = match transform {
+        GridTransform::Delete(rows) => Some((*rows, None)),
+        GridTransform::TableRows {
+            rows,
+            left,
+            right,
+            protect: false,
+        } => Some((*rows, Some((*left, *right)))),
+        _ => None,
+    };
+    if let Some((deleted, band)) = deletion {
+        let geometry = RuleGeometry {
+            transform,
+            deleted,
+            band,
+            owner,
+            refs,
+        };
+        for &area in areas {
+            geometry.add_pieces(area, |origin, last_origin, last_target, target| {
+                save(
+                    (origin, target.left),
+                    target,
+                    (origin != last_origin)
+                        .then_some(((last_origin, target.left), (last_target, target.left))),
+                )
+            })?;
+        }
+    } else {
+        let mut row_cuts = Vec::new();
+        let mut column_cuts = Vec::new();
+        let (row_changes, column_changes, band) = match transform {
+            GridTransform::Insert { first, .. } => (vec![*first], vec![], None),
+            GridTransform::InsertAt { positions, .. } => (positions.to_vec(), vec![], None),
+            GridTransform::ReplaceSummaryRows {
+                deleted,
+                positions,
+                summaries,
+            } => (
+                positions
+                    .iter()
+                    .map(|&row| deleted.before_compaction(row))
+                    .chain(
+                        deleted
+                            .blocks
+                            .iter()
+                            .flat_map(|&(first, last)| [first, last + 1]),
+                    )
+                    .collect(),
+                summaries
+                    .keys()
+                    .flat_map(|&(_, column)| [column, column + 1])
+                    .collect(),
+                None,
+            ),
+            GridTransform::Columns {
+                first,
+                last,
+                insert,
+                ..
+            } => (
+                vec![],
+                if *insert {
+                    vec![*first]
+                } else {
+                    vec![*first, last + 1]
+                },
+                None,
+            ),
+            GridTransform::TableInsert {
+                first, left, right, ..
+            } => (vec![*first], vec![], Some((*left, right + 1))),
+            GridTransform::TableRows {
+                rows, left, right, ..
+            } => (
+                rows.blocks
+                    .iter()
+                    .flat_map(|&(start, end)| [start, end + 1])
+                    .collect(),
+                vec![],
+                Some((*left, right + 1)),
+            ),
+            GridTransform::Delete(_) => unreachable!(),
+        };
+        if owner == transform.sheet() {
+            row_cuts.extend(&row_changes);
+            column_cuts.extend(&column_changes);
+            if let Some((left, right)) = band {
+                column_cuts.extend([left, right]);
+            }
+        }
+        for reference in refs
+            .iter()
+            .filter(|reference| reference.sheet == transform.sheet())
+        {
+            if let Some(offset) = reference.row_offset {
+                row_cuts.extend(row_changes.iter().map(|&row| row - offset));
+            }
+            if !reference.absolute_column {
+                column_cuts.extend(
+                    column_changes
+                        .iter()
+                        .map(|&column| column - reference.column),
+                );
+                if let Some((left, right)) = band {
+                    column_cuts.extend([left - reference.column, right - reference.column]);
+                }
+            }
+        }
+        for &area in areas {
+            let rows = cuts(area.top, area.bottom, &row_cuts);
+            let columns = cuts(area.left, area.right, &column_cuts);
+            for row in rows.windows(2) {
+                for column in columns.windows(2) {
+                    let before = GridRange {
+                        top: row[0],
+                        bottom: row[1] - 1,
+                        left: column[0],
+                        right: column[1] - 1,
+                    };
+                    let after = if owner == transform.sheet() {
+                        transform.map_validation_area(before)
+                    } else {
+                        vec![before]
+                    };
+                    for after in after {
+                        save((before.top, before.left), after, None)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(variants)
+}
+
+fn cuts(first: i32, last: i32, changes: &[i32]) -> Vec<i32> {
+    let mut cuts = vec![first, last + 1];
+    cuts.extend(
+        changes
+            .iter()
+            .copied()
+            .filter(|&index| first < index && index <= last),
+    );
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
 }
 
 pub(super) fn prepare(book: &Book, transform: &GridTransform<'_>) -> Result<Vec<ConditionalEdit>> {

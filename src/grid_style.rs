@@ -1,3 +1,4 @@
+use crate::book::{Book, Dimension, Result, TextOrientation};
 use eframe::egui::{self, Color32, FontFamily, FontId, Rect, Stroke, Vec2};
 use egui::epaint::{AlphaFromCoverage, text::Fonts};
 use ironcalc::base::cf_types::ExtendedStyle;
@@ -5,22 +6,25 @@ use ironcalc::base::types::{
     Alignment, Border, BorderItem, BorderStyle, Cell, Color, Fill, Font, FormulaValue,
     HorizontalAlignment, SpillValue, Style, Theme, VerticalAlignment, Workbook, Worksheet,
 };
-use rustcel::book::{Book, Dimension, Result};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 mod conditional;
 mod merged;
-pub(crate) use conditional::draw_icon;
-pub(crate) use merged::VisibleMerges;
+mod row_fit;
+pub use conditional::draw_icon;
+pub use merged::VisibleMerges;
+pub use row_fit::autofit_rows;
 
 const BOLD_FAMILY: &str = "spreadsheet-bold";
 const FALLBACK_SANS: &str = "spreadsheet-sans";
 const CELL_TEXT_INSET: f32 = 5.;
-pub(crate) const FILTER_ARROW_SPACE: f32 = 19.;
-pub(crate) const WORKSHEET_FONTS: [&str; 3] = ["Segoe UI", "Calibri", "Consolas"];
+pub const FILTER_ARROW_SPACE: f32 = 19.;
+pub const DEFAULT_ROW_PIXELS: f32 = 22.;
+pub const WORKSHEET_FONTS: [&str; 3] = ["Segoe UI", "Calibri", "Consolas"];
 
 fn worksheet_font_family(name: &str, bold: bool) -> FontFamily {
     if bold {
@@ -30,7 +34,11 @@ fn worksheet_font_family(name: &str, bold: bool) -> FontFamily {
     }
 }
 
-pub(crate) fn configure_fonts(ctx: &egui::Context) {
+pub fn configure_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
+}
+
+pub(crate) fn font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     #[cfg(windows)]
     let font_folder = std::env::var_os("SystemRoot")
@@ -88,14 +96,14 @@ pub(crate) fn configure_fonts(ctx: &egui::Context) {
     fonts
         .families
         .insert(FontFamily::Name(BOLD_FAMILY.into()), default_bold);
-    ctx.set_fonts(fonts);
+    fonts
 }
 
-pub(crate) fn bold_font(size: f32) -> FontId {
+pub fn bold_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(BOLD_FAMILY.into()))
 }
 
-pub(crate) fn resolve_color(color: &Color, theme: &Theme, fallback: Color32) -> Color32 {
+pub fn resolve_color(color: &Color, theme: &Theme, fallback: Color32) -> Color32 {
     if color.is_none() {
         fallback
     } else {
@@ -104,7 +112,15 @@ pub(crate) fn resolve_color(color: &Color, theme: &Theme, fallback: Color32) -> 
 }
 
 #[derive(Clone)]
-pub(crate) struct CellAppearance {
+struct DiagonalStroke {
+    stroke: Stroke,
+    dotted: bool,
+    up: bool,
+    down: bool,
+}
+
+#[derive(Clone)]
+pub struct CellAppearance {
     fill: Color32,
     has_fill: bool,
     color: Color32,
@@ -114,10 +130,33 @@ pub(crate) struct CellAppearance {
     strike: bool,
     alignment: Alignment,
     borders: [Stroke; 4],
+    diagonal: Option<DiagonalStroke>,
 }
 
 impl CellAppearance {
-    pub(crate) fn from_index(workbook: &Workbook, index: i32, ink: Color32) -> Self {
+    pub(crate) fn allows_text_overflow(&self) -> bool {
+        self.alignment.text_rotation == 0
+            && !self.alignment.wrap_text
+            && matches!(
+                self.alignment.horizontal,
+                HorizontalAlignment::General | HorizontalAlignment::Left
+            )
+    }
+
+    pub fn for_monochrome_print(mut self) -> Self {
+        self.fill = Color32::WHITE;
+        self.has_fill = true;
+        self.color = Color32::BLACK;
+        for stroke in self.borders.iter_mut().filter(|stroke| stroke.width > 0.) {
+            stroke.color = Color32::BLACK;
+        }
+        if let Some(diagonal) = &mut self.diagonal {
+            diagonal.stroke.color = Color32::BLACK;
+        }
+        self
+    }
+
+    pub fn from_index(workbook: &Workbook, index: i32, ink: Color32) -> Self {
         let xf = workbook.styles.cell_xfs.get(index as usize);
         let font = xf.and_then(|xf| workbook.styles.fonts.get(xf.font_id as usize));
         let default_font = Font::default();
@@ -128,7 +167,7 @@ impl CellAppearance {
         Self::from_parts(&workbook.theme, font, fill, border, alignment, ink)
     }
 
-    pub(crate) fn from_style(style: &Style, theme: &Theme, ink: Color32) -> Self {
+    pub fn from_style(style: &Style, theme: &Theme, ink: Color32) -> Self {
         Self::from_parts(
             theme,
             &style.font,
@@ -191,19 +230,27 @@ impl CellAppearance {
                     border_stroke(&border.bottom),
                 ]
             }),
+            diagonal: border.and_then(|border| {
+                border.diagonal.as_ref().map(|part| DiagonalStroke {
+                    stroke: border_stroke(&border.diagonal),
+                    dotted: part.style == BorderStyle::Dotted,
+                    up: border.diagonal_up,
+                    down: border.diagonal_down,
+                })
+            }),
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CellKind {
+pub enum CellKind {
     Text,
     Number,
     Center,
 }
 
 impl CellKind {
-    pub(crate) fn of(cell: Option<&Cell>) -> Self {
+    pub fn of(cell: Option<&Cell>) -> Self {
         match cell {
             Some(
                 Cell::NumberCell { .. }
@@ -241,7 +288,7 @@ impl CellKind {
     }
 }
 
-pub(crate) fn formatted_cell_text(
+pub fn formatted_cell_text(
     book: &Book,
     sheet: u32,
     row: i32,
@@ -267,7 +314,11 @@ pub(crate) fn formatted_cell_text(
     .unwrap_or_default()
 }
 
-pub(crate) fn fit_column(
+pub fn formula_column_scale(show_formulas: bool) -> f32 {
+    if show_formulas { 2. } else { 1. }
+}
+
+pub fn fit_column(
     book: &Book,
     sheet: u32,
     column: i32,
@@ -276,6 +327,8 @@ pub(crate) fn fit_column(
 ) -> Result<Option<f32>> {
     let worksheet = book.workbook.worksheet(sheet)?;
     let dimension = Dimension::Column(column);
+    let show_formulas = book.sheet_shows_formulas(sheet);
+    let column_scale = formula_column_scale(show_formulas);
     let maximum = dimension.clamp_pixels(f32::INFINITY);
     let alpha = AlphaFromCoverage::default();
     let mut fonts = Fonts::new(2048, alpha, definitions);
@@ -320,15 +373,20 @@ pub(crate) fn fit_column(
                     .flatten()
             })
             .flatten();
-        let value = formatted_cell_text(
-            book,
-            sheet,
-            row,
-            column,
-            &cell,
-            CellKind::of(Some(&cell)),
-            conditional.as_ref(),
-        );
+        let value = (show_formulas && cell.has_formula())
+            .then(|| book.shown_formula(sheet, row, column))
+            .flatten()
+            .unwrap_or_else(|| {
+                formatted_cell_text(
+                    book,
+                    sheet,
+                    row,
+                    column,
+                    &cell,
+                    CellKind::of(Some(&cell)),
+                    conditional.as_ref(),
+                )
+            });
         if value.is_empty() {
             continue;
         }
@@ -340,29 +398,32 @@ pub(crate) fn fit_column(
                 CellAppearance::from_index(&book.workbook, cell.get_style(), Color32::BLACK)
             })
         });
-        let job = egui::text::LayoutJob::single_section(
+        let orientation = TextOrientation::from_xlsx(style.alignment.text_rotation);
+        let job = oriented_text_job(
             value,
+            orientation,
             egui::TextFormat {
                 font_id: style.font.clone(),
                 italics: style.italic,
                 ..Default::default()
             },
         );
-        let text_width = fonts.with_pixels_per_point(1.).layout_job(job).size().x;
+        let galley = fonts.with_pixels_per_point(1.).layout_job(job);
+        let text_width = orientation_bounds(galley.rect, text_angle(orientation)).width();
         let arrow = if filter_headers.contains(&row) {
             FILTER_ARROW_SPACE
         } else {
             0.
         };
         width = width.max(text_width + 2. * CELL_TEXT_INSET + arrow + 1.);
-        if width >= maximum {
+        if width >= maximum * column_scale {
             return Ok(Some(maximum));
         }
     }
-    Ok((width > 0.).then(|| dimension.clamp_pixels(width.ceil())))
+    Ok((width > 0.).then(|| dimension.clamp_pixels((width / column_scale).ceil())))
 }
 
-pub(crate) struct GridCell<'a> {
+pub struct GridCell<'a> {
     pub zoom: f32,
     pub value: String,
     pub kind: CellKind,
@@ -377,11 +438,24 @@ pub(crate) struct GridCell<'a> {
 }
 
 impl GridCell<'_> {
-    pub(crate) fn paint(self, ui: &egui::Ui, rect: Rect, grid_color: Color32, accent: Color32) {
+    pub fn paint(self, ui: &egui::Ui, rect: Rect, grid_color: Color32, accent: Color32) {
         if !ui.is_rect_visible(rect) {
             return;
         }
         let painter = ui.painter_at(rect);
+        let (leading_space, show_value) = self.paint_decoration(&painter, rect, grid_color, accent);
+        if show_value && !self.value.is_empty() {
+            painter.add(self.text_shape(rect, &painter, leading_space));
+        }
+    }
+
+    pub(crate) fn paint_decoration(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        grid_color: Color32,
+        accent: Color32,
+    ) -> (f32, bool) {
         let fill = if self.style.has_fill {
             self.style.fill
         } else {
@@ -389,7 +463,7 @@ impl GridCell<'_> {
         };
         painter.rect_filled(rect, 0., fill);
         let (leading_space, show_value) = self.conditional.map_or((0., true), |(style, theme)| {
-            conditional::draw(style, theme, &painter, rect)
+            conditional::draw(style, theme, painter, rect)
         });
         if self.in_selection && !self.active {
             painter.rect_filled(
@@ -414,6 +488,25 @@ impl GridCell<'_> {
                     [edge[0] - offset, edge[1] - offset],
                     Stroke::new(1_f32, grid_color),
                 );
+            }
+        }
+        if let Some(diagonal) = &self.style.diagonal {
+            for (enabled, edge) in [
+                (diagonal.up, [rect.left_bottom(), rect.right_top()]),
+                (diagonal.down, [rect.left_top(), rect.right_bottom()]),
+            ] {
+                if enabled {
+                    if diagonal.dotted {
+                        painter.extend(egui::Shape::dotted_line(
+                            &edge,
+                            diagonal.stroke.color,
+                            2.5,
+                            0.5,
+                        ));
+                    } else {
+                        painter.line_segment(edge, diagonal.stroke);
+                    }
+                }
             }
         }
         if self.in_selection && !self.selection_edges.iter().all(|&selected| selected) {
@@ -457,12 +550,15 @@ impl GridCell<'_> {
                 );
             }
         }
-        if show_value && !self.value.is_empty() {
-            self.draw_text(rect, &painter, leading_space);
-        }
+        (leading_space, show_value)
     }
 
-    fn draw_text(self, rect: Rect, painter: &egui::Painter, leading_space: f32) {
+    pub(crate) fn text_shape(
+        self,
+        rect: Rect,
+        painter: &egui::Painter,
+        leading_space: f32,
+    ) -> egui::epaint::TextShape {
         let style = self.style;
         let mut area = rect.shrink2(Vec2::new(CELL_TEXT_INSET, 2.) * self.zoom);
         area.min.x = (area.min.x + leading_space).min(area.max.x);
@@ -487,6 +583,45 @@ impl GridCell<'_> {
             },
             ..Default::default()
         };
+        let orientation = TextOrientation::from_xlsx(style.alignment.text_rotation);
+        if orientation != TextOrientation::Degrees(0) {
+            let angle = text_angle(orientation);
+            let mut job = oriented_text_job(self.value, orientation, format);
+            if angle != 0. && style.alignment.wrap_text {
+                let (sin, cos) = angle.sin_cos();
+                job.wrap.max_width = (area.width() / cos.abs().max(0.0001))
+                    .min(area.height() / sin.abs().max(0.0001));
+                job.wrap.break_anywhere = true;
+            }
+            let galley = painter.layout_job(job);
+            let bounds = orientation_bounds(galley.rect, angle);
+            let left = match style.alignment.horizontal {
+                HorizontalAlignment::Right => area.right() - bounds.width(),
+                HorizontalAlignment::Center | HorizontalAlignment::CenterContinuous => {
+                    area.center().x - bounds.width() / 2.
+                }
+                HorizontalAlignment::General
+                    if orientation == TextOrientation::Stacked || self.kind == CellKind::Center =>
+                {
+                    area.center().x - bounds.width() / 2.
+                }
+                HorizontalAlignment::General if self.kind == CellKind::Number => {
+                    area.right() - bounds.width()
+                }
+                _ => area.left(),
+            };
+            let top = match style.alignment.vertical {
+                VerticalAlignment::Top => area.top(),
+                VerticalAlignment::Center => area.center().y - bounds.height() / 2.,
+                _ => area.bottom() - bounds.height(),
+            };
+            return egui::epaint::TextShape::new(
+                egui::pos2(left - bounds.min.x, top - bounds.min.y),
+                galley,
+                color,
+            )
+            .with_angle(angle);
+        }
         let mut job = egui::text::LayoutJob::single_section(self.value, format.clone());
         let rows = (area.height() / font.size).floor().max(1.) as usize;
         if self.kind == CellKind::Number && !style.alignment.wrap_text {
@@ -528,22 +663,62 @@ impl GridCell<'_> {
             _ => area.bottom() - galley.size().y,
         };
         let last_fitting_y = (rect.bottom() - galley.size().y).max(rect.top());
-        painter.galley(
+        egui::epaint::TextShape::new(
             egui::pos2(x.max(area.left()), y.max(area.top()).min(last_fitting_y)),
             galley,
             color,
-        );
+        )
     }
 }
 
+fn text_angle(orientation: TextOrientation) -> f32 {
+    match orientation {
+        TextOrientation::Degrees(degrees) => -f32::from(degrees).to_radians(),
+        TextOrientation::Stacked => 0.,
+    }
+}
+
+fn orientation_bounds(rect: Rect, angle: f32) -> Rect {
+    if angle == 0. {
+        rect
+    } else {
+        rect.rotate_bb(egui::emath::Rot2::from_angle(angle))
+    }
+}
+
+fn oriented_text_job(
+    text: String,
+    orientation: TextOrientation,
+    format: egui::TextFormat,
+) -> egui::text::LayoutJob {
+    if orientation != TextOrientation::Stacked {
+        return egui::text::LayoutJob::single_section(text, format);
+    }
+    let mut stacked = String::with_capacity(text.len());
+    for (line, text) in text.split('\n').enumerate() {
+        if line > 0 {
+            stacked.push('\n');
+        }
+        for (index, grapheme) in text.trim_end_matches('\r').graphemes(true).enumerate() {
+            if index > 0 {
+                stacked.push('\n');
+            }
+            stacked.push_str(grapheme);
+        }
+    }
+    let mut job = egui::text::LayoutJob::single_section(stacked, format);
+    job.halign = egui::Align::Center;
+    job
+}
+
 #[derive(Default)]
-pub(crate) struct RowHeights {
+pub struct RowHeights {
     /// Visible index, height, and cumulative change from the default through that row.
     rows: Vec<(usize, f32, f32)>,
 }
 
 impl RowHeights {
-    pub(crate) fn new(sheet: &Worksheet, hidden_rows: &[i32], default: f32) -> Self {
+    pub fn new(sheet: &Worksheet, hidden_rows: &[i32], default: f32) -> Self {
         let mut rows: Vec<_> = sheet
             .rows
             .iter()
@@ -571,20 +746,20 @@ impl RowHeights {
         Self { rows }
     }
 
-    pub(crate) fn top(&self, index: usize, default: f32) -> f32 {
+    pub fn top(&self, index: usize, default: f32) -> f32 {
         let before = self.rows.partition_point(|entry| entry.0 < index);
         let delta = before.checked_sub(1).map_or(0., |i| self.rows[i].2);
         index as f32 * default + delta
     }
 
-    pub(crate) fn height(&self, index: usize, default: f32) -> f32 {
+    pub fn height(&self, index: usize, default: f32) -> f32 {
         self.rows
             .binary_search_by_key(&index, |entry| entry.0)
             .ok()
             .map_or(default, |i| self.rows[i].1)
     }
 
-    pub(crate) fn index_at(&self, offset: f32, total: usize, default: f32) -> usize {
+    pub fn index_at(&self, offset: f32, total: usize, default: f32) -> usize {
         let (mut low, mut high) = (0, total);
         while low < high {
             let mid = low + (high - low) / 2;
@@ -596,4 +771,21 @@ impl RowHeights {
         }
         low
     }
+}
+
+#[test]
+fn stacked_orientation_keeps_graphemes_and_explicit_blank_lines() {
+    let job = oriented_text_job(
+        "Ae\u{301}👩‍💻\r\n\nB".to_owned(),
+        TextOrientation::Stacked,
+        egui::TextFormat::default(),
+    );
+    assert_eq!(job.text, "A\ne\u{301}\n👩‍💻\n\nB");
+    assert_eq!(job.halign, egui::Align::Center);
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(40., 13.));
+    let angle = text_angle(TextOrientation::Degrees(90));
+    let rotated = orientation_bounds(rect, angle);
+    assert!((rotated.width() - 13.).abs() < 0.01);
+    assert!((rotated.height() - 40.).abs() < 0.01);
+    assert!((rotated.min.y + 40.).abs() < 0.01);
 }

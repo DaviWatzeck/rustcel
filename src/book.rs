@@ -1,3 +1,7 @@
+pub use crate::xlsx_filter::{
+    HeaderFooterSections, HeaderFooterSettings, PageMargins, PageOrientation, PagePaper,
+    PageSettings, PrintCellErrors, PrintPageOrder, PrintScale, PrintScaleMode, PrintedPageText,
+};
 use crate::{
     filter::{
         ColorFilterKind, Criterion, DateGroup, DynamicBounds, DynamicFilter, FilterCondition,
@@ -8,8 +12,9 @@ use crate::{
         DeletedRows, FormulaEdits, GridTransform, LAST_COLUMN, LAST_ROW, rewrite_table_templates,
     },
     xlsx_filter::{
-        self, DataValidations, PackageMetadata, PrintRanges, SavedFilter, SavedPrintLayout,
-        SavedSort, SavedTable, is_print_name,
+        self, DataValidations, IgnoredErrors, PackageMetadata, PageBreakAxisEdit, PrintElements,
+        PrintRanges, SavedFilter, SavedPrintLayout, SavedSort, SavedTable, ScenarioSet,
+        SheetViewOptions, WatchCells, is_print_name,
     },
 };
 use chrono::{Local, NaiveDate};
@@ -18,7 +23,7 @@ use ironcalc::{
         Model,
         cell::CellValue,
         cf_types::CellIcon,
-        expressions::utils::number_to_column,
+        expressions::{parser::new_parser_english, utils::number_to_column},
         number_format::get_num_fmt,
         sheet_data::DetachedRows,
         types::{Cell, Color, Dxf, DxfFont, Fill, Link, MergedCell, Row, SheetData, Style, Theme},
@@ -36,43 +41,98 @@ use std::{
     time::SystemTime,
 };
 
+mod advanced_filter;
 mod autosum;
+mod calculation;
 mod clipboard;
 mod conditional;
 mod dimensions;
+mod duplicates;
+pub(crate) mod export_file;
 mod format;
+mod formula_audit;
+mod formula_errors;
 mod names;
+mod navigation;
+mod outline;
+mod page_breaks;
+mod print_preview;
 mod search;
 mod sheet_columns;
 mod sheet_rows;
 mod sort;
+mod subtotals;
 mod table;
 mod tabs;
+mod text_export;
+mod text_import;
 mod totals;
 mod validation;
+mod watches;
+pub use crate::xlsx_filter::PageBreak;
 pub use crate::xlsx_filter::SheetPosition;
-pub use clipboard::{BlockEdit, ClipboardBlock, FillDirection, GridRange};
+pub use crate::xlsx_filter::{Scenario, ScenarioInput, ScenarioValue};
+pub use advanced_filter::{AdvancedFilterOptions, AdvancedFilterPlan};
+pub use calculation::{CalculationMode, CalculationOptions};
+pub use clipboard::{
+    BlockEdit, ClipboardBlock, FillDirection, GridRange, PasteContent, PasteOperation, PasteOptions,
+};
+pub use clipboard::{
+    ConsolidationFunction, ConsolidationOptions, ConsolidationPlan, ConsolidationSource,
+};
+pub use clipboard::{DataTableOptions, DataTablePlan, DataTableView};
+pub use clipboard::{DateUnit, SeriesKind, SeriesLayout, SeriesOptions};
+pub use clipboard::{GoalEstimate, GoalSeekPlan, GoalSeekRequest};
 pub use clipboard::{MergeAction, MergeEdit, MergeOutcome};
-pub use clipboard::{TextColumnsPlan, TextSplit};
-pub use conditional::{ConditionalEdit, ValueRule};
+pub use clipboard::{ScenarioEdit, parse_scenario_cells, parse_scenario_results};
+pub use clipboard::{SplitColumnFormat, SplitDateOrder, TextColumnsPlan, TextSplit};
+pub use conditional::{ConditionalEdit, HighlightCondition, HighlightRule, ValueRule};
 pub use dimensions::{Dimension, DimensionEdit};
-pub use format::{CellBorders, DecimalPlaces, FormatPatch, NumberFormat, NumberPreset, StyleEdit};
+pub use duplicates::DuplicateRemoval;
+pub use format::{
+    CellBorders, DecimalPlaces, FormatPatch, NumberFormat, NumberPreset, StyleEdit, TextOrientation,
+};
+pub use formula_audit::{AuditArea, AuditDirection, AuditEdge, AuditStep, FormulaAudit};
+pub use formula_errors::{FormulaErrorEdit, evaluated_formula_error};
 pub use names::{
     DefinedNameEdit, NameChange, NameEdges, NamesFromSelection, absolute_name_reference,
     is_name_identifier, is_user_defined_name,
 };
+pub use navigation::{
+    CellAreas, CellKinds, CellScope, DifferenceAxis, SpecialCriteria, SpecialSelection,
+};
+pub use outline::{OutlineAction, OutlineAxis, OutlineEdit};
+pub use page_breaks::{PageBreakAction, PageBreakDirection, PageBreakEdit};
+pub use print_preview::{
+    DocumentPage, GridPageEdge, GridPrintPage, PreviewPage, PrintDocument, PrintPreview,
+    PrintScope, PrintedLine,
+};
 pub use search::{SearchAddress, SearchEdit, SearchIn, SearchOrder, SearchQuery, SearchScope};
 pub use sheet_columns::{ColumnEdit, column_edit};
 pub use sheet_rows::{insertion, selected_row_deletion};
-pub use sort::{SortDirection, SortEdit, SortKey, SortTarget, sort_rows};
+pub use sort::{
+    SortAppearance, SortDirection, SortEdit, SortKey, SortLevel, SortOrder, SortOrientation,
+    SortTarget, sort_rows,
+};
+pub use subtotals::{SubtotalEdit, SubtotalFunction, SubtotalOptions};
 pub use table::{CreateTableEdit, TableOutline};
 pub use tabs::{TabAction, TabEdit};
+pub use text_export::{
+    TextExportArea, TextExportOptions, TextExportReport, TextExportValues, export_text,
+};
+pub use text_import::{
+    DelimitedSource, Delimiter, ImportedTextEdit, TextColumn, TextEncoding, TextImportOptions,
+    TextLocale, TextPreview,
+};
 pub(crate) use totals::TotalSetting;
 pub use totals::{TotalFunction, TotalsEdit, TotalsInfo};
 pub use validation::{
-    DropdownList, ListAlert, ListChoices, ListOrigin, ListSettings, ListValidationEdit,
-    ValidationConfirmation, ValueEntry,
+    CriteriaSettings, CustomValidationSettings, DropdownList, ListAlert, ListChoices, ListOrigin,
+    ListSettings, ListValidationEdit, ValidationConfirmation, ValidationKind, ValidationMessages,
+    ValidationOperator, ValidationSettings, ValueEntry,
 };
+pub(crate) use validation::{ValidationCriteria, ValidationLimit};
+pub use watches::WatchEdit;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const MIN_ZOOM: u16 = 10;
@@ -99,29 +159,52 @@ impl Default for TabStripView {
 pub struct Book {
     model: Model<'static>,
     formula_values_current: bool,
+    calculate_on_save: bool,
     saved_filters: HashMap<u32, SavedFilter>,
     saved_sorts: HashMap<u32, SavedSort>,
     print_layouts: HashMap<u32, SavedPrintLayout>,
     data_validations: HashMap<u32, DataValidations>,
+    scenarios: HashMap<u32, ScenarioSet>,
+    watched_cells: HashMap<u32, WatchCells>,
+    ignored_errors: HashMap<u32, IgnoredErrors>,
     table_parts: HashMap<String, SavedTable>,
     zoom_scales: HashMap<u32, u16>,
     sheet_positions: HashMap<u32, SheetPosition>,
-    hidden_headings: HashSet<u32>,
+    view_options: HashMap<u32, SheetViewOptions>,
     package_metadata: PackageMetadata,
     active_tab: u32,
     tab_strip_view: TabStripView,
 }
 
-pub struct PrintAreaEdit {
+pub struct PrintRangesEdit {
     sheet: u32,
     other: PrintRanges,
 }
 
-impl PrintAreaEdit {
+pub type PrintAreaEdit = PrintRangesEdit;
+
+impl PrintRangesEdit {
     pub fn swap(&mut self, book: &mut Book) -> Result<()> {
         book.workbook.worksheet(self.sheet)?;
         let layout = book.print_layouts.entry(self.sheet).or_default();
         std::mem::swap(&mut layout.ranges, &mut self.other);
+        if layout.is_empty() {
+            book.print_layouts.remove(&self.sheet);
+        }
+        Ok(())
+    }
+}
+
+pub struct PageSettingsEdit {
+    sheet: u32,
+    other: PrintElements,
+}
+
+impl PageSettingsEdit {
+    pub fn swap(&mut self, book: &mut Book) -> Result<()> {
+        book.workbook.worksheet(self.sheet)?;
+        let layout = book.print_layouts.entry(self.sheet).or_default();
+        std::mem::swap(&mut layout.elements, &mut self.other);
         if layout.is_empty() {
             book.print_layouts.remove(&self.sheet);
         }
@@ -254,6 +337,7 @@ enum CompiledCriterion {
     Values {
         allowed: HashSet<String>,
         dates: HashSet<DateGroup>,
+        common_strings: Vec<Option<bool>>,
         matched_strings: HashMap<i32, bool>,
     },
     Comparison(FilterCondition),
@@ -287,16 +371,21 @@ impl DerefMut for Book {
 #[derive(Default)]
 struct CellRangeEdit {
     print: Option<PrintRanges>,
+    breaks: Option<PageBreakAxisEdit>,
     validations: Vec<(u32, DataValidations)>,
     links: Option<HashMap<(i32, i32), Link>>,
     merges: Option<Vec<MergedCell>>,
+    outline: Option<ironcalc::base::outline::WorksheetOutline>,
+    scenarios: Option<ScenarioSet>,
+    watches: Option<WatchCells>,
+    ignored_errors: Option<IgnoredErrors>,
 }
 
 impl Book {
     pub fn evaluate(&mut self) {
         self.sync_worksheet_filters();
         self.model.evaluate();
-        self.formula_values_current = true;
+        self.formula_values_current = !self.model.calculation_pending();
     }
 
     pub fn sheet_zoom(&self, sheet: u32) -> u16 {
@@ -311,18 +400,74 @@ impl Book {
     }
 
     pub fn sheet_headings(&self, sheet: u32) -> bool {
-        !self.hidden_headings.contains(&sheet)
+        !self
+            .view_options
+            .get(&sheet)
+            .is_some_and(|view| view.hide_headings)
     }
 
     pub fn set_sheet_headings(&mut self, sheet: u32, visible: bool) -> Result<bool> {
+        self.modify_view_options(sheet, |view| {
+            !std::mem::replace(&mut view.hide_headings, !visible)
+        })
+    }
+
+    pub fn sheet_shows_formulas(&self, sheet: u32) -> bool {
+        self.view_options
+            .get(&sheet)
+            .is_some_and(|view| view.show_formulas)
+    }
+
+    pub fn set_sheet_show_formulas(&mut self, sheet: u32, show: bool) -> Result<bool> {
+        self.modify_view_options(sheet, |view| {
+            std::mem::replace(&mut view.show_formulas, show)
+        })
+    }
+
+    pub fn sheet_in_page_break_preview(&self, sheet: u32) -> bool {
+        self.view_options
+            .get(&sheet)
+            .is_some_and(|view| view.page_break_preview)
+    }
+
+    pub fn set_sheet_page_break_preview(&mut self, sheet: u32, enabled: bool) -> Result<bool> {
+        self.modify_view_options(sheet, |view| {
+            std::mem::replace(&mut view.page_break_preview, enabled)
+        })
+    }
+
+    fn modify_view_options(
+        &mut self,
+        sheet: u32,
+        apply: impl FnOnce(&mut SheetViewOptions) -> bool,
+    ) -> Result<bool> {
         self.workbook.worksheet(sheet)?;
-        let previous = self.sheet_headings(sheet);
-        if visible {
-            self.hidden_headings.remove(&sheet);
+        let mut options = self.view_options.get(&sheet).copied().unwrap_or_default();
+        let previous = apply(&mut options);
+        if options == SheetViewOptions::default() {
+            self.view_options.remove(&sheet);
         } else {
-            self.hidden_headings.insert(sheet);
+            self.view_options.insert(sheet, options);
         }
         Ok(previous)
+    }
+
+    /// The text for a formula shown in the worksheet grid. Constants and spill followers
+    /// still use their ordinary formatted values.
+    pub fn shown_formula(&self, sheet: u32, row: i32, column: i32) -> Option<String> {
+        if !self.sheet_shows_formulas(sheet) {
+            return None;
+        }
+        let cell = self.workbook.worksheet(sheet).ok()?.cell(row, column)?;
+        if !cell.has_formula() {
+            return None;
+        }
+        if matches!(&*cell, Cell::ArrayFormula { .. })
+            && let Some(label) = self.data_table_formula_label(sheet, (row, column))
+        {
+            return Some(label);
+        }
+        self.get_localized_cell_content(sheet, row, column).ok()
     }
 
     pub fn set_sheet_position(&mut self, sheet: u32, position: SheetPosition) -> Result<()> {
@@ -376,8 +521,63 @@ impl Book {
         })
     }
 
+    pub fn page_settings(&self, sheet: u32) -> PageSettings {
+        self.print_layouts
+            .get(&sheet)
+            .map_or_else(PageSettings::default, |layout| layout.elements.settings())
+    }
+
+    pub fn print_fits_to_pages(&self, sheet: u32) -> bool {
+        self.print_layouts
+            .get(&sheet)
+            .is_some_and(|layout| layout.elements.fits_to_pages())
+    }
+
+    pub fn edit_page_settings(
+        &mut self,
+        sheet: u32,
+        settings: PageSettings,
+    ) -> Result<Option<PageSettingsEdit>> {
+        self.edit_print_configuration(sheet, settings, None)
+    }
+
+    pub fn print_header_footer(&self, sheet: u32) -> Result<HeaderFooterSettings> {
+        self.workbook.worksheet(sheet)?;
+        self.print_layouts.get(&sheet).map_or_else(
+            || Ok(HeaderFooterSettings::default()),
+            |layout| layout.elements.header_footer_settings(),
+        )
+    }
+
+    pub fn edit_print_configuration(
+        &mut self,
+        sheet: u32,
+        settings: PageSettings,
+        header_footer: Option<&HeaderFooterSettings>,
+    ) -> Result<Option<PageSettingsEdit>> {
+        self.workbook.worksheet(sheet)?;
+        let empty = PrintElements::default();
+        let original = self
+            .print_layouts
+            .get(&sheet)
+            .map_or(&empty, |layout| &layout.elements);
+        let Some(other) = original.with_settings(settings, header_footer)? else {
+            return Ok(None);
+        };
+        let mut edit = PageSettingsEdit { sheet, other };
+        edit.swap(self)?;
+        Ok(Some(edit))
+    }
+
     pub fn print_area_reference(&self, sheet: u32) -> Option<String> {
         self.print_layouts.get(&sheet)?.ranges.area_reference()
+    }
+
+    pub fn print_title_references(&self, sheet: u32) -> Option<[String; 2]> {
+        self.print_layouts.get(&sheet).map_or_else(
+            || Some(Default::default()),
+            |layout| layout.ranges.title_references(),
+        )
     }
 
     pub fn edit_print_area(
@@ -385,7 +585,6 @@ impl Book {
         sheet: u32,
         selection: Option<GridRange>,
     ) -> Result<Option<PrintAreaEdit>> {
-        self.workbook.worksheet(sheet)?;
         if selection.is_some_and(|range| {
             range.top < 1
                 || range.bottom < range.top
@@ -396,15 +595,33 @@ impl Book {
         }) {
             return Err("A área de impressão está fora da planilha.".into());
         }
+        self.edit_print_ranges(sheet, |ranges| Ok(ranges.replace_area(selection)))
+    }
+
+    pub fn edit_print_titles(
+        &mut self,
+        sheet: u32,
+        rows: &str,
+        columns: &str,
+    ) -> Result<Option<PrintRangesEdit>> {
+        self.edit_print_ranges(sheet, |ranges| ranges.replace_titles(rows, columns))
+    }
+
+    fn edit_print_ranges(
+        &mut self,
+        sheet: u32,
+        update: impl FnOnce(&mut PrintRanges) -> Result<bool>,
+    ) -> Result<Option<PrintRangesEdit>> {
+        self.workbook.worksheet(sheet)?;
         let mut ranges = self
             .print_layouts
             .get(&sheet)
             .map(|layout| layout.ranges.clone())
             .unwrap_or_default();
-        if !ranges.replace_area(selection) {
+        if !update(&mut ranges)? {
             return Ok(None);
         }
-        let mut edit = PrintAreaEdit {
+        let mut edit = PrintRangesEdit {
             sheet,
             other: ranges,
         };
@@ -418,6 +635,7 @@ impl Book {
         transform: &GridTransform<'_>,
     ) -> Result<CellRangeEdit> {
         let worksheet = &self.workbook.worksheets[sheet as usize];
+        self.validate_moved_data_tables(sheet, transform)?;
         let mut merges = Vec::with_capacity(worksheet.merged_cells.len());
         for &merged in &worksheet.merged_cells {
             merges.extend(transform.map_merged_cell(merged)?);
@@ -427,15 +645,26 @@ impl Book {
             .print_layouts
             .get(&sheet)
             .and_then(|layout| layout.ranges.remap(transform));
-        let validations = self
+        let mut parser = self
             .data_validations
-            .iter()
-            .filter_map(|(&index, list)| {
-                let owner = &self.workbook.worksheets[index as usize].name;
-                list.remap(owner, &worksheet.name, transform)
-                    .map(|updated| (index, updated))
-            })
-            .collect();
+            .values()
+            .any(DataValidations::has_formulas)
+            .then(|| {
+                new_parser_english(
+                    self.workbook.get_worksheet_names(),
+                    self.workbook.get_defined_names_with_scope(),
+                    self.workbook.tables.clone(),
+                )
+            });
+        let mut validations = Vec::new();
+        for (&index, list) in &self.data_validations {
+            let owner = &self.workbook.worksheets[index as usize].name;
+            if let Some(updated) =
+                list.remap(owner, index, &worksheet.name, transform, parser.as_mut())?
+            {
+                validations.push((index, updated));
+            }
+        }
         let links = &worksheet.links;
         let links = links
             .keys()
@@ -451,13 +680,36 @@ impl Book {
             });
         Ok(CellRangeEdit {
             print,
+            breaks: self
+                .print_layouts
+                .get(&sheet)
+                .and_then(|layout| layout.breaks.remap(transform)),
             validations,
             links,
             merges,
+            outline: outline::remap_outline(&worksheet.outline, transform),
+            scenarios: self
+                .scenarios
+                .get(&sheet)
+                .and_then(|set| set.remap(sheet, transform)),
+            watches: self.watched_cells.get(&sheet).and_then(|cells| {
+                let updated: WatchCells = cells
+                    .iter()
+                    .filter_map(|&(row, column)| transform.map_cell(sheet, row, column))
+                    .collect();
+                (updated != *cells).then_some(updated)
+            }),
+            ignored_errors: self
+                .ignored_errors
+                .get(&sheet)
+                .and_then(|rules| rules.remap(transform)),
         })
     }
 
     fn swap_cell_ranges(&mut self, sheet: u32, edit: &mut CellRangeEdit) {
+        if let Some(breaks) = &mut edit.breaks {
+            self.swap_page_break_axis(sheet, breaks);
+        }
         if let Some(ranges) = &mut edit.print {
             std::mem::swap(
                 &mut self
@@ -484,6 +736,21 @@ impl Book {
                 &mut self.workbook.worksheets[sheet as usize].merged_cells,
                 merges,
             );
+        }
+        if let Some(outline) = &mut edit.outline {
+            std::mem::swap(
+                &mut self.workbook.worksheets[sheet as usize].outline,
+                outline,
+            );
+        }
+        if let Some(scenarios) = &mut edit.scenarios {
+            std::mem::swap(self.scenarios.entry(sheet).or_default(), scenarios);
+        }
+        if let Some(cells) = &mut edit.watches {
+            self.swap_watches(sheet, cells);
+        }
+        if let Some(rules) = &mut edit.ignored_errors {
+            self.swap_ignored_errors(sheet, rules);
         }
     }
 
@@ -751,6 +1018,7 @@ impl Book {
                             .map(|value| value.to_lowercase())
                             .collect(),
                         dates: selection.dates.iter().copied().collect(),
+                        common_strings: Vec::new(),
                         matched_strings: HashMap::new(),
                     },
                     Criterion::Comparison(condition) => CompiledCriterion::Comparison(*condition),
@@ -843,10 +1111,18 @@ impl Book {
         styles: &[bool],
     ) -> bool {
         rules.iter_mut().all(|(column, criterion)| match criterion {
-            CompiledCriterion::Values { allowed, dates, matched_strings } => {
+            CompiledCriterion::Values { allowed, dates, common_strings, matched_strings } => {
                 if let Some((id, label)) = self.shared_filter_label(sheet, row, *column) {
                     if allowed.is_empty() {
                         return false;
+                    }
+                    let index = id as usize;
+                    if index < FILTER_TEXT_CACHE_LIMIT {
+                        if index >= common_strings.len() {
+                            common_strings.resize((index + 1).next_power_of_two(), None);
+                        }
+                        return *common_strings[index]
+                            .get_or_insert_with(|| allowed.contains(&label.to_lowercase()));
                     }
                     if let Some(&matched) = matched_strings.get(&id) {
                         return matched;
@@ -1161,6 +1437,10 @@ impl Book {
             hidden,
         );
         self.recalculate_filter_dependents(sheet);
+        let outline = &self.workbook.worksheets[sheet as usize].outline.rows;
+        if !outline.hidden_spans().is_empty() {
+            visible.retain(|&row| !outline.hides(row));
+        }
         (!rules.is_empty()).then_some((filter, visible))
     }
 
@@ -1278,6 +1558,14 @@ impl Book {
         row: i32,
         column: i32,
     ) -> Option<(Option<&str>, &SavedFilter)> {
+        if let Some(filter) = self.saved_filters.get(&sheet).filter(|filter| {
+            filter.advanced.is_some()
+                && filter.column.is_some()
+                && (filter.top..=filter.bottom).contains(&row)
+                && (filter.left..=filter.right).contains(&column)
+        }) {
+            return Some((None, filter));
+        }
         if let Some(table) = table_limits(self, sheet, row, column) {
             return self
                 .active_filters(sheet)
@@ -1324,12 +1612,36 @@ impl Book {
         Some(self.describe_filter(sheet, table, saved))
     }
 
+    pub fn visible_filter_rows_in_areas(
+        &self,
+        filter: &Filter,
+        visible: &[i32],
+        areas: &CellAreas,
+    ) -> Vec<i32> {
+        let Some((_, saved)) = self
+            .active_filters(filter.sheet)
+            .find(|(_, saved)| filter.matches_saved(saved))
+        else {
+            return Vec::new();
+        };
+        let bounds = areas.bounds();
+        let start = visible.partition_point(|&row| row < bounds.top);
+        visible[start..]
+            .iter()
+            .copied()
+            .take_while(|&row| row <= bounds.bottom)
+            .filter(|&row| areas.intersects_row(row, saved.left, saved.right))
+            .collect()
+    }
+
     pub fn visible_filter_rows(&self, filter: &Filter) -> Vec<i32> {
         if filter.first > filter.last {
             return Vec::new();
         }
         let mut hidden = vec![false; (filter.last - filter.first + 1) as usize];
-        for row in &self.workbook.worksheets[filter.sheet as usize].rows {
+        let sheet = &self.workbook.worksheets[filter.sheet as usize];
+        sheet.outline.rows.mark_hidden(filter.first, &mut hidden);
+        for row in &sheet.rows {
             if row.hidden
                 && let Some(flag) = hidden.get_mut((row.r - filter.first) as usize)
             {
@@ -1363,9 +1675,12 @@ impl Book {
     }
 
     pub fn range_auto_filter(&self, sheet: u32) -> Option<GridRange> {
-        self.saved_filters.get(&sheet).map(|filter| {
-            GridRange::between((filter.top, filter.left), (filter.bottom, filter.right))
-        })
+        self.saved_filters
+            .get(&sheet)
+            .filter(|filter| filter.advanced.is_none())
+            .map(|filter| {
+                GridRange::between((filter.top, filter.left), (filter.bottom, filter.right))
+            })
     }
 
     pub fn range_filter_contains_rows(&self, sheet: u32, first: i32, last: i32) -> bool {
@@ -1511,6 +1826,13 @@ impl Book {
         let enabled = state.is_some();
         let (_, edit) = self.track_filter_change(sheet, |book| {
             if let Some(state) = state {
+                if book
+                    .saved_filters
+                    .get(&sheet)
+                    .is_some_and(|filter| filter.advanced.is_some())
+                {
+                    book.clear_filter_area(sheet, None);
+                }
                 book.saved_filters.insert(sheet, state);
             } else {
                 book.clear_filter_area(sheet, None);
@@ -1576,6 +1898,15 @@ impl Book {
         let (table, saved) = self
             .active_filter_at(sheet, row, column)
             .ok_or("Selecione uma área com filtro ativo.")?;
+        if let Some(advanced) = saved.advanced {
+            let options = AdvancedFilterOptions {
+                source: GridRange::between((saved.top, saved.left), (saved.bottom, saved.right)),
+                criteria: advanced.criteria,
+                unique: advanced.unique,
+            };
+            let plan = self.plan_advanced_filter(sheet, options)?;
+            return self.apply_advanced_filter(plan);
+        }
         let target = FilterTarget {
             sheet,
             column: saved.column.unwrap_or(column),
@@ -1705,6 +2036,18 @@ impl Book {
         rgb: Option<u32>,
     ) -> Result<FilterUpdate> {
         self.filter_criteria(&target)?;
+        let initial_count = self.workbook.styles.dxfs.len();
+        let id = self.register_color_format(kind, rgb)?;
+        let result = self.track_filter_change(target.sheet, |book| {
+            book.apply_filter_criterion(target, Some(Criterion::Color(kind, id)))
+        });
+        if result.is_err() {
+            self.workbook.styles.dxfs.truncate(initial_count);
+        }
+        result
+    }
+
+    fn register_color_format(&mut self, kind: ColorFilterKind, rgb: Option<u32>) -> Result<u32> {
         let color = match rgb {
             Some(rgb) if rgb <= 0xFF_FF_FF => Color::Rgb(format!("#{rgb:06X}")),
             Some(_) => return Err("Cor RGB inválida.".into()),
@@ -1733,13 +2076,7 @@ impl Book {
         if index == initial_count {
             formats.push(differential);
         }
-        let result = self.track_filter_change(target.sheet, |book| {
-            book.apply_filter_criterion(target, Some(Criterion::Color(kind, id)))
-        });
-        if result.is_err() {
-            self.workbook.styles.dxfs.truncate(initial_count);
-        }
-        result
+        Ok(id)
     }
 
     pub fn edit_clear_filter(&mut self, sheet: u32) -> Result<FilterUpdate> {
@@ -1816,13 +2153,7 @@ impl Book {
 
     fn sync_worksheet_filters(&mut self) {
         self.model
-            .set_worksheet_filter_intervals(self.saved_filters.iter().filter_map(
-                |(&sheet, filter)| {
-                    filter
-                        .column
-                        .map(|_| (sheet, (filter.top + 1, filter.bottom)))
-                },
-            ));
+            .set_worksheet_filter_intervals(worksheet_filter_intervals(&self.saved_filters));
     }
 
     fn recalculate_filter_dependents(&mut self, sheet: u32) {
@@ -1936,6 +2267,16 @@ fn locale() -> &'static str {
         .unwrap()
 }
 
+fn worksheet_filter_intervals(
+    filters: &HashMap<u32, SavedFilter>,
+) -> impl Iterator<Item = (u32, (i32, i32))> + '_ {
+    filters.iter().filter_map(|(&sheet, filter)| {
+        filter
+            .column
+            .map(|_| (sheet, (filter.top + 1, filter.bottom)))
+    })
+}
+
 fn language() -> &'static str {
     ["pt", "pt-BR", "en"]
         .into_iter()
@@ -1955,14 +2296,18 @@ pub fn blank() -> Book {
     Book {
         model,
         formula_values_current: true,
+        calculate_on_save: true,
         saved_filters: HashMap::new(),
         saved_sorts: HashMap::new(),
         print_layouts: HashMap::new(),
         data_validations: HashMap::new(),
+        scenarios: HashMap::new(),
+        watched_cells: HashMap::new(),
+        ignored_errors: HashMap::new(),
         table_parts: HashMap::new(),
         zoom_scales: HashMap::new(),
         sheet_positions: HashMap::new(),
-        hidden_headings: HashSet::new(),
+        view_options: HashMap::new(),
         package_metadata: PackageMetadata::default(),
         active_tab: 0,
         tab_strip_view: TabStripView::default(),
@@ -2063,12 +2408,16 @@ pub fn open_with_progress(
     if workbook.worksheets.is_empty() {
         return Err("Arquivo sem planilhas.".into());
     }
+    advanced_filter::restore_advanced_filters(&workbook, &mut parts.sheets)?;
     let worksheets = &workbook.worksheets;
     workbook.defined_names.retain(|definition| {
         let filter_database = definition
             .name
             .eq_ignore_ascii_case("_xlnm._FilterDatabase");
-        if !filter_database && !is_print_name(&definition.name) {
+        let advanced_marker = [xlsx_filter::ADVANCED_CRITERIA, xlsx_filter::ADVANCED_UNIQUE]
+            .into_iter()
+            .any(|name| name.eq_ignore_ascii_case(&definition.name));
+        if !filter_database && !advanced_marker && !is_print_name(&definition.name) {
             return true;
         }
         let Some((sheet, _)) = worksheets
@@ -2080,6 +2429,12 @@ pub fn open_with_progress(
         };
         if filter_database {
             return !parts.sheets.contains_key(&(sheet as u32));
+        }
+        if advanced_marker {
+            return parts
+                .sheets
+                .get(&(sheet as u32))
+                .is_none_or(|filter| filter.advanced.is_none());
         }
         !parts
             .print_layouts
@@ -2093,7 +2448,14 @@ pub fn open_with_progress(
             .metadata
             .application
             .eq_ignore_ascii_case("Microsoft Excel");
-    let mut model = Model::from_workbook(workbook, language())?;
+    let mut model = Model::from_workbook_preserving_values(workbook, language())?;
+    let preserve_manually = parts.calculation_mode == CalculationMode::Manual;
+    model.restore_calculation_state(
+        parts.calculation_mode,
+        parts
+            .calculation_pending
+            .unwrap_or(!cache_complete && preserve_manually),
+    );
     model.set_worksheet_filter_intervals(parts.sheets.iter().filter_map(|(&sheet, filter)| {
         filter
             .column
@@ -2110,11 +2472,17 @@ pub fn open_with_progress(
                 .push(format!("Tabela {} sem metadados de gravação", table.name));
         }
     }
-    if use_formula_cache {
-        report(97, "Restaurando resultados gravados pelo Excel");
+    if use_formula_cache || preserve_manually {
+        report(97, "Restaurando resultados gravados");
+        model.evaluate_conditional_formatting();
     } else {
         report(97, "Calculando as fórmulas");
         model.evaluate();
+        if parts.calculation_mode == CalculationMode::Partial
+            && parts.calculation_pending == Some(false)
+        {
+            model.restore_calculation_state(CalculationMode::Partial, false);
+        }
     }
     report(99, "Preparando a planilha para edição");
     let today = Local::now().date_naive();
@@ -2148,6 +2516,23 @@ pub fn open_with_progress(
             );
         }
     }
+    if parts
+        .data_validations
+        .values()
+        .any(DataValidations::has_formulas)
+    {
+        let mut parser = new_parser_english(
+            model.workbook.get_worksheet_names(),
+            model.workbook.get_defined_names_with_scope(),
+            model.workbook.tables.clone(),
+        );
+        for (&index, rules) in &mut parts.data_validations {
+            let sheet = model.workbook.worksheet(index)?;
+            if let Err(error) = rules.compile(&sheet.name, &mut parser) {
+                parts.limitations.push(format!("{} ({error})", sheet.name));
+            }
+        }
+    }
     let active_tab = parts
         .active_tab
         .filter(|&sheet| {
@@ -2166,25 +2551,28 @@ pub fn open_with_progress(
             })
         }),
     };
+    let mut book = Book {
+        formula_values_current: !model.calculation_pending(),
+        model,
+        calculate_on_save: parts.calculate_on_save.unwrap_or(true),
+        saved_filters: parts.sheets,
+        saved_sorts: parts.sorts,
+        print_layouts: parts.print_layouts,
+        data_validations: parts.data_validations,
+        scenarios: parts.scenarios,
+        watched_cells: parts.watches,
+        ignored_errors: parts.ignored_errors,
+        table_parts: parts.tables,
+        zoom_scales: parts.zoom_scales,
+        sheet_positions: parts.sheet_positions,
+        view_options: parts.view_options,
+        package_metadata: parts.package_metadata,
+        active_tab,
+        tab_strip_view,
+    };
+    book.restore_outline_filter_rows();
     report(100, "Planilha aberta");
-    Ok((
-        Book {
-            model,
-            formula_values_current: true,
-            saved_filters: parts.sheets,
-            saved_sorts: parts.sorts,
-            print_layouts: parts.print_layouts,
-            data_validations: parts.data_validations,
-            table_parts: parts.tables,
-            zoom_scales: parts.zoom_scales,
-            sheet_positions: parts.sheet_positions,
-            hidden_headings: parts.hidden_headings,
-            package_metadata: parts.package_metadata,
-            active_tab,
-            tab_strip_view,
-        },
-        parts.limitations,
-    ))
+    Ok((book, parts.limitations))
 }
 
 fn complete_dynamic_bounds(
@@ -2254,6 +2642,7 @@ fn filter_rgb(color: &Color, theme: &Theme) -> Option<u32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveProgress {
     Preparing,
+    Recalculating,
     Writing { completed: usize, total: usize },
     Persisting,
 }
@@ -2364,10 +2753,15 @@ pub fn save_with_revision(
         && book.saved_sorts.is_empty()
         && book.print_layouts.is_empty()
         && book.data_validations.is_empty()
+        && book.scenarios.values().all(|set| set.entries.is_empty())
+        && book.watched_cells.is_empty()
+        && book.ignored_errors.is_empty()
         && book.zoom_scales.is_empty()
         && book.sheet_positions.is_empty()
-        && book.hidden_headings.is_empty()
+        && book.view_options.is_empty()
         && book.package_metadata.is_empty()
+        && book.calculation_mode() == CalculationMode::Automatic
+        && book.calculate_on_save
         && book.workbook.tables.is_empty()
         && active_tab == first_visible_tab
         && tab_view.ratio == DEFAULT_TAB_STRIP_RATIO
@@ -2387,15 +2781,16 @@ pub fn save_with_revision(
             &book.saved_sorts,
             &book.print_layouts,
             &book.data_validations,
+            (&book.scenarios, &book.watched_cells, &book.ignored_errors),
             (&book.zoom_scales, &book.sheet_positions),
-            &book.hidden_headings,
+            &book.view_options,
             &book.table_parts,
             &book.workbook.tables,
             &book.workbook.worksheets,
             &book.visible_table_totals()?,
             (first_visible_tab, active_tab),
             (tab_view.ratio, first_sheet),
-            &book.package_metadata,
+            (&book.package_metadata, book.calculate_on_save),
             sheet_written,
         )?
     };
@@ -2498,6 +2893,7 @@ enum RowDataEdit {
     WholeRows(WholeRowsEdit),
     TableBand(TableBandEdit),
     InsertedRows(sheet_rows::InsertedRowsEdit),
+    SummaryRows(subtotals::SummaryRowsEdit),
 }
 
 struct WholeRowsEdit {
@@ -2629,6 +3025,7 @@ impl RowEdit {
             RowDataEdit::WholeRows(edit) => edit.swap(&mut sheet.sheet_data, undo),
             RowDataEdit::TableBand(edit) => edit.swap(&mut sheet.sheet_data, undo),
             RowDataEdit::InsertedRows(edit) => edit.swap(&mut sheet.sheet_data, undo),
+            RowDataEdit::SummaryRows(edit) => edit.swap(&mut sheet.sheet_data, undo),
         }
         std::mem::swap(&mut sheet.rows, &mut self.rows);
         for table in &mut self.tables {
@@ -2869,6 +3266,9 @@ pub fn deletion_with_filter(
         if !(filter.first..=filter.last).contains(&row) {
             return Err("Seleção fora do filtro.".into());
         }
+        if keep_filter && sheet.outline.rows.hides(row) {
+            return Err("A seleção inclui linhas ocultas.".into());
+        }
         removed[row as usize] = true;
         first_deleted = first_deleted.min(row);
     }
@@ -2907,6 +3307,16 @@ pub fn deletion_with_filter(
         Some(saved) if targets_sheet_filter => {
             let mut updated = saved.clone();
             resize_filter(&mut updated, count, keep_filter);
+            if let Some(advanced) = updated.advanced.as_mut() {
+                if keep_filter {
+                    advanced.criteria = advanced
+                        .criteria
+                        .and_then(|area| transform.map_validation_area(area).into_iter().next());
+                }
+                if updated.bottom <= updated.top {
+                    updated.reset(0);
+                }
+            }
             Some(updated)
         }
         Some(saved) => {
@@ -2944,7 +3354,10 @@ pub fn deletion_with_filter(
     } else {
         FormulaEdits::default()
     };
-    if book.formula_values_current && matches!(transform, GridTransform::Delete(_)) {
+    if book.formula_values_current
+        && book.calculation_mode() == CalculationMode::Automatic
+        && matches!(transform, GridTransform::Delete(_))
+    {
         formulas.prepare_cached_row_updates(book, &deleted);
     }
     let alternate_xml = if let Some(table) = &table
@@ -4491,14 +4904,16 @@ mod tests {
         book.create_table(0, table_area, "Origem", true).unwrap();
         book.edit_toggle_range_auto_filter(0, before).unwrap();
         let sort_at = |top, bottom| {
-            SavedSort::for_rows(
+            SavedSort::for_levels(
                 GridRange::between((top, 1), (bottom, 2)),
-                SortKey {
+                SortOrientation::Rows,
+                &[SortLevel {
                     column: 1,
-                    direction: SortDirection::Ascending,
-                },
-                None,
+                    order: SortOrder::Value(SortDirection::Ascending),
+                }],
+                |_, _| unreachable!("sort by value"),
             )
+            .unwrap()
         };
         book.saved_sorts.insert(0, sort_at(12, 16));
         book.paste_text(0, (18, 4), "Marcador lateral").unwrap();
@@ -4851,6 +5266,412 @@ mod tests {
     }
 
     #[test]
+    fn print_titles_roundtrip_for_one_sheet_and_preserve_the_area_and_breaks() {
+        let mut book = blank();
+        let sheet = 1;
+        book.add_sheet("Janeiro, d'abril").unwrap();
+        let area = GridRange::between((2, 2), (10, 5));
+        book.edit_print_area(sheet, Some(area)).unwrap();
+        book.edit_page_breaks(sheet, area, PageBreakAction::Insert)
+            .unwrap();
+        let mut edit = book
+            .edit_print_titles(sheet, "C4:D2", "c : a")
+            .unwrap()
+            .unwrap();
+        let expected = ["$2:$4".to_owned(), "$A:$C".to_owned()];
+        assert_eq!(book.print_title_references(sheet), Some(expected.clone()));
+        assert!(
+            book.edit_print_titles(sheet, "$2:$4", "$A:$C")
+                .unwrap()
+                .is_none()
+        );
+        assert!(book.edit_print_titles(sheet, "8", "A,XFD").is_err());
+        assert!(book.edit_print_titles(sheet, "0:1", "B").is_err());
+        assert_eq!(book.print_title_references(sheet), Some(expected.clone()));
+        edit.swap(&mut book).unwrap();
+        assert_eq!(book.print_title_references(sheet), Some(Default::default()));
+        edit.swap(&mut book).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("titulos.xlsx");
+        save(&book, &path).unwrap();
+        let (mut opened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(opened.print_title_references(0), Some(Default::default()));
+        assert_eq!(opened.print_title_references(sheet), Some(expected.clone()));
+        assert_eq!(
+            opened.print_area_reference(sheet).as_deref(),
+            Some("$B$2:$E$10")
+        );
+        assert_eq!(opened.page_breaks(sheet), book.page_breaks(sheet));
+        let mut clear = opened.edit_print_titles(sheet, "", "xFd").unwrap().unwrap();
+        assert_eq!(
+            opened.print_title_references(sheet),
+            Some(["".into(), "$XFD:$XFD".into()])
+        );
+        clear.swap(&mut opened).unwrap();
+        assert_eq!(opened.print_title_references(sheet), Some(expected));
+        opened.edit_print_titles(sheet, "", "").unwrap().unwrap();
+        save(&opened, &path).unwrap();
+        let (reopened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(
+            reopened.print_title_references(sheet),
+            Some(Default::default())
+        );
+        assert_eq!(reopened.print_settings(sheet), Some((true, false)));
+    }
+
+    #[test]
+    fn page_setup_keeps_printer_settings_and_other_print_controls_through_history_and_save() {
+        let mut book = blank();
+        book.workbook.worksheets[0].show_grid_lines = false;
+        book.add_sheet("Resumo").unwrap();
+        book.edit_print_area(0, Some(GridRange::between((1, 1), (35, 12))))
+            .unwrap();
+        book.edit_print_titles(0, "1", "B").unwrap();
+        book.edit_page_breaks(
+            0,
+            GridRange::between((20, 2), (20, 2)),
+            PageBreakAction::Insert,
+        )
+        .unwrap();
+        let layout = book.print_layouts.get_mut(&0).unwrap();
+        layout.elements.read("pageSetup", r#"<pageSetup paperWidth="9in" paperHeight="12in" orientation="portrait" scale="85" r:id="rIdRustcelPrinter"/>"#.into()).unwrap();
+        layout
+            .elements
+            .read(
+                "headerFooter",
+                r#"<headerFooter><oddHeader>&amp;LConferência</oddHeader></headerFooter>"#.into(),
+            )
+            .unwrap();
+        layout.printer = Some(vec![1, 2, 3]);
+        let original = book.page_settings(0);
+        assert_eq!(original.paper, PagePaper::Custom);
+        let orientation_only = PageSettings {
+            orientation: PageOrientation::Landscape,
+            ..original
+        };
+        let mut orientation = book
+            .edit_page_settings(0, orientation_only)
+            .unwrap()
+            .unwrap();
+        assert!(
+            book.print_layouts[&0]
+                .elements
+                .render()
+                .contains("paperWidth=\"9in\"")
+        );
+        orientation.swap(&mut book).unwrap();
+
+        let settings = PageSettings {
+            orientation: PageOrientation::Landscape,
+            paper: PagePaper::Standard(9),
+            margins: PageMargins {
+                left: 0.5,
+                right: 0.4,
+                top: 0.6,
+                bottom: 0.7,
+                header: 0.2,
+                footer: 0.25,
+            },
+            center_horizontally: true,
+            center_vertically: true,
+            print_grid_lines: true,
+            print_headings: true,
+            ..original
+        };
+        let mut edit = book.edit_page_settings(0, settings).unwrap().unwrap();
+        assert!(book.edit_page_settings(0, settings).unwrap().is_none());
+        let invalid = PageSettings {
+            margins: PageMargins {
+                left: f64::NAN,
+                ..settings.margins
+            },
+            ..settings
+        };
+        assert!(book.edit_page_settings(0, invalid).is_err());
+        assert_eq!(book.page_settings(0), settings);
+        edit.swap(&mut book).unwrap();
+        assert_eq!(book.page_settings(0), original);
+        edit.swap(&mut book).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("configurar-pagina.xlsx");
+        save(&book, &path).unwrap();
+        let (mut reopened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(reopened.page_settings(0), settings);
+        assert_eq!(reopened.page_settings(1), PageSettings::default());
+        assert!(!reopened.workbook.worksheets[0].show_grid_lines);
+        assert_eq!(
+            reopened.print_area_reference(0).as_deref(),
+            Some("$A$1:$L$35")
+        );
+        assert_eq!(
+            reopened.print_title_references(0),
+            Some(["$1:$1".into(), "$B:$B".into()])
+        );
+        assert_eq!(reopened.page_breaks(0), book.page_breaks(0));
+        let layout = &reopened.print_layouts[&0];
+        assert_eq!(layout.printer.as_deref(), Some(&[1, 2, 3][..]));
+        let xml = layout.elements.render();
+        assert!(xml.contains("scale=\"85\""));
+        assert!(!xml.contains("paperWidth"));
+        assert!(xml.contains("<oddHeader>&amp;LConferência</oddHeader>"));
+        let next = PageSettings {
+            print_grid_lines: false,
+            ..settings
+        };
+        reopened.edit_page_settings(0, next).unwrap().unwrap();
+        assert_eq!(reopened.page_settings(0), next);
+    }
+
+    #[test]
+    fn output_options_roundtrip_and_restore_automatic_page_numbering() {
+        let mut book = blank();
+        book.add_sheet("Resumo").unwrap();
+        book.set_user_input(1, 2, 1, "=1/0".into()).unwrap();
+        let original = book.page_settings(1);
+        let mut header = HeaderFooterSettings::default();
+        header.regular.footer.center = "Página &P de &N".into();
+        let custom = PageSettings {
+            first_page_number: Some(7),
+            page_order: PrintPageOrder::OverThenDown,
+            cell_errors: PrintCellErrors::NotAvailable,
+            black_and_white: true,
+            draft: true,
+            ..original
+        };
+        let mut edit = book
+            .edit_print_configuration(1, custom, Some(&header))
+            .unwrap()
+            .unwrap();
+        edit.swap(&mut book).unwrap();
+        assert_eq!(book.page_settings(1), original);
+        edit.swap(&mut book).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opcoes.xlsx");
+        save(&book, &path).unwrap();
+        let (mut opened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(opened.page_settings(0), PageSettings::default());
+        assert_eq!(opened.page_settings(1), custom);
+        assert_eq!(opened.print_header_footer(1).unwrap(), header);
+        assert_eq!(opened.get_formatted_cell_value(1, 2, 1).unwrap(), "#DIV/0!");
+
+        for cell_errors in [
+            PrintCellErrors::Displayed,
+            PrintCellErrors::Blank,
+            PrintCellErrors::Dash,
+        ] {
+            let next = PageSettings {
+                first_page_number: None,
+                cell_errors,
+                ..custom
+            };
+            opened.edit_page_settings(1, next).unwrap();
+            save(&opened, &path).unwrap();
+            let (reopened, limits) = open(&path).unwrap();
+            assert!(limits.is_empty());
+            assert_eq!(reopened.page_settings(1), next);
+            let xml = reopened.print_layouts[&1].elements.render();
+            assert!(!xml.contains("useFirstPageNumber"));
+            assert!(xml.contains("firstPageNumber=\"7\""));
+        }
+        let negative = PageSettings {
+            first_page_number: Some(-2),
+            ..custom
+        };
+        opened.edit_page_settings(1, negative).unwrap();
+        assert_eq!(opened.page_settings(1), negative);
+        assert!(
+            opened.print_layouts[&1]
+                .elements
+                .render()
+                .contains("firstPageNumber=\"4294967294\"")
+        );
+    }
+
+    #[test]
+    fn header_footer_and_other_print_settings_roundtrip_as_one_history_edit() {
+        let mut book = blank();
+        book.add_sheet("Resumo").unwrap();
+        book.edit_print_titles(1, "1", "A").unwrap();
+        let original = book.page_settings(1);
+        let page = PageSettings {
+            orientation: PageOrientation::Landscape,
+            ..original
+        };
+        let mut header = HeaderFooterSettings {
+            different_first: true,
+            different_even: true,
+            align_with_margins: false,
+            ..HeaderFooterSettings::default()
+        };
+        header.first.header.center = "Capa".into();
+        header.even.footer.left = "Par &P".into();
+        header.regular.header.left = "A && B".into();
+        header.regular.footer.right = "Página &P de &N".into();
+        let mut edit = book
+            .edit_print_configuration(1, page, Some(&header))
+            .unwrap()
+            .unwrap();
+        assert!(
+            book.edit_print_configuration(1, page, Some(&header))
+                .unwrap()
+                .is_none()
+        );
+        edit.swap(&mut book).unwrap();
+        assert_eq!(book.page_settings(1), original);
+        assert_eq!(
+            book.print_header_footer(1).unwrap(),
+            HeaderFooterSettings::default()
+        );
+        edit.swap(&mut book).unwrap();
+
+        let mut invalid = header.clone();
+        invalid.even.header.left = "X".repeat(254);
+        assert!(
+            book.edit_print_configuration(1, original, Some(&invalid))
+                .is_err()
+        );
+        assert_eq!(book.page_settings(1), page);
+        assert_eq!(book.print_header_footer(1).unwrap(), header);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cabecalho-rodape.xlsx");
+        save(&book, &path).unwrap();
+        let (reopened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(
+            reopened.print_header_footer(0).unwrap(),
+            HeaderFooterSettings::default()
+        );
+        assert_eq!(reopened.print_header_footer(1).unwrap(), header);
+        assert_eq!(reopened.page_settings(1), page);
+        assert_eq!(
+            reopened.print_title_references(1),
+            Some(["$1:$1".into(), "$A:$A".into()])
+        );
+    }
+
+    #[test]
+    fn print_scaling_roundtrips_both_modes_without_losing_manual_breaks() {
+        let mut book = blank();
+        let location = GridRange::between((10, 1), (10, 1));
+        book.edit_page_breaks(0, location, PageBreakAction::Insert)
+            .unwrap();
+        book.edit_print_titles(0, "1", "").unwrap();
+        let layout = book.print_layouts.get_mut(&0).unwrap();
+        let fit_properties = r#"<pageSetUpPr autoPageBreaks="0" fitToPage="true"/>"#;
+        layout
+            .elements
+            .read("pageSetUpPr", fit_properties.into())
+            .unwrap();
+        layout
+            .elements
+            .read(
+                "pageSetup",
+                r#"<pageSetup scale="85" fitToHeight="0" orientation="landscape"/>"#.into(),
+            )
+            .unwrap();
+        let fitted = book.page_settings(0);
+        assert_eq!(
+            fitted.scale,
+            PrintScale {
+                mode: PrintScaleMode::FitPages,
+                percentage: 85,
+                width: 1,
+                height: 0
+            }
+        );
+        let fixed = PageSettings {
+            scale: PrintScale {
+                mode: PrintScaleMode::Percentage,
+                percentage: 125,
+                ..fitted.scale
+            },
+            ..fitted
+        };
+        let mut edit = book.edit_page_settings(0, fixed).unwrap().unwrap();
+        assert_eq!(book.page_settings(0), fixed);
+        assert_eq!(
+            book.print_layouts[&0].elements.render_sheet_properties(),
+            r#"<pageSetUpPr autoPageBreaks="0"/>"#
+        );
+        assert!(
+            book.edit_page_settings(
+                0,
+                PageSettings {
+                    scale: PrintScale {
+                        percentage: 9,
+                        ..fixed.scale
+                    },
+                    ..fixed
+                }
+            )
+            .is_err()
+        );
+        edit.swap(&mut book).unwrap();
+        assert!(book.print_fits_to_pages(0));
+        assert_eq!(
+            book.print_layouts[&0].elements.render_sheet_properties(),
+            fit_properties
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ajustar-a-paginas.xlsx");
+        for expected in [fitted, fixed] {
+            save(&book, &path).unwrap();
+            let (reopened, limits) = open(&path).unwrap();
+            assert!(limits.is_empty());
+            assert_eq!(reopened.page_settings(0), expected);
+            assert_eq!(reopened.page_breaks(0).0[0].before, 10);
+            assert!(reopened.page_breaks(0).0[0].manual);
+            assert_eq!(
+                reopened.print_title_references(0),
+                Some(["$1:$1".into(), "".into()])
+            );
+            edit.swap(&mut book).unwrap();
+        }
+    }
+
+    #[test]
+    fn saved_xlsx_omits_an_absent_creation_date_from_core_properties() {
+        let mut book = blank();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("propriedades.xlsx");
+        let read_properties = || {
+            let file = File::open(&path).unwrap();
+            let mut zip = zip::ZipArchive::new(file).unwrap();
+            let mut properties = String::new();
+            zip.by_name("docProps/core.xml")
+                .unwrap()
+                .read_to_string(&mut properties)
+                .unwrap();
+            properties
+        };
+        book.workbook.metadata.created = "2026-12-03T06:00:00Z".into();
+        save(&book, &path).unwrap();
+        assert!(read_properties().contains("2026-12-03T06:00:00Z</dcterms:created>"));
+
+        book.workbook.metadata.created.clear();
+        book.edit_print_titles(0, "1", "A").unwrap().unwrap();
+        save(&book, &path).unwrap();
+        let properties = read_properties();
+        assert!(!properties.contains("dcterms:created"));
+        assert!(properties.contains("dcterms:modified"));
+        let (opened, limits) = open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(
+            opened.print_title_references(0),
+            Some(["$1:$1".into(), "$A:$A".into()])
+        );
+    }
+
+    #[test]
     fn undo_and_redo_restore_print_ranges_after_filter_deletion() {
         let mut book = blank();
         book.paste_text(
@@ -5063,6 +5884,68 @@ mod tests {
     }
 
     #[test]
+    fn show_formulas_uses_the_native_worksheet_view_with_values_intact() {
+        let mut book = blank();
+        book.add_sheet("Resumo").unwrap();
+        book.paste_text(0, (1, 1), "7\t=A1*6\n'=A1*6").unwrap();
+        book.set_sheet_headings(0, false).unwrap();
+        book.set_sheet_zoom(0, 130).unwrap();
+        book.workbook
+            .worksheet_mut(0)
+            .unwrap()
+            .set_column_width(2, 77.)
+            .unwrap();
+        let actual_width = book
+            .workbook
+            .worksheet(0)
+            .unwrap()
+            .get_actual_column_width(2)
+            .unwrap();
+        assert!(book.shown_formula(0, 1, 2).is_none());
+        assert!(!book.set_sheet_show_formulas(0, true).unwrap());
+        assert_eq!(book.shown_formula(0, 1, 2).as_deref(), Some("=A1*6"));
+        assert!(book.shown_formula(0, 1, 1).is_none());
+        assert!(book.shown_formula(0, 2, 1).is_none());
+        assert!(!book.sheet_shows_formulas(1));
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("Mostrar fórmulas.xlsx");
+        save(&book, &file).unwrap();
+        let mut archive = zip::ZipArchive::new(File::open(&file).unwrap()).unwrap();
+        for (number, expected) in [(1, true), (2, false)] {
+            let mut xml = String::new();
+            archive
+                .by_name(&format!("xl/worksheets/sheet{number}.xml"))
+                .unwrap()
+                .read_to_string(&mut xml)
+                .unwrap();
+            assert_eq!(xml.contains(r#"showFormulas="1""#), expected);
+        }
+        let (mut reopened, limits) = open(&file).unwrap();
+        assert!(limits.is_empty(), "{limits:?}");
+        assert_eq!(reopened.shown_formula(0, 1, 2).as_deref(), Some("=A1*6"));
+        assert!(!reopened.sheet_headings(0));
+        assert_eq!(reopened.sheet_zoom(0), 130);
+        assert_eq!(
+            reopened.get_cell_value_by_index(0, 1, 2).unwrap(),
+            CellValue::Number(42.)
+        );
+        assert!(
+            (reopened
+                .workbook
+                .worksheet(0)
+                .unwrap()
+                .get_actual_column_width(2)
+                .unwrap()
+                - actual_width)
+                .abs()
+                < 0.01
+        );
+        assert!(reopened.set_sheet_show_formulas(0, false).unwrap());
+        assert!(reopened.shown_formula(0, 1, 2).is_none());
+        assert!(!reopened.sheet_headings(0));
+    }
+
+    #[test]
     fn saves_and_reopens_cross_sheet_formula() {
         let mut model = blank();
         model.add_sheet("Resumo").unwrap();
@@ -5127,6 +6010,7 @@ mod tests {
             assert!(
                 book.print_layouts[&0]
                     .elements
+                    .render()
                     .contains("Texto </s:sheetData>")
             );
             book

@@ -1,0 +1,4 @@
+bin.name = "rustcel-case"
+args = ["paste-skip-blanks"]
+status.code = 0
+fs.sandbox = true

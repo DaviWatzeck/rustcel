@@ -11,3 +11,4 @@
 *.xlsm
 *.xls
 !validation/dimensions-v49/Dimensões de exemplo.xlsx
+/rust/app-cases/replay-report.md

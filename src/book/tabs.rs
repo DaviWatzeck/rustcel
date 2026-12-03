@@ -1,10 +1,11 @@
-use super::{Book, Result, TabStripView};
+use super::{Book, GridRange, Result, TabStripView, clipboard::ScenarioReport};
 use ironcalc::base::{
     Model,
+    expressions::parser::new_parser_english,
     types::{Color, SheetState},
 };
 use serde::Deserialize;
-use std::{collections::HashMap, mem};
+use std::{collections::HashMap, mem, sync::Arc};
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -25,6 +26,8 @@ enum TabChange {
     Visibility(u32, SheetState),
     Duplicate(u32, String),
     RemoveDuplicate(u32),
+    CreateScenarioSummary(Arc<ScenarioReport>),
+    RemoveScenarioSummary(u32, Arc<ScenarioReport>, Vec<GridRange>),
 }
 
 pub struct TabEdit {
@@ -174,7 +177,19 @@ impl Book {
         }))
     }
 
-    fn validate_tab_name(&self, sheet: u32, name: &str) -> Result<()> {
+    pub fn edit_scenario_summary(&mut self, sheet: u32, results: &[(i32, i32)]) -> Result<TabEdit> {
+        let previous = self.active_tab();
+        let next = self.workbook.worksheets.len() as u32;
+        let report = Arc::new(self.build_scenario_report(sheet, results)?);
+        let inverse = self.apply_tab_change(TabChange::CreateScenarioSummary(report))?;
+        self.active_tab = next;
+        Ok(TabEdit {
+            inverse,
+            other_active: previous,
+        })
+    }
+
+    pub(super) fn validate_tab_name(&self, sheet: u32, name: &str) -> Result<()> {
         if name.is_empty() || name.encode_utf16().count() > 31 {
             return Err("O nome deve ter de 1 a 31 caracteres.".into());
         }
@@ -257,6 +272,18 @@ impl Book {
             }
             TabChange::Duplicate(source, name) => {
                 let source_name = self.workbook.worksheet(source)?.name.clone();
+                let mut validations = self.data_validations.get(&source).cloned();
+                if let Some(rules) = &mut validations {
+                    rules.renamed(&source_name, &name);
+                    if rules.has_formulas() {
+                        let mut parser = new_parser_english(
+                            self.workbook.get_worksheet_names(),
+                            self.workbook.get_defined_names_with_scope(),
+                            self.workbook.tables.clone(),
+                        );
+                        rules.renamed_formulas(&source_name, source, &name, &mut parser)?;
+                    }
+                }
                 let (temporary, index) = self.model.duplicate_sheet(source)?;
                 if temporary != name {
                     self.rename_tab(index, &name)?;
@@ -264,10 +291,12 @@ impl Book {
                 let filter = self.saved_filters.get(&source).cloned();
                 let sort = self.saved_sorts.get(&source).cloned();
                 let print_layout = self.print_layouts.get(&source).cloned();
-                let validations = self.data_validations.get(&source).cloned();
+                let scenarios = self.scenarios.get(&source).cloned();
+                let watches = self.watched_cells.get(&source).cloned();
+                let ignored_errors = self.ignored_errors.get(&source).cloned();
                 let zoom = self.sheet_zoom(source);
                 let position = self.sheet_position(source);
-                let headings = self.sheet_headings(source);
+                let view_options = self.view_options.get(&source).copied();
                 self.remap_tab_parts(|i| Some(if i >= index { i + 1 } else { i }));
                 if let Some(filter) = filter {
                     self.saved_filters.insert(index, filter);
@@ -278,12 +307,22 @@ impl Book {
                 if let Some(print_layout) = print_layout {
                     self.print_layouts.insert(index, print_layout);
                 }
-                if let Some(mut validations) = validations {
-                    validations.renamed(&source_name, &name);
+                if let Some(validations) = validations {
                     self.data_validations.insert(index, validations);
                 }
+                if let Some(scenarios) = scenarios {
+                    self.scenarios.insert(index, scenarios);
+                }
+                if let Some(watches) = watches {
+                    self.watched_cells.insert(index, watches);
+                }
+                if let Some(errors) = ignored_errors {
+                    self.ignored_errors.insert(index, errors);
+                }
                 self.set_sheet_zoom(index, zoom)?;
-                self.set_sheet_headings(index, headings)?;
+                if let Some(options) = view_options {
+                    self.view_options.insert(index, options);
+                }
                 if let Some(position) = position {
                     self.set_sheet_position(index, position)?;
                 }
@@ -304,12 +343,73 @@ impl Book {
                 });
                 TabChange::Duplicate(index - 1, name)
             }
+            TabChange::CreateScenarioSummary(report) => {
+                let index = self.workbook.worksheets.len() as u32;
+                if !self.scenarios.contains_key(&report.source) {
+                    return Err("Os cenários de origem do resumo foram removidos.".into());
+                }
+                self.model.add_sheet(&report.name)?;
+                if let Err(error) = self.fill_scenario_report(index, &report) {
+                    self.model.delete_sheet(index)?;
+                    self.evaluate();
+                    return Err(error);
+                }
+                let set = self
+                    .scenarios
+                    .get_mut(&report.source)
+                    .expect("scenario summary source");
+                let previous = mem::replace(&mut set.results, report.results.clone());
+                TabChange::RemoveScenarioSummary(index, report, previous)
+            }
+            TabChange::RemoveScenarioSummary(index, report, previous) => {
+                if self.workbook.worksheet(index)?.name != report.name {
+                    return Err("A aba de resumo mudou desde que foi criada.".into());
+                }
+                self.model.delete_sheet(index)?;
+                if let Some(set) = self.scenarios.get_mut(&report.source) {
+                    set.results = previous;
+                }
+                self.remap_tab_parts(|i| match i.cmp(&index) {
+                    std::cmp::Ordering::Less => Some(i),
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some(i - 1),
+                });
+                self.evaluate();
+                TabChange::CreateScenarioSummary(report)
+            }
         })
     }
 
     fn rename_tab(&mut self, sheet: u32, name: &str) -> Result<String> {
         let old = self.workbook.worksheet(sheet)?.name.clone();
+        let mut updated = Vec::new();
+        if self
+            .data_validations
+            .values()
+            .any(|rules| rules.has_formulas())
+        {
+            let mut parser = new_parser_english(
+                self.workbook.get_worksheet_names(),
+                self.workbook.get_defined_names_with_scope(),
+                self.workbook.tables.clone(),
+            );
+            for (&index, rules) in self
+                .data_validations
+                .iter()
+                .filter(|(_, rules)| rules.has_formulas())
+            {
+                let mut rules = rules.clone();
+                rules.renamed_formulas(
+                    &self.workbook.worksheet(index)?.name,
+                    sheet,
+                    name,
+                    &mut parser,
+                )?;
+                updated.push((index, rules));
+            }
+        }
         self.model.rename_sheet_by_index(sheet, name)?;
+        self.data_validations.extend(updated);
         for rules in self.data_validations.values_mut() {
             rules.renamed(&old, name);
         }
@@ -329,7 +429,7 @@ impl Book {
         Ok(old)
     }
 
-    fn remap_tab_parts(&mut self, map: impl Fn(u32) -> Option<u32>) {
+    pub(super) fn remap_tab_parts(&mut self, map: impl Fn(u32) -> Option<u32>) {
         fn remap<T>(parts: &mut HashMap<u32, T>, map: impl Fn(u32) -> Option<u32>) {
             *parts = mem::take(parts)
                 .into_iter()
@@ -341,10 +441,10 @@ impl Book {
         remap(&mut self.print_layouts, &map);
         remap(&mut self.zoom_scales, &map);
         remap(&mut self.sheet_positions, &map);
-        self.hidden_headings = mem::take(&mut self.hidden_headings)
-            .into_iter()
-            .filter_map(&map)
-            .collect();
+        remap(&mut self.scenarios, &map);
+        remap(&mut self.watched_cells, &map);
+        remap(&mut self.ignored_errors, &map);
+        remap(&mut self.view_options, &map);
         remap(&mut self.data_validations, map);
     }
 }
@@ -421,6 +521,7 @@ mod tests {
         book.workbook.worksheet_mut(1).unwrap().frozen_columns = 2;
         book.set_show_grid_lines(1, false).unwrap();
         book.set_sheet_headings(1, false).unwrap();
+        book.set_sheet_show_formulas(1, true).unwrap();
         book.edit_tab(TabAction::Move { sheet: 1, to: 0 }).unwrap();
         let mut duplicate = book
             .edit_tab(TabAction::Duplicate { sheet: 0 })
@@ -431,9 +532,12 @@ mod tests {
                 (book.sheet_zoom(0), book.sheet_zoom(1), book.sheet_zoom(2)),
                 (75, 75, 140)
             );
+            assert!(book.sheet_shows_formulas(0) && book.sheet_shows_formulas(1));
+            assert!(!book.sheet_shows_formulas(2));
             duplicate.swap(&mut book).unwrap();
             assert_eq!(book.sheet_zoom(1), 140);
             assert!(book.sheet_headings(1));
+            assert!(!book.sheet_shows_formulas(1));
             assert_eq!(book.sheet_position(1), None);
             duplicate.swap(&mut book).unwrap();
         }
@@ -452,6 +556,8 @@ mod tests {
         assert!(!book.sheet_headings(0));
         assert!(!book.sheet_headings(1));
         assert!(book.sheet_headings(2));
+        assert!(book.sheet_shows_formulas(0) && book.sheet_shows_formulas(1));
+        assert!(!book.sheet_shows_formulas(2));
         assert_eq!(book.sheet_position(0), Some(position));
         assert_eq!(book.sheet_position(1), Some(position));
     }

@@ -1,5 +1,5 @@
 use super::{
-    ACCENT, ACCENT_BG, App, Finished, INK, SortDirection, SortKey, grid_style,
+    ACCENT, ACCENT_BG, App, Finished, INK, grid_style,
     workspace_ui::{CHROME_LINE, Icon as WorkspaceIcon, MUTED, paint_icon},
 };
 use eframe::egui::{self, Align, Key, Layout, Modifiers, RichText, ScrollArea, TextEdit};
@@ -8,7 +8,7 @@ use ironcalc::base::{
     expressions::utils::number_to_column,
 };
 use rustcel::{
-    book::{FilterColors, FilterTarget, GridRange},
+    book::{FilterColors, FilterTarget, GridRange, SortDirection, SortLevel, SortOrder},
     filter::{ColorFilterKind, DateGroup, FilterSelection, IconFilter},
     filter_picker::{FilterPicker, FilterPickerRow, MONTHS},
 };
@@ -102,7 +102,7 @@ enum AppearanceChoice {
     Icon(IconFilter),
 }
 
-fn icon_label(filter: IconFilter) -> String {
+pub(super) fn icon_label(filter: IconFilter) -> String {
     let Some(index) = filter.index else {
         return "Sem ícone".to_owned();
     };
@@ -123,6 +123,27 @@ fn icon_label(filter: IconFilter) -> String {
         ExcelIconSet::Flags => "3 bandeiras",
     };
     format!("{label} · {}/{}", index + 1, filter.set.count())
+}
+
+pub(super) fn icon_sample(ui: &mut egui::Ui, filter: IconFilter) {
+    let (sample, _) = ui.allocate_exact_size(egui::vec2(22., 16.), egui::Sense::hover());
+    if let Some(index) = filter.index {
+        let icon = ExcelIcon {
+            set: filter.set,
+            index,
+        };
+        let color = icon
+            .rgb()
+            .and_then(|rgb| egui::Color32::from_hex(rgb).ok())
+            .unwrap_or(INK);
+        grid_style::draw_icon(
+            ui.painter(),
+            &Icon::Excel(icon),
+            sample.center(),
+            13.,
+            color,
+        );
+    }
 }
 
 impl App {
@@ -218,27 +239,7 @@ impl App {
                         .show_rows(ui, 24., icons.len(), |ui, rows| {
                             for &filter in &icons[rows] {
                                 ui.horizontal(|ui| {
-                                    let (sample, _) = ui.allocate_exact_size(
-                                        egui::vec2(22., 16.),
-                                        egui::Sense::hover(),
-                                    );
-                                    if let Some(index) = filter.index {
-                                        let icon = ExcelIcon {
-                                            set: filter.set,
-                                            index,
-                                        };
-                                        let color = icon
-                                            .rgb()
-                                            .and_then(|rgb| egui::Color32::from_hex(rgb).ok())
-                                            .unwrap_or(INK);
-                                        grid_style::draw_icon(
-                                            ui.painter(),
-                                            &Icon::Excel(icon),
-                                            sample.center(),
-                                            13.,
-                                            color,
-                                        );
-                                    }
+                                    icon_sample(ui, filter);
                                     let choice = AppearanceChoice::Icon(filter);
                                     if ui
                                         .selectable_label(
@@ -687,11 +688,10 @@ impl App {
                         Ok(target) => self.apply_sort(
                             ctx,
                             target,
-                            SortKey {
+                            vec![SortLevel {
                                 column: cell.1,
-                                direction,
-                            },
-                            None,
+                                order: SortOrder::Value(direction),
+                            }],
                         ),
                         Err(error) => self.status = error,
                     }

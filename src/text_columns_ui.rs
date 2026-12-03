@@ -1,10 +1,17 @@
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use ironcalc::base::expressions::utils::number_to_column;
-use rustcel::book::{GridRange, TextSplit};
+use rustcel::book::{GridRange, SplitColumnFormat, SplitDateOrder, TextSplit};
 
 pub(super) enum SplitAction {
-    Prepare(TextSplit, (i32, i32), bool),
+    Prepare(TextSplit, (i32, i32), Vec<SplitColumnFormat>),
     Close,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Source,
+    Separators,
+    Formats,
 }
 
 pub(super) struct SplitDialog {
@@ -17,7 +24,9 @@ pub(super) struct SplitDialog {
     custom: String,
     quote: Option<char>,
     combine: bool,
-    as_text: bool,
+    step: Step,
+    active_field: usize,
+    formats: Vec<SplitColumnFormat>,
     destination: String,
 }
 
@@ -33,7 +42,9 @@ impl SplitDialog {
             custom: String::new(),
             quote: Some('"'),
             combine: false,
-            as_text: true,
+            step: Step::Source,
+            active_field: 0,
+            formats: Vec::new(),
             destination: format!("{}{}", number_to_column(source.left).unwrap(), source.top),
         }
     }
@@ -72,22 +83,30 @@ impl SplitDialog {
         let mut action = None;
         let modal = egui::Modal::new(egui::Id::new("texto_para_colunas")).show(ctx, |ui| {
             ui.set_width(536.);
+            let (step, title) = match self.step {
+                Step::Source => (1, "Tipo dos dados"),
+                Step::Separators => (2, "Separação dos campos"),
+                Step::Formats => (3, "Formatos e destino"),
+            };
             ui.heading("Texto para Colunas");
             let column = number_to_column(self.source.left).unwrap();
-            ui.label(format!(
-                "Origem {column}{}:{column}{}",
-                self.source.top, self.source.bottom
-            ));
-            let mut changed = false;
             ui.horizontal(|ui| {
-                changed |= ui
-                    .selectable_value(&mut self.fixed, false, "Delimitado")
-                    .changed();
-                changed |= ui
-                    .selectable_value(&mut self.fixed, true, "Largura fixa")
-                    .changed();
+                ui.label(format!("Etapa {step} de 3 · {title}"));
+                ui.separator();
+                ui.label(format!(
+                    "Origem {column}{}:{column}{}",
+                    self.source.top, self.source.bottom
+                ));
             });
-            if self.fixed {
+            let mut changed = false;
+            if self.step == Step::Source {
+                changed |= ui
+                    .radio_value(&mut self.fixed, false, "Delimitado")
+                    .changed();
+                changed |= ui
+                    .radio_value(&mut self.fixed, true, "Largura fixa")
+                    .changed();
+            } else if self.step == Step::Separators && self.fixed {
                 ui.label("Separar após estas posições");
                 changed |= ui
                     .add(
@@ -96,7 +115,7 @@ impl SplitDialog {
                             .desired_width(200.),
                     )
                     .changed();
-            } else {
+            } else if self.step == Step::Separators {
                 ui.horizontal_wrapped(|ui| {
                     for (checked, label) in self.separators.iter_mut().zip([
                         "Tabulação",
@@ -127,40 +146,101 @@ impl SplitDialog {
                     .checkbox(&mut self.combine, "Agrupar separadores consecutivos")
                     .changed();
             }
+            if changed {
+                self.formats.clear();
+                self.active_field = 0;
+            }
 
             ui.add_space(6.);
-            ui.label(RichText::new("Prévia").strong());
+            ui.label(
+                RichText::new(if self.step == Step::Formats {
+                    "Prévia · Selecione um campo para definir o formato"
+                } else {
+                    "Prévia"
+                })
+                .strong(),
+            );
             let options = self.options();
-            let preview = options.as_ref().map_err(Clone::clone).and_then(|split| {
-                self.sample
+            let preview = if self.step == Step::Source {
+                Ok(self
+                    .sample
                     .iter()
-                    .map(|(row, text)| split.split(text).map(|fields| (*row, fields)))
-                    .collect::<Result<Vec<_>, _>>()
-            });
-            let destination = super::go_to::cell(&self.destination, false);
+                    .map(|(row, text)| (*row, vec![text.clone()]))
+                    .collect())
+            } else {
+                options.as_ref().map_err(Clone::clone).and_then(|split| {
+                    self.sample
+                        .iter()
+                        .map(|(row, text)| split.split(text).map(|fields| (*row, fields)))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+            };
             match &preview {
-                Ok(rows) => preview_grid(ui, rows, destination.map(|(_, col)| col)),
+                Ok(rows) => {
+                    if self.step == Step::Formats {
+                        let width = rows
+                            .iter()
+                            .map(|(_, fields)| fields.len())
+                            .max()
+                            .unwrap_or(0);
+                        self.formats
+                            .resize(self.formats.len().max(width), SplitColumnFormat::General);
+                        if let Some(field) =
+                            preview_grid(ui, rows, Some((&self.formats, self.active_field)))
+                        {
+                            self.active_field = field;
+                        }
+                    } else {
+                        preview_grid(ui, rows, None);
+                    }
+                }
                 Err(error) => {
                     ui.colored_label(Color32::from_rgb(146, 44, 38), error);
                 }
             }
 
-            ui.add_space(7.);
-            ui.horizontal(|ui| {
-                ui.label("Destino");
-                changed |= ui
-                    .add(TextEdit::singleline(&mut self.destination).desired_width(77.))
-                    .changed();
-                ui.separator();
-                ui.label("Formato");
-                changed |= ui
-                    .selectable_value(&mut self.as_text, true, "Texto")
-                    .changed();
-                changed |= ui
-                    .selectable_value(&mut self.as_text, false, "Geral")
-                    .on_hover_text("Reconhece números e datas no formato da planilha.")
-                    .changed();
-            });
+            if self.step == Step::Formats {
+                ui.add_space(7.);
+                ui.horizontal(|ui| {
+                    ui.label("Destino");
+                    changed |= ui
+                        .add(TextEdit::singleline(&mut self.destination).desired_width(77.))
+                        .changed();
+                    ui.separator();
+                    ui.label("Campo");
+                    let mut field = self.active_field + 1;
+                    ui.add(egui::DragValue::new(&mut field).range(1..=16_384))
+                        .on_hover_text("Informe a posição do campo, mesmo além da prévia.");
+                    self.active_field = field - 1;
+                    let mut format = self
+                        .formats
+                        .get(self.active_field)
+                        .copied()
+                        .unwrap_or_default();
+                    ui.label("Formato");
+                    egui::ComboBox::from_id_salt("formato_do_campo")
+                        .selected_text(format.label())
+                        .show_ui(ui, |ui| {
+                            for option in [SplitColumnFormat::General, SplitColumnFormat::Text]
+                                .into_iter()
+                                .chain(SplitDateOrder::ALL.into_iter().map(SplitColumnFormat::Date))
+                                .chain([SplitColumnFormat::Skip])
+                            {
+                                if ui
+                                    .selectable_value(&mut format, option, option.label())
+                                    .changed()
+                                {
+                                    self.formats.resize(
+                                        self.formats.len().max(field),
+                                        SplitColumnFormat::General,
+                                    );
+                                    self.formats[self.active_field] = format;
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+            }
             if changed {
                 self.error = None;
             }
@@ -168,22 +248,47 @@ impl SplitDialog {
                 ui.colored_label(Color32::from_rgb(146, 44, 38), error);
             }
             ui.horizontal(|ui| {
+                if ui.button("Cancelar").clicked() {
+                    action = Some(SplitAction::Close);
+                }
+                if self.step != Step::Source && ui.button("Voltar").clicked() {
+                    self.step = match self.step {
+                        Step::Formats => Step::Separators,
+                        _ => Step::Source,
+                    };
+                    self.error = None;
+                    return;
+                }
+                if self.step != Step::Formats {
+                    if ui
+                        .add_enabled(preview.is_ok(), egui::Button::new("Avançar"))
+                        .clicked()
+                    {
+                        self.step = if self.step == Step::Source {
+                            Step::Separators
+                        } else {
+                            Step::Formats
+                        };
+                    }
+                    return;
+                }
                 if ui
-                    .add_enabled(preview.is_ok(), egui::Button::new("Converter"))
+                    .add_enabled(preview.is_ok(), egui::Button::new("Concluir"))
                     .clicked()
                 {
                     match (options, super::go_to::cell(&self.destination, false)) {
                         (Ok(options), Some(destination)) => {
-                            action = Some(SplitAction::Prepare(options, destination, self.as_text))
+                            action = Some(SplitAction::Prepare(
+                                options,
+                                destination,
+                                self.formats.clone(),
+                            ))
                         }
                         _ => {
                             self.error =
                                 Some("Digite a primeira célula do destino, como C2.".into())
                         }
                     }
-                }
-                if ui.button("Cancelar").clicked() {
-                    action = Some(SplitAction::Close);
                 }
             });
         });
@@ -199,7 +304,11 @@ fn qualifier(quote: Option<char>) -> &'static str {
     }
 }
 
-fn preview_grid(ui: &mut egui::Ui, rows: &[(i32, Vec<String>)], start: Option<i32>) {
+fn preview_grid(
+    ui: &mut egui::Ui,
+    rows: &[(i32, Vec<String>)],
+    formats: Option<(&[SplitColumnFormat], usize)>,
+) -> Option<usize> {
     const WIDTH: f32 = 120.;
     const HEIGHT: f32 = 25.;
     let columns = rows
@@ -207,6 +316,7 @@ fn preview_grid(ui: &mut egui::Ui, rows: &[(i32, Vec<String>)], start: Option<i3
         .map(|(_, fields)| fields.len())
         .max()
         .unwrap_or(0);
+    let mut selected = None;
     egui::ScrollArea::horizontal()
         .max_width(536.)
         .show_viewport(ui, |ui, view| {
@@ -220,10 +330,10 @@ fn preview_grid(ui: &mut egui::Ui, rows: &[(i32, Vec<String>)], start: Option<i3
             for column in first..last {
                 let heading = if column == 0 {
                     "Linha".into()
+                } else if let Some((formats, _)) = formats {
+                    format!("{} · {}", column, formats[column - 1].label())
                 } else {
-                    start
-                        .and_then(|start| number_to_column(start + column as i32 - 1))
-                        .unwrap_or_else(|| format!("Campo {column}"))
+                    format!("Campo {column}")
                 };
                 for index in 0..=rows.len() {
                     let text = match (index, column) {
@@ -239,7 +349,11 @@ fn preview_grid(ui: &mut egui::Ui, rows: &[(i32, Vec<String>)], start: Option<i3
                         origin + egui::vec2(column as f32 * WIDTH, index as f32 * HEIGHT),
                         egui::vec2(WIDTH, HEIGHT),
                     );
-                    let background = if index == 0 {
+                    let active =
+                        column > 0 && formats.is_some_and(|(_, active)| active + 1 == column);
+                    let background = if active {
+                        Color32::from_rgb(218, 235, 226)
+                    } else if index == 0 {
                         super::workspace_ui::HEADER
                     } else if index % 2 == 0 {
                         super::workspace_ui::TABLE_STRIPE
@@ -259,7 +373,17 @@ fn preview_grid(ui: &mut egui::Ui, rows: &[(i32, Vec<String>)], start: Option<i3
                     let point =
                         egui::pos2(rect.left() + 6., rect.center().y - galley.size().y / 2.);
                     ui.painter().galley(point, galley, super::INK);
-                    if !text.is_empty() {
+                    if column > 0 && formats.is_some() {
+                        let response = ui.interact(
+                            rect,
+                            ui.id().with(("campo", column, index)),
+                            egui::Sense::click(),
+                        );
+                        if response.clicked() {
+                            selected = Some(column - 1);
+                        }
+                        response.on_hover_text(text);
+                    } else if !text.is_empty() {
                         ui.interact(
                             rect,
                             ui.id().with(("previa", column, index)),
@@ -270,4 +394,5 @@ fn preview_grid(ui: &mut egui::Ui, rows: &[(i32, Vec<String>)], start: Option<i3
                 }
             }
         });
+    selected
 }

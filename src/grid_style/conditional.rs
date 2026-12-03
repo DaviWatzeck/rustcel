@@ -121,7 +121,7 @@ fn draw_icons(
     step * count as f32 + 2.
 }
 
-pub(crate) fn draw_icon(painter: &Painter, icon: &Icon, center: Pos2, size: f32, color: Color32) {
+pub fn draw_icon(painter: &Painter, icon: &Icon, center: Pos2, size: f32, color: Color32) {
     let icon = match icon {
         Icon::Excel(icon) => {
             let Some(symbol) = icon.symbol() else { return };

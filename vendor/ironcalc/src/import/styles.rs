@@ -12,6 +12,13 @@ use crate::error::XlsxError;
 
 use super::util::{get_attribute, get_bool, get_bool_false, get_color_indexed, get_number};
 
+fn read_text_rotation(node: &XmlNode) -> u8 {
+    node.attribute("textRotation")
+        .and_then(|value| value.parse().ok())
+        .filter(|value| matches!(value, 0..=180 | 255))
+        .unwrap_or_default()
+}
+
 /// Reads the workbook's `<colors><indexedColors>` palette override (OOXML §18.8.27) from the
 /// styleSheet root as `#RRGGBB` strings positioned by index. Returns `None` when the file
 /// supplies no override (the common case), so callers keep the legacy default indexed palette.
@@ -61,6 +68,7 @@ fn get_border(
             Some("medium") => BorderStyle::Medium,
             Some("thick") => BorderStyle::Thick,
             Some("double") => BorderStyle::Double,
+            Some("dotted") => BorderStyle::Dotted,
             Some("slantdashdot") => BorderStyle::SlantDashDot,
             Some("mediumdashed") => BorderStyle::MediumDashed,
             Some("mediumdashdot") => BorderStyle::MediumDashDot,
@@ -85,6 +93,18 @@ fn get_border(
         return Ok(None);
     }
     Ok(Some(BorderItem { style, color }))
+}
+
+fn read_border(node: &XmlNode, theme: &Theme, indexed: Option<&[String]>) -> Result<Border, XlsxError> {
+    Ok(Border {
+        diagonal_up: get_bool_false(node, "diagonalUp"),
+        diagonal_down: get_bool_false(node, "diagonalDown"),
+        left: get_border(node, "left", theme, indexed)?,
+        right: get_border(node, "right", theme, indexed)?,
+        top: get_border(node, "top", theme, indexed)?,
+        bottom: get_border(node, "bottom", theme, indexed)?,
+        diagonal: get_border(node, "diagonal", theme, indexed)?,
+    })
 }
 
 pub(super) fn load_styles<R: Read + std::io::Seek>(
@@ -252,22 +272,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .filter(|n| n.has_tag_name("borders"))
         .collect::<Vec<&XmlNode>>()[0];
     for border in border_nodes.children() {
-        let diagonal_up = get_bool_false(border, "diagonal_up");
-        let diagonal_down = get_bool_false(border, "diagonal_down");
-        let left = get_border(border, "left", theme, indexed)?;
-        let right = get_border(border, "right", theme, indexed)?;
-        let top = get_border(border, "top", theme, indexed)?;
-        let bottom = get_border(border, "bottom", theme, indexed)?;
-        let diagonal = get_border(border, "diagonal", theme, indexed)?;
-        borders.push(Border {
-            diagonal_up,
-            diagonal_down,
-            left,
-            right,
-            top,
-            bottom,
-            diagonal,
-        });
+        borders.push(read_border(border, theme, indexed)?);
     }
 
     let mut cell_style_xfs = Vec::new();
@@ -360,6 +365,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         let alignment = if alignment_nodes.len() == 1 {
             let alignment_node = alignment_nodes[0];
             let wrap_text = get_bool_false(alignment_node, "wrapText");
+            let text_rotation = read_text_rotation(alignment_node);
 
             let horizontal = match alignment_node.attribute("horizontal") {
                 Some("center") => HorizontalAlignment::Center,
@@ -390,6 +396,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
                 horizontal,
                 vertical,
                 wrap_text,
+                text_rotation,
             })
         } else {
             None
@@ -521,20 +528,7 @@ pub(super) fn parse_dxf(
                 }
             }
             "border" => {
-                let left = get_border(child, "left", theme, indexed)?;
-                let right = get_border(child, "right", theme, indexed)?;
-                let top = get_border(child, "top", theme, indexed)?;
-                let bottom = get_border(child, "bottom", theme, indexed)?;
-                let diagonal = get_border(child, "diagonal", theme, indexed)?;
-                border = Some(Border {
-                    diagonal_up: false,
-                    diagonal_down: false,
-                    left,
-                    right,
-                    top,
-                    bottom,
-                    diagonal,
-                });
+                border = Some(read_border(child, theme, indexed)?);
             }
             "numFmt" => {
                 let num_fmt_id = get_number(child, "numFmtId");
@@ -563,6 +557,7 @@ pub(super) fn parse_dxf(
                     horizontal,
                     vertical,
                     wrap_text,
+                    text_rotation: read_text_rotation(child),
                 });
             }
             _ => {}

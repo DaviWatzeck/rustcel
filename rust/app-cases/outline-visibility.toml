@@ -1,0 +1,4 @@
+bin.name = "rustcel-case"
+args = ["outline-visibility"]
+status.code = 0
+fs.sandbox = true

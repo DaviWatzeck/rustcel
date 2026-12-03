@@ -203,7 +203,7 @@ impl TextBound {
         })
     }
 
-    fn matches(&self, value: &CellValue, formatted: Option<&str>) -> bool {
+    pub(crate) fn matches(&self, value: &CellValue, formatted: Option<&str>) -> bool {
         let text = match value {
             CellValue::String(text) => Some(text.trim_matches(' ')),
             CellValue::None if !self.wildcard => Some(""),
@@ -372,7 +372,7 @@ impl FilterCondition {
     }
 }
 
-fn number(raw: &str) -> Result<f64, String> {
+pub(crate) fn number(raw: &str) -> Result<f64, String> {
     raw.trim()
         .replace(',', ".")
         .parse::<f64>()
@@ -381,7 +381,7 @@ fn number(raw: &str) -> Result<f64, String> {
         .ok_or_else(|| "Digite um número, por exemplo 125,50.".into())
 }
 
-fn date(raw: &str) -> Result<f64, String> {
+pub(crate) fn date(raw: &str) -> Result<f64, String> {
     fn parse(raw: &str, separator: char, year_first: bool) -> Option<f64> {
         let mut parts = raw.split(separator);
         let first = parts.next()?;

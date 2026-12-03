@@ -4,7 +4,7 @@ use ironcalc::base::{
     expressions::utils::number_to_column,
     types::Color,
 };
-use rustcel::book::{Book, GridRange, ValueRule};
+use rustcel::book::{Book, CellAreas, GridRange, HighlightCondition, HighlightRule};
 
 pub(super) enum ConditionalDialog {
     New(HighlightDialog),
@@ -18,19 +18,29 @@ pub(super) enum ConditionalDialog {
 }
 
 pub(super) enum ConditionalAction {
-    Apply(ValueRule, (Color, Color)),
+    Apply(HighlightRule, (Color, Color)),
     OpenEdit(usize),
-    Save(usize, ValueRule, Option<(Color, Color)>),
+    Save(usize, HighlightRule, Option<(Color, Color)>),
     Move(usize, bool),
     Remove(usize),
     Close,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HighlightMode {
+    Value,
+    Frequency,
+    Formula,
+}
+
 pub(super) struct HighlightDialog {
     range: String,
+    mode: HighlightMode,
     operator: ValueOperator,
     first: String,
     second: String,
+    unique: bool,
+    formula: String,
     palette: Option<usize>,
     stop_if_true: bool,
     focus: bool,
@@ -83,33 +93,54 @@ fn range_label(range: GridRange) -> String {
 }
 
 impl ConditionalDialog {
-    pub(super) fn highlight(range: GridRange) -> Self {
-        Self::New(HighlightDialog {
-            range: range_label(range),
-            operator: ValueOperator::GreaterThan,
-            first: String::new(),
-            second: String::new(),
-            palette: Some(0),
-            stop_if_true: false,
-            focus: true,
-            error: None,
-        })
+    pub(super) fn highlight(
+        range: GridRange,
+        areas: Option<&CellAreas>,
+        mode: HighlightMode,
+    ) -> Self {
+        let range = areas.map_or_else(
+            || range_label(range),
+            |areas| {
+                areas
+                    .rectangles()
+                    .map(range_label)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            },
+        );
+        Self::New(HighlightDialog::new(range, mode))
     }
 
-    pub(super) fn edit(index: usize, rule: ValueRule) -> Self {
-        let number = |value: f64| value.to_string().replace('.', ",");
-        Self::Edit {
-            index,
-            draft: HighlightDialog {
-                range: rule.range,
-                operator: rule.operator,
-                first: number(rule.first),
-                second: rule.second.map(number).unwrap_or_default(),
-                palette: None,
-                stop_if_true: rule.stop_if_true,
-                focus: true,
-                error: None,
-            },
+    pub(super) fn edit(index: usize, rule: HighlightRule) -> Self {
+        let mode = match &rule.condition {
+            HighlightCondition::Value { .. } => HighlightMode::Value,
+            HighlightCondition::Duplicate | HighlightCondition::Unique => HighlightMode::Frequency,
+            HighlightCondition::Formula(_) => HighlightMode::Formula,
+        };
+        let mut draft = HighlightDialog::new(rule.range, mode);
+        draft.palette = None;
+        draft.stop_if_true = rule.stop_if_true;
+        match rule.condition {
+            HighlightCondition::Value {
+                operator,
+                first,
+                second,
+            } => {
+                let number = |value: f64| value.to_string().replace('.', ",");
+                draft.operator = operator;
+                draft.first = number(first);
+                draft.second = second.map(number).unwrap_or_default();
+            }
+            HighlightCondition::Formula(formula) => draft.formula = formula,
+            HighlightCondition::Unique => draft.unique = true,
+            HighlightCondition::Duplicate => {}
+        }
+        Self::Edit { index, draft }
+    }
+
+    pub(super) fn report_error(&mut self, error: String) {
+        if let Self::New(draft) | Self::Edit { draft, .. } = self {
+            draft.error = Some(error);
         }
     }
 
@@ -133,6 +164,134 @@ impl ConditionalDialog {
 }
 
 impl HighlightDialog {
+    fn new(range: String, mode: HighlightMode) -> Self {
+        Self {
+            range,
+            mode,
+            operator: ValueOperator::GreaterThan,
+            first: String::new(),
+            second: String::new(),
+            unique: false,
+            formula: String::new(),
+            palette: Some(if mode == HighlightMode::Frequency {
+                2
+            } else {
+                0
+            }),
+            stop_if_true: false,
+            focus: true,
+            error: None,
+        }
+    }
+
+    fn condition(&self) -> Result<HighlightCondition, String> {
+        let number = |input: &str| {
+            input
+                .trim()
+                .replace(',', ".")
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| "Informe os valores numéricos da regra.".to_owned())
+        };
+        Ok(match self.mode {
+            HighlightMode::Value => HighlightCondition::Value {
+                operator: self.operator.clone(),
+                first: number(&self.first)?,
+                second: self
+                    .two_limits()
+                    .then(|| number(&self.second))
+                    .transpose()?,
+            },
+            HighlightMode::Frequency if self.unique => HighlightCondition::Unique,
+            HighlightMode::Frequency => HighlightCondition::Duplicate,
+            HighlightMode::Formula => {
+                let formula = self.formula.trim();
+                if formula
+                    .strip_prefix('=')
+                    .is_none_or(|body| body.trim().is_empty())
+                {
+                    return Err("Digite uma fórmula começando com =.".into());
+                }
+                HighlightCondition::Formula(formula.to_owned())
+            }
+        })
+    }
+
+    fn show_numeric_condition(&mut self, ui: &mut egui::Ui) -> bool {
+        ui.label("Realçar quando o valor for");
+        egui::ComboBox::from_id_salt("operador_condicional")
+            .width(200.)
+            .selected_text(operator_label(&self.operator))
+            .show_ui(ui, |ui| {
+                for operator in OPERATORS {
+                    let name = operator_label(&operator);
+                    ui.selectable_value(&mut self.operator, operator, name);
+                }
+            });
+        let two = self.two_limits();
+        ui.horizontal(|ui| {
+            let first = ui.add(
+                TextEdit::singleline(&mut self.first)
+                    .desired_width(133.)
+                    .hint_text(if two {
+                        "Primeiro limite"
+                    } else {
+                        "Valor numérico"
+                    }),
+            );
+            if std::mem::take(&mut self.focus) {
+                first.request_focus();
+            }
+            if first.changed() {
+                self.error = None;
+            }
+            let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if two {
+                let last = ui.add(
+                    TextEdit::singleline(&mut self.second)
+                        .desired_width(133.)
+                        .hint_text("Segundo limite"),
+                );
+                if last.changed() {
+                    self.error = None;
+                }
+                enter && last.lost_focus()
+            } else {
+                enter && first.lost_focus()
+            }
+        })
+        .inner
+    }
+
+    fn show_condition(&mut self, ui: &mut egui::Ui) -> bool {
+        match self.mode {
+            HighlightMode::Value => self.show_numeric_condition(ui),
+            HighlightMode::Frequency => {
+                ui.label("Realçar valores");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.unique, false, "Duplicados");
+                    ui.radio_value(&mut self.unique, true, "Exclusivos");
+                });
+                false
+            }
+            HighlightMode::Formula => {
+                ui.label("Realçar quando a fórmula for verdadeira");
+                let response = ui.add(
+                    TextEdit::singleline(&mut self.formula)
+                        .desired_width(329.)
+                        .hint_text("=$A2>100"),
+                );
+                if std::mem::take(&mut self.focus) {
+                    response.request_focus();
+                }
+                if response.changed() {
+                    self.error = None;
+                }
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+            }
+        }
+    }
     fn two_limits(&self) -> bool {
         matches!(
             self.operator,
@@ -143,9 +302,14 @@ impl HighlightDialog {
     fn show(&mut self, ctx: &egui::Context, index: Option<usize>) -> Option<ConditionalAction> {
         let mut apply = false;
         let mut cancel = false;
-        let modal = egui::Modal::new(egui::Id::new("regra_por_valor")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::new("editar_regra_condicional")).show(ctx, |ui| {
             ui.set_width(348.);
-            ui.heading(if index.is_some() { "Editar regra numérica" } else { "Realçar por valor" });
+            ui.heading(match (index.is_some(), self.mode) {
+                (true, _) => "Editar regra de formatação",
+                (false, HighlightMode::Value) => "Realçar por valor",
+                (false, HighlightMode::Frequency) => "Valores duplicados ou exclusivos",
+                (false, HighlightMode::Formula) => "Nova regra por fórmula",
+            });
             ui.horizontal(|ui| {
                 ui.label("Aplica-se a");
                 if ui.add(TextEdit::singleline(&mut self.range).desired_width(200.)).changed() {
@@ -153,47 +317,7 @@ impl HighlightDialog {
                 }
             });
             ui.add_space(6.);
-            ui.label("Realçar quando o valor for");
-            egui::ComboBox::from_id_salt("operador_condicional")
-                .width(200.)
-                .selected_text(operator_label(&self.operator))
-                .show_ui(ui, |ui| {
-                    for operator in OPERATORS {
-                        let name = operator_label(&operator);
-                        ui.selectable_value(&mut self.operator, operator, name);
-                    }
-                });
-            let two = self.two_limits();
-            ui.horizontal(|ui| {
-                let first = ui.add(
-                    TextEdit::singleline(&mut self.first)
-                        .desired_width(133.)
-                        .hint_text(if two {
-                            "Primeiro limite"
-                        } else {
-                            "Valor numérico"
-                        }),
-                );
-                if std::mem::take(&mut self.focus) {
-                    first.request_focus();
-                }
-                if first.changed() {
-                    self.error = None;
-                }
-                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                apply |= !two && enter && first.lost_focus();
-                if two {
-                    let last = ui.add(
-                        TextEdit::singleline(&mut self.second)
-                            .desired_width(133.)
-                            .hint_text("Segundo limite"),
-                    );
-                    if last.changed() {
-                        self.error = None;
-                    }
-                    apply |= enter && last.lost_focus();
-                }
-            });
+            apply |= self.show_condition(ui);
             ui.add_space(6.);
             ui.label("Estilo do realce");
             if index.is_some() && ui.selectable_label(self.palette.is_none(), "Manter o formato atual").clicked() {
@@ -234,48 +358,32 @@ impl HighlightDialog {
             return Some(ConditionalAction::Close);
         }
         if apply {
-            let number = |input: &str| {
-                input
-                    .trim()
-                    .replace(',', ".")
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|value| value.is_finite())
-            };
-            let first = number(&self.first);
-            let second = self.two_limits().then(|| number(&self.second)).flatten();
-            if let Some(first) = first
-                && (!self.two_limits() || second.is_some())
-            {
-                let range = match ValueRule::normalize_range(&self.range) {
-                    Ok(range) => range,
-                    Err(error) => {
-                        self.error = Some(error);
-                        return None;
-                    }
-                };
-                let colors = self.palette.map(|index| {
-                    let (_, fill, text) = PALETTES[index];
-                    (
-                        Color::from_rgb(fill).unwrap(),
-                        Color::from_rgb(text).unwrap(),
-                    )
-                });
-                let rule = ValueRule {
-                    range,
-                    operator: self.operator.clone(),
-                    first,
-                    second,
+            let rule = self.condition().and_then(|condition| {
+                Ok(HighlightRule {
+                    range: HighlightRule::normalize_range(&self.range)?,
+                    condition,
                     stop_if_true: self.stop_if_true,
-                };
-                return Some(match index {
-                    Some(index) => ConditionalAction::Save(index, rule, colors),
-                    None => {
-                        ConditionalAction::Apply(rule, colors.expect("new rules have a palette"))
-                    }
-                });
+                })
+            });
+            match rule {
+                Ok(rule) => {
+                    let colors = self.palette.map(|index| {
+                        let (_, fill, text) = PALETTES[index];
+                        (
+                            Color::from_rgb(fill).unwrap(),
+                            Color::from_rgb(text).unwrap(),
+                        )
+                    });
+                    return Some(match index {
+                        Some(index) => ConditionalAction::Save(index, rule, colors),
+                        None => ConditionalAction::Apply(
+                            rule,
+                            colors.expect("new rules have a palette"),
+                        ),
+                    });
+                }
+                Err(error) => self.error = Some(error),
             }
-            self.error = Some("Informe um número para cada limite, como 10,5.".into());
         }
         None
     }
@@ -338,9 +446,18 @@ fn show_manager(
                                     CfRule::CellIs {
                                         stop_if_true: true,
                                         ..
+                                    } | CfRule::Formula {
+                                        stop_if_true: true,
+                                        ..
+                                    } | CfRule::DuplicateValues {
+                                        stop_if_true: true,
+                                        ..
+                                    } | CfRule::UniqueValues {
+                                        stop_if_true: true,
+                                        ..
                                     }
                                 ) {
-                                    ui.label("Para se verdadeiro");
+                                    ui.label("Parar se verdadeiro");
                                 }
                             });
                             ui.separator();
@@ -353,12 +470,18 @@ fn show_manager(
                 let priority = rules[position].priority;
                 let up = rules.iter().any(|rule| rule.priority > priority);
                 let down = rules.iter().any(|rule| rule.priority < priority);
-                let numeric = book.value_conditional_rule(sheet, index).is_some();
+                let rule = &rules[position].cf_rule;
+                let can_edit = matches!(
+                    rule,
+                    CfRule::Formula { .. }
+                        | CfRule::DuplicateValues { .. }
+                        | CfRule::UniqueValues { .. }
+                ) || book.value_conditional_rule(sheet, index).is_some();
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(editable && numeric, egui::Button::new("Editar regra"))
+                        .add_enabled(editable && can_edit, egui::Button::new("Editar regra"))
                         .on_disabled_hover_text(
-                            "A edição aceita regras com limites numéricos fixos.",
+                            "A edição aceita regras por valor, por fórmula e por frequência.",
                         )
                         .clicked()
                     {

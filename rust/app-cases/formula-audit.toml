@@ -1,0 +1,4 @@
+bin.name = "rustcel-case"
+args = ["formula-audit"]
+status.code = 0
+fs.sandbox = true

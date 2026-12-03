@@ -316,6 +316,9 @@ fn scope_label(book: &Book, scope: Option<u32>) -> &str {
 
 impl App {
     pub(crate) fn open_names(&mut self, create: bool) {
+        if create && !self.require_single_area() {
+            return;
+        }
         let Some(book) = &self.model else { return };
         let worksheet = &book.workbook.worksheets[self.sheet as usize];
         let reference = absolute_name_reference(&worksheet.name, self.selection());

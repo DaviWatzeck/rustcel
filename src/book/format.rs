@@ -1,6 +1,6 @@
 use super::{Book, GridRange, Result};
 use ironcalc::base::types::{
-    BorderItem, BorderStyle, Cell, Color, FontScheme, HorizontalAlignment, Style,
+    BorderItem, BorderStyle, Cell, Color, FontScheme, HorizontalAlignment, Style, Worksheet,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -123,6 +123,33 @@ pub enum CellBorders {
     None,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextOrientation {
+    Degrees(i16),
+    Stacked,
+}
+
+impl TextOrientation {
+    pub fn from_xlsx(value: u8) -> Self {
+        match value {
+            255 => Self::Stacked,
+            0..=90 => Self::Degrees(i16::from(value)),
+            91..=180 => Self::Degrees(90 - i16::from(value)),
+            _ => Self::Degrees(0),
+        }
+    }
+
+    fn to_xlsx(self) -> Result<u8> {
+        match self {
+            Self::Degrees(angle @ 0..=90) => Ok(angle as u8),
+            Self::Degrees(angle @ -90..=-1) => Ok((90 - angle) as u8),
+            Self::Stacked => Ok(255),
+            _ => Err("Informe um ângulo entre −90° e 90°.".into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct FormatPatch {
@@ -135,6 +162,7 @@ pub struct FormatPatch {
     pub italic: Option<bool>,
     pub underline: Option<bool>,
     pub alignment: Option<HorizontalAlignment>,
+    pub orientation: Option<TextOrientation>,
     /// Empty string removes the fill. An RGB value uses #RRGGBB.
     pub fill: Option<String>,
     /// Empty string restores automatic font color.
@@ -152,6 +180,7 @@ impl FormatPatch {
             && self.italic.is_none()
             && self.underline.is_none()
             && self.alignment.is_none()
+            && self.orientation.is_none()
             && self.fill.is_none()
             && self.text_color.is_none()
     }
@@ -162,6 +191,7 @@ impl FormatPatch {
         number: Option<&str>,
         fill: Option<&Color>,
         text: Option<&Color>,
+        rotation: Option<u8>,
     ) {
         if let Some(number) = number {
             style.num_fmt = number.to_owned();
@@ -214,6 +244,12 @@ impl FormatPatch {
                 .get_or_insert_with(Default::default)
                 .horizontal = alignment.clone();
         }
+        if let Some(rotation) = rotation {
+            style
+                .alignment
+                .get_or_insert_with(Default::default)
+                .text_rotation = rotation;
+        }
         if let Some(fill) = fill {
             style.fill.color = fill.clone();
         }
@@ -236,7 +272,52 @@ pub struct StyleEdit {
     applied: bool,
 }
 
+pub(super) struct GridStyles {
+    rows: HashMap<i32, i32>,
+    columns: Vec<i32>,
+}
+
+impl GridStyles {
+    pub(super) fn new(
+        worksheet: &Worksheet,
+        range: GridRange,
+        columns: impl IntoIterator<Item = i32>,
+    ) -> Result<Self> {
+        let rows = worksheet
+            .rows
+            .iter()
+            .filter(|row| row.custom_format && (range.top..=range.bottom).contains(&row.r))
+            .map(|row| (row.r, row.s))
+            .collect();
+        let columns = columns
+            .into_iter()
+            .map(|column| {
+                worksheet
+                    .get_column_style(column)
+                    .map(Option::unwrap_or_default)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { rows, columns })
+    }
+
+    pub(super) fn inherited(&self, row: i32, column_offset: usize) -> i32 {
+        self.rows
+            .get(&row)
+            .copied()
+            .unwrap_or(self.columns[column_offset])
+    }
+}
+
 impl StyleEdit {
+    fn new(sheet: u32) -> Self {
+        Self {
+            sheet,
+            cells: Vec::new(),
+            originally_empty_rows: Vec::new(),
+            applied: false,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.cells.len()
     }
@@ -248,18 +329,22 @@ impl StyleEdit {
     pub fn swap(&mut self, book: &mut Book) {
         let data = &mut book.model.workbook.worksheets[self.sheet as usize].sheet_data;
         for entry in &mut self.cells {
-            let current = data
-                .cell(entry.row, entry.column)
-                .map(|cell| cell.get_style());
-            if let Some(index) = std::mem::replace(&mut entry.alternate, current) {
-                if let Some(cell) = data.cell_mut(entry.row, entry.column) {
-                    cell.set_style(index);
-                } else {
-                    data.set_cell(entry.row, entry.column, Cell::EmptyCell { s: index });
-                }
-            } else {
-                data.remove_cell(entry.row, entry.column);
-            }
+            entry.alternate = match entry.alternate {
+                Some(index) => match data.cell_mut(entry.row, entry.column) {
+                    Some(cell) => {
+                        let previous = cell.get_style();
+                        cell.set_style(index);
+                        Some(previous)
+                    }
+                    None => {
+                        data.set_cell(entry.row, entry.column, Cell::EmptyCell { s: index });
+                        None
+                    }
+                },
+                None => data
+                    .remove_cell(entry.row, entry.column)
+                    .map(|cell| cell.get_style()),
+            };
         }
         if self.applied {
             for &row in &self.originally_empty_rows {
@@ -279,13 +364,26 @@ impl Book {
         range: GridRange,
         patch: &FormatPatch,
     ) -> Result<StyleEdit> {
-        if !(1..=range.bottom).contains(&range.top)
-            || range.bottom > 1_048_576
-            || !(1..=range.right).contains(&range.left)
-            || range.right > 16_384
-        {
-            return Err("O intervalo ultrapassa os limites da planilha.".into());
-        }
+        self.format_cells(sheet, range, None, patch)
+    }
+
+    pub fn format_cell_areas(
+        &mut self,
+        sheet: u32,
+        areas: &super::CellAreas,
+        patch: &FormatPatch,
+    ) -> Result<StyleEdit> {
+        self.format_cells(sheet, areas.bounds(), Some(areas), patch)
+    }
+
+    fn format_cells(
+        &mut self,
+        sheet: u32,
+        range: GridRange,
+        areas: Option<&super::CellAreas>,
+        patch: &FormatPatch,
+    ) -> Result<StyleEdit> {
+        range.validate()?;
         if patch
             .font_size
             .is_some_and(|size| !(6..=72).contains(&size))
@@ -300,6 +398,10 @@ impl Book {
             return Err("Informe o nome da fonte.".into());
         }
         let number = patch.number.as_ref().map(NumberFormat::code).transpose()?;
+        let rotation = patch
+            .orientation
+            .map(TextOrientation::to_xlsx)
+            .transpose()?;
         let color = |input: &str| -> Result<Color> {
             if input.is_empty() {
                 Ok(Color::None)
@@ -309,91 +411,100 @@ impl Book {
         };
         let fill = patch.fill.as_deref().map(color).transpose()?;
         let text = patch.text_color.as_deref().map(color).transpose()?;
-        let worksheet = self.model.workbook.worksheet(sheet)?;
-        let mut edit = StyleEdit {
-            sheet,
-            cells: Vec::new(),
-            originally_empty_rows: Vec::new(),
-            applied: false,
-        };
         if patch.is_empty() {
-            return Ok(edit);
+            self.workbook.worksheet(sheet)?;
+            return Ok(StyleEdit::new(sheet));
         }
-        let width = range.right - range.left + 1;
-        let height = range.bottom - range.top + 1;
+        let mut styles = HashMap::new();
+        let style = |book: &mut Self, row, column, old_style| {
+            if let Some(&index) = styles.get(&old_style) {
+                return Ok(index);
+            }
+            let old = book.model.get_style_for_cell(sheet, row, column)?;
+            let mut style = old.clone();
+            patch.apply(
+                &mut style,
+                number.as_deref(),
+                fill.as_ref(),
+                text.as_ref(),
+                rotation,
+            );
+            let index = if style == old {
+                old_style
+            } else {
+                let styles = &mut book.model.workbook.styles;
+                styles
+                    .get_style_index(&style)
+                    .unwrap_or_else(|| styles.create_new_style(&style))
+            };
+            styles.insert(old_style, index);
+            Ok(index)
+        };
+        if let Some(areas) = areas {
+            self.restyle_cells(sheet, range, areas.coordinates(), style)
+        } else {
+            self.restyle_grid(sheet, range, None, style)
+        }
+    }
+
+    pub(super) fn restyle_grid(
+        &mut self,
+        sheet: u32,
+        range: GridRange,
+        includes: Option<&dyn Fn(i32, i32) -> bool>,
+        desired_style: impl FnMut(&mut Self, i32, i32, i32) -> Result<i32>,
+    ) -> Result<StyleEdit> {
+        let worksheet = self.workbook.worksheet(sheet)?;
         for merged in &worksheet.merged_cells {
-            if merged.intersects(range.top, range.left, width, height)
-                && (merged.row < range.top
-                    || merged.column < range.left
-                    || merged.last_row() > range.bottom
-                    || merged.last_column() > range.right)
-            {
+            let merged = GridRange::between(
+                (merged.row, merged.column),
+                (merged.last_row(), merged.last_column()),
+            );
+            let Some(overlap) = range.intersection(merged) else {
+                continue;
+            };
+            if includes.is_some_and(|filter| overlap.all(|row, col| !filter(row, col))) {
+                continue;
+            }
+            if overlap != merged || includes.is_some_and(|filter| !overlap.all(filter)) {
                 return Err("Inclua toda a área da célula mesclada para formatá-la.".into());
             }
         }
-        let row_styles: HashMap<_, _> = worksheet
-            .rows
-            .iter()
-            .filter(|row| row.custom_format)
-            .map(|row| (row.r, row.s))
-            .collect();
-        let column_styles: Vec<_> = (range.left..=range.right)
-            .map(|column| {
-                worksheet
-                    .cols
-                    .iter()
-                    .find(|item| (item.min..=item.max).contains(&column))
-                    .and_then(|item| item.style)
-                    .unwrap_or_default()
-            })
-            .collect();
+        let cells = (range.top..=range.bottom)
+            .flat_map(|row| (range.left..=range.right).map(move |column| (row, column)))
+            .filter(|&(row, column)| includes.is_none_or(|filter| filter(row, column)));
+        self.restyle_cells(sheet, range, cells, desired_style)
+    }
+
+    fn restyle_cells(
+        &mut self,
+        sheet: u32,
+        range: GridRange,
+        cells: impl Iterator<Item = (i32, i32)>,
+        mut desired_style: impl FnMut(&mut Self, i32, i32, i32) -> Result<i32>,
+    ) -> Result<StyleEdit> {
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let mut edit = StyleEdit::new(sheet);
+        let styles = GridStyles::new(worksheet, range, range.left..=range.right)?;
         edit.originally_empty_rows = worksheet
             .sheet_data
-            .rows()
-            .into_iter()
+            .row_indices()
             .filter(|row| {
-                (range.top..=range.bottom).contains(row)
-                    && worksheet
-                        .sheet_data
-                        .cells_in_row_between(*row, 1, 16_384)
-                        .next()
-                        .is_none()
+                (range.top..=range.bottom).contains(row) && worksheet.sheet_data.has_empty_row(*row)
             })
             .collect();
-        let mut styles = HashMap::new();
-        for row in range.top..=range.bottom {
-            let row_style = row_styles.get(&row).copied();
-            for (offset, &column_style) in column_styles.iter().enumerate() {
-                let column = range.left + offset as i32;
-                let old_style = self.model.workbook.worksheets[sheet as usize]
-                    .cell(row, column)
-                    .map(|cell| cell.get_style())
-                    .or(row_style)
-                    .unwrap_or(column_style);
-                let index = if let Some(&index) = styles.get(&old_style) {
-                    index
-                } else {
-                    let old = self.model.get_style_for_cell(sheet, row, column)?;
-                    let mut style = old.clone();
-                    patch.apply(&mut style, number.as_deref(), fill.as_ref(), text.as_ref());
-                    let index = if style == old {
-                        old_style
-                    } else {
-                        let styles = &mut self.model.workbook.styles;
-                        styles
-                            .get_style_index(&style)
-                            .unwrap_or_else(|| styles.create_new_style(&style))
-                    };
-                    styles.insert(old_style, index);
-                    index
-                };
-                if index != old_style {
-                    edit.cells.push(StyleChange {
-                        row,
-                        column,
-                        alternate: Some(index),
-                    });
-                }
+        for (row, column) in cells {
+            let offset = (column - range.left) as usize;
+            let old_style = self.model.workbook.worksheets[sheet as usize]
+                .cell(row, column)
+                .map_or_else(|| styles.inherited(row, offset), |cell| cell.get_style());
+            let index = desired_style(self, row, column, old_style)?;
+            if index != old_style {
+                edit.cells.push(StyleChange {
+                    row,
+                    column,
+                    alternate: Some(index),
+                });
             }
         }
         edit.swap(self);
@@ -403,6 +514,79 @@ impl Book {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn orientation_combines_with_existing_style_and_validates_before_edit() {
+        let target = GridRange::between((1, 1), (1, 2));
+        let mut book = crate::book::blank();
+        book.paste_text(0, (1, 1), "Cabeçalho\t=20+22").unwrap();
+        book.format_grid(
+            0,
+            target,
+            &FormatPatch {
+                bold: Some(true),
+                alignment: Some(HorizontalAlignment::Right),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let orientation = |book: &Book, column| {
+            let style = book.get_style_for_cell(0, 1, column).unwrap();
+            assert!(style.font.b);
+            let alignment = style.alignment.unwrap();
+            assert_eq!(alignment.horizontal, HorizontalAlignment::Right);
+            alignment.text_rotation
+        };
+        let mut edit = book
+            .format_grid(
+                0,
+                target,
+                &FormatPatch {
+                    orientation: Some(TextOrientation::Degrees(-37)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(orientation(&book, 1), 127);
+        assert!(
+            book.format_grid(
+                0,
+                target,
+                &FormatPatch {
+                    orientation: Some(TextOrientation::Degrees(91)),
+                    bold: Some(false),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(orientation(&book, 2), 127);
+        edit.swap(&mut book);
+        assert_eq!(orientation(&book, 1), 0);
+        edit.swap(&mut book);
+        assert_eq!(orientation(&book, 2), 127);
+        assert_eq!(
+            TextOrientation::from_xlsx(127),
+            TextOrientation::Degrees(-37)
+        );
+
+        book.evaluate();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rotacao.xlsx");
+        crate::book::save(&book, &path).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut styles = String::new();
+        use std::io::Read;
+        zip.by_name("xl/styles.xml")
+            .unwrap()
+            .read_to_string(&mut styles)
+            .unwrap();
+        assert!(styles.contains(r#"textRotation="127""#));
+        let (reopened, limits) = crate::book::open(&path).unwrap();
+        assert!(limits.is_empty());
+        assert_eq!(orientation(&reopened, 2), 127);
+        assert_eq!(reopened.get_formatted_cell_value(0, 1, 2).unwrap(), "42");
+    }
+
     use super::*;
 
     #[test]

@@ -3,7 +3,10 @@ use ironcalc::base::{
     expressions::utils::column_to_number,
     types::{DefinedName, SheetState, Table},
 };
-use rustcel::book::{Book, GridRange, Result, is_name_identifier, is_user_defined_name};
+use rustcel::book::{
+    Book, CellKinds, DifferenceAxis, GridRange, Result, SpecialCriteria, SpecialSelection,
+    is_name_identifier, is_user_defined_name,
+};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -309,10 +312,27 @@ pub(crate) struct Dialog {
     draft: String,
     focus: bool,
     error: Option<String>,
+    special: Option<SpecialOptions>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SpecialOptions {
+    pub mode: SpecialMode,
+    pub kinds: CellKinds,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpecialMode {
+    Range(SpecialSelection),
+    ByType(SpecialCriteria),
+    Blanks,
+    Differences(DifferenceAxis),
+    Visible,
 }
 
 pub(crate) enum Action {
     Apply(String),
+    ApplySpecial(SpecialOptions),
     Close,
 }
 
@@ -322,12 +342,34 @@ impl Dialog {
             draft,
             focus: true,
             error,
+            special: None,
+        }
+    }
+
+    pub fn special(selection: SpecialSelection, error: Option<String>) -> Self {
+        Self::special_with(
+            SpecialOptions {
+                mode: SpecialMode::Range(selection),
+                kinds: CellKinds::default(),
+            },
+            error,
+        )
+    }
+
+    pub fn special_with(options: SpecialOptions, error: Option<String>) -> Self {
+        Self {
+            special: Some(options),
+            ..Self::new(String::new(), error)
         }
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Action> {
+        if let Some(selection) = self.special {
+            return self.show_special(ctx, selection);
+        }
         let mut apply = false;
         let mut close = false;
+        let mut special = false;
         let modal = egui::Modal::new("go_to".into()).show(ctx, |ui| {
             ui.heading("Ir para");
             ui.label("Referência");
@@ -346,14 +388,114 @@ impl Dialog {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.horizontal(|ui| {
+                special = ui.button("Especial…").clicked();
                 close = ui.button("Cancelar").clicked();
                 apply |= ui.button("Ir").clicked();
             });
         });
-        if apply {
+        if special {
+            *self = Self::special(SpecialSelection::CurrentRegion, None);
+            ctx.request_repaint();
+            None
+        } else if apply {
             Some(Action::Apply(self.draft.clone()))
         } else if close || modal.should_close() {
             Some(Action::Close)
+        } else {
+            None
+        }
+    }
+
+    fn show_special(&mut self, ctx: &egui::Context, mut options: SpecialOptions) -> Option<Action> {
+        use SpecialMode::{ByType, Range};
+        let mut apply = false;
+        let mut close = false;
+        let modal = egui::Modal::new("go_to".into()).show(ctx, |ui| {
+            ui.set_min_width(292.);
+            ui.heading("Ir para especial");
+            ui.columns(2, |columns| {
+                let [types, ranges] = columns else {
+                    unreachable!()
+                };
+                types.radio_value(
+                    &mut options.mode,
+                    ByType(SpecialCriteria::Constants),
+                    "Constantes",
+                );
+                types.radio_value(
+                    &mut options.mode,
+                    ByType(SpecialCriteria::Formulas),
+                    "Fórmulas",
+                );
+                types.add_enabled_ui(matches!(options.mode, ByType(_)), |ui| {
+                    ui.indent("tipos-de-celula", |ui| {
+                        ui.checkbox(&mut options.kinds.numbers, "Números");
+                        ui.checkbox(&mut options.kinds.text, "Texto");
+                        ui.checkbox(&mut options.kinds.logical, "Valores lógicos");
+                        ui.checkbox(&mut options.kinds.errors, "Erros");
+                    });
+                });
+                ranges.radio_value(
+                    &mut options.mode,
+                    Range(SpecialSelection::CurrentRegion),
+                    "Região atual",
+                );
+                ranges.radio_value(
+                    &mut options.mode,
+                    Range(SpecialSelection::CurrentArray),
+                    "Matriz atual",
+                );
+                ranges.radio_value(
+                    &mut options.mode,
+                    Range(SpecialSelection::LastCell),
+                    "Última célula",
+                );
+                ranges.radio_value(&mut options.mode, SpecialMode::Blanks, "Em branco");
+                ranges
+                    .radio_value(
+                        &mut options.mode,
+                        SpecialMode::Differences(DifferenceAxis::Rows),
+                        "Diferenças de linha",
+                    )
+                    .on_hover_text("Usa a coluna da célula ativa como referência em cada linha.");
+                ranges
+                    .radio_value(
+                        &mut options.mode,
+                        SpecialMode::Differences(DifferenceAxis::Columns),
+                        "Diferenças de coluna",
+                    )
+                    .on_hover_text("Usa a linha da célula ativa como referência em cada coluna.");
+                ranges
+                    .radio_value(
+                        &mut options.mode,
+                        SpecialMode::Visible,
+                        "Somente células visíveis",
+                    )
+                    .on_hover_text("Alt+;");
+            });
+            if self.special == Some(options) {
+                if let Some(error) = &self.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+            } else {
+                self.error = None;
+            }
+            ui.horizontal(|ui| {
+                close = ui.button("Cancelar").clicked();
+                let button = ui.button("OK");
+                if self.focus {
+                    button.request_focus();
+                    self.focus = false;
+                }
+                apply = button.clicked()
+                    || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Enter));
+            });
+        });
+        self.special = Some(options);
+        if close || modal.should_close() {
+            Some(Action::Close)
+        } else if apply {
+            Some(Action::ApplySpecial(options))
         } else {
             None
         }

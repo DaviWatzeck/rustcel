@@ -55,6 +55,75 @@ impl PrintRanges {
         true
     }
 
+    pub fn preview_areas(&self, last_row: i32, last_column: i32) -> Result<Vec<GridRange>> {
+        self.area
+            .iter()
+            .map(|range| match *range {
+                PrintRange::Cells(area) => Ok(area),
+                PrintRange::Rows(top, bottom) => Ok(GridRange {
+                    top,
+                    bottom,
+                    left: 1,
+                    right: last_column,
+                }),
+                PrintRange::Columns(left, right) => Ok(GridRange {
+                    top: 1,
+                    bottom: last_row,
+                    left,
+                    right,
+                }),
+                PrintRange::Invalid => Err("Redefina a área de impressão desta aba.".into()),
+            })
+            .collect()
+    }
+
+    pub fn preview_titles(&self) -> [Option<(i32, i32)>; 2] {
+        let mut titles = [None, None];
+        for &range in &self.titles {
+            match range {
+                PrintRange::Rows(first, last) => titles[0] = Some((first, last)),
+                PrintRange::Columns(first, last) => titles[1] = Some((first, last)),
+                _ => {}
+            }
+        }
+        titles
+    }
+
+    pub fn preview_needs_used_size(&self) -> bool {
+        self.area.is_empty()
+            || self
+                .area
+                .iter()
+                .any(|range| matches!(range, PrintRange::Rows(..) | PrintRange::Columns(..)))
+    }
+
+    pub fn title_references(&self) -> Option<[String; 2]> {
+        let mut references = [String::new(), String::new()];
+        for &range in &self.titles {
+            let field = match range {
+                PrintRange::Rows(..) => &mut references[0],
+                PrintRange::Columns(..) => &mut references[1],
+                _ => return None,
+            };
+            if !field.is_empty() {
+                return None;
+            }
+            range.write(field);
+        }
+        Some(references)
+    }
+
+    pub fn replace_titles(&mut self, rows: &str, columns: &str) -> Result<bool> {
+        let columns = parse_title(columns, false)?;
+        let rows = parse_title(rows, true)?;
+        let next: Vec<_> = columns.into_iter().chain(rows).collect();
+        if self.titles.len() == next.len() && next.iter().all(|title| self.titles.contains(title)) {
+            return Ok(false);
+        }
+        self.titles = next;
+        Ok(true)
+    }
+
     pub fn has(&self, name: &str) -> bool {
         if name.eq_ignore_ascii_case(AREA) {
             !self.area.is_empty()
@@ -120,6 +189,7 @@ impl PrintRange {
             let cell = cell_coordinates(address)?;
             return Some(Self::Cells(GridRange::between(cell, cell)));
         };
+        let (first, last) = (first.trim(), last.trim());
         match (cell_coordinates(first), cell_coordinates(last)) {
             (Some(first), Some(last)) => Some(Self::Cells(GridRange::between(first, last))),
             _ => {
@@ -172,6 +242,29 @@ impl PrintRange {
     }
 }
 
+fn parse_title(input: &str, rows: bool) -> Result<Option<PrintRange>> {
+    let address = input.trim().to_ascii_uppercase();
+    if address.is_empty() {
+        return Ok(None);
+    }
+    let error = if rows {
+        "Informe um intervalo contínuo de linhas, como $1:$3."
+    } else {
+        "Informe um intervalo contínuo de colunas, como $A:$B."
+    };
+    let range = PrintRange::from_address(&address)
+        .or_else(|| row_index(&address).map(|row| PrintRange::Rows(row, row)))
+        .or_else(|| column_index(&address).map(|column| PrintRange::Columns(column, column)));
+    let title = match (rows, range) {
+        (true, Some(title @ PrintRange::Rows(..)))
+        | (false, Some(title @ PrintRange::Columns(..))) => title,
+        (true, Some(PrintRange::Cells(area))) => PrintRange::Rows(area.top, area.bottom),
+        (false, Some(PrintRange::Cells(area))) => PrintRange::Columns(area.left, area.right),
+        _ => return Err(error.into()),
+    };
+    Ok(Some(title))
+}
+
 fn parse_qualified_ranges(mut formula: &str, sheet: &str) -> Result<Vec<PrintRange>> {
     formula = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
     let simple = format!("{sheet}!");
@@ -203,12 +296,16 @@ fn parse_qualified_ranges(mut formula: &str, sheet: &str) -> Result<Vec<PrintRan
 }
 
 fn row_index(text: &str) -> Option<i32> {
-    let row = text.trim_start_matches('$').parse().ok()?;
+    let text = text.strip_prefix('$').unwrap_or(text);
+    if !text.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let row = text.parse().ok()?;
     (1..=LAST_ROW).contains(&row).then_some(row)
 }
 
 fn column_index(text: &str) -> Option<i32> {
-    let text = text.trim_start_matches('$');
+    let text = text.strip_prefix('$').unwrap_or(text);
     if text.is_empty() || text.len() > 3 || !text.bytes().all(|c| c.is_ascii_uppercase()) {
         return None;
     }
@@ -217,7 +314,7 @@ fn column_index(text: &str) -> Option<i32> {
 }
 
 fn cell_coordinates(text: &str) -> Option<(i32, i32)> {
-    let text = text.trim_start_matches('$');
+    let text = text.strip_prefix('$').unwrap_or(text);
     let split = text.find(|c: char| !c.is_ascii_uppercase())?;
     let (column, row) = text.split_at(split);
     Some((row_index(row)?, column_index(column)?))

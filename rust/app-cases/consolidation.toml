@@ -1,0 +1,4 @@
+bin.name = "rustcel-case"
+args = ["consolidation"]
+status.code = 0
+fs.sandbox = true

@@ -36,7 +36,7 @@ impl InsertedRowsEdit {
     }
 }
 
-fn validate_rows(
+pub(super) fn validate_rows(
     book: &Book,
     sheet: u32,
     first: i32,
@@ -213,6 +213,19 @@ pub fn selected_row_deletion(
             }
         }
     }
+    delete_row_mask(book, sheet, worksheet, &removed, None, None)
+}
+
+pub(super) fn delete_row_mask(
+    book: &Book,
+    sheet: u32,
+    worksheet: &Worksheet,
+    removed: &[bool],
+    retained_outline: Option<&ironcalc::base::outline::WorksheetOutline>,
+    remove_subtotal_breaks_at: Option<i32>,
+) -> Result<(RowEdit, usize)> {
+    let saved = book.saved_filters.get(&sheet);
+    let active = saved.filter(|filter| filter.column.is_some());
     let mut count = 0;
     let offsets: Vec<_> = removed
         .iter()
@@ -224,8 +237,18 @@ pub fn selected_row_deletion(
     if count == 0 {
         return Err("Nenhuma linha visível na seleção.".into());
     }
-    let deleted = DeletedRows::new(sheet, &removed, &offsets, count);
+    let deleted = DeletedRows::new(sheet, removed, &offsets, count);
     let transform = GridTransform::Delete(&deleted);
+    let mut cell_ranges = book.remapped_cell_ranges(sheet, &transform)?;
+    if let Some(header) = remove_subtotal_breaks_at {
+        cell_ranges.breaks =
+            book.prepare_subtotal_page_breaks(sheet, Some(header), None, Some(&transform))?;
+    }
+    if let Some(outline) = retained_outline {
+        cell_ranges.outline = Some(
+            super::outline::remap_outline(outline, &transform).unwrap_or_else(|| outline.clone()),
+        );
+    }
     let removes_header = saved.is_some_and(|filter| transform.map_index(filter.top).is_none());
     let rows = worksheet
         .rows
@@ -258,13 +281,13 @@ pub fn selected_row_deletion(
             },
             data: RowDataEdit::WholeRows(WholeRowsEdit::new(
                 &worksheet.sheet_data,
-                &removed,
+                removed,
                 &offsets,
                 count,
             )),
             rows,
             tables: Vec::new(),
-            cell_ranges: book.remapped_cell_ranges(sheet, &transform)?,
+            cell_ranges,
             saved_filter,
             saved_sort: book
                 .saved_sorts

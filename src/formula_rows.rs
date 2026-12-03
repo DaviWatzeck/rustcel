@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
+
 use crate::{
     book::{Book, Result, TableLimits},
     xlsx_filter::TableFormulaKind,
 };
 use ironcalc::base::{
-    Model,
+    DataTableDefinition, DataTableInput, Model,
     expressions::{
         parser::{
             Node, Parser, new_parser_english,
@@ -19,6 +21,7 @@ use ironcalc::base::{
 };
 
 mod conditional;
+pub(crate) use conditional::rewrite_validation_formulas;
 
 pub(crate) const LAST_ROW: i32 = 1_048_576;
 pub(crate) const LAST_COLUMN: i32 = 16_384;
@@ -31,6 +34,7 @@ pub(crate) struct DeletedRows<'a> {
     pub count: i32,
     blocks: Vec<(i32, i32)>,
     placeholder: Option<(i32, (i32, i32))>,
+    bottom: i32,
 }
 
 impl<'a> DeletedRows<'a> {
@@ -51,7 +55,22 @@ impl<'a> DeletedRows<'a> {
             count,
             blocks,
             placeholder: None,
+            bottom: LAST_ROW,
         }
+    }
+
+    pub(crate) fn bounded_to(mut self, bottom: i32) -> Self {
+        self.bottom = bottom;
+        self
+    }
+
+    fn before_compaction(&self, row: i32) -> i32 {
+        let blocks = self
+            .blocks
+            .partition_point(|&(_, end)| self.upward(end) < row);
+        self.blocks[..blocks]
+            .last()
+            .map_or(row, |&(_, end)| row + self.offsets[end as usize])
     }
 
     pub fn keep_first_deleted_row(mut self, row: i32, columns: (i32, i32)) -> Self {
@@ -67,6 +86,9 @@ impl<'a> DeletedRows<'a> {
     }
 
     fn upward(&self, row: i32) -> i32 {
+        if row > self.bottom {
+            return row;
+        }
         let removed = self
             .offsets
             .get(row as usize)
@@ -110,6 +132,8 @@ impl<'a> DeletedRows<'a> {
     }
 }
 
+pub(crate) type SummaryReferences = BTreeMap<(i32, i32), (i32, i32)>;
+
 pub(crate) enum GridTransform<'a> {
     Delete(&'a DeletedRows<'a>),
     TableRows {
@@ -128,6 +152,16 @@ pub(crate) enum GridTransform<'a> {
         sheet: u32,
         first: i32,
         count: i32,
+    },
+    InsertAt {
+        sheet: u32,
+        /// Sorted positions in the original worksheet. Repeated keys insert consecutive rows.
+        positions: &'a [i32],
+    },
+    ReplaceSummaryRows {
+        deleted: &'a DeletedRows<'a>,
+        positions: &'a [i32],
+        summaries: &'a SummaryReferences,
     },
     Columns {
         sheet: u32,
@@ -161,6 +195,19 @@ impl<'a> GridTransform<'a> {
                     ..area
                 });
                 shifted.right = *right;
+            }
+        }
+        if let Self::TableRows { rows, .. } = self {
+            if shifted.top > rows.bottom {
+                unchanged.push(shifted);
+                return unchanged;
+            }
+            if shifted.bottom > rows.bottom {
+                unchanged.push(crate::book::GridRange {
+                    top: rows.bottom + 1,
+                    ..shifted
+                });
+                shifted.bottom = rows.bottom;
             }
         }
         let mapped = if self.is_column_edit() {
@@ -209,8 +256,11 @@ impl<'a> GridTransform<'a> {
 
     fn sheet(&self) -> u32 {
         match self {
-            Self::Delete(edit) | Self::TableRows { rows: edit, .. } => edit.sheet,
+            Self::Delete(edit)
+            | Self::TableRows { rows: edit, .. }
+            | Self::ReplaceSummaryRows { deleted: edit, .. } => edit.sheet,
             Self::Insert { sheet, .. }
+            | Self::InsertAt { sheet, .. }
             | Self::TableInsert { sheet, .. }
             | Self::Columns { sheet, .. } => *sheet,
         }
@@ -227,6 +277,17 @@ impl<'a> GridTransform<'a> {
                 };
                 (1..=LAST_ROW).contains(&target).then_some(target)
             }
+            Self::InsertAt { positions, .. } => {
+                let target = index + positions.partition_point(|&first| first <= index) as i32;
+                (1..=LAST_ROW).contains(&target).then_some(target)
+            }
+            Self::ReplaceSummaryRows {
+                deleted, positions, ..
+            } => Self::InsertAt {
+                sheet: deleted.sheet,
+                positions,
+            }
+            .map_index(deleted.map_row(index)?),
             Self::TableInsert { first, .. } => {
                 let target = index + i32::from(index >= *first);
                 (1..=LAST_ROW).contains(&target).then_some(target)
@@ -265,6 +326,8 @@ impl<'a> GridTransform<'a> {
             self,
             Self::Delete(_)
                 | Self::Insert { .. }
+                | Self::InsertAt { .. }
+                | Self::ReplaceSummaryRows { .. }
                 | Self::TableRows {
                     left: 1,
                     right: LAST_COLUMN,
@@ -284,6 +347,25 @@ impl<'a> GridTransform<'a> {
     pub(crate) fn map_physical_range(&self, start: i32, end: i32) -> Option<(i32, i32)> {
         match self {
             Self::Delete(edit) | Self::TableRows { rows: edit, .. } => edit.map_range(start, end),
+            Self::ReplaceSummaryRows {
+                deleted, positions, ..
+            } => {
+                let (first, last) = deleted.map_range(start, end)?;
+                Self::InsertAt {
+                    sheet: deleted.sheet,
+                    positions,
+                }
+                .map_physical_range(first, last)
+            }
+            Self::InsertAt { .. } => {
+                let low = self.map_index(start.min(end))?;
+                let high = self.map_index(start.max(end)).unwrap_or(LAST_ROW);
+                if start <= end {
+                    Some((low, high))
+                } else {
+                    Some((high, low))
+                }
+            }
             Self::Insert {
                 first, count: _, ..
             }
@@ -341,7 +423,10 @@ impl<'a> GridTransform<'a> {
         let (mut first, mut last) = self.map_physical_range(start, end)?;
         if matches!(
             self,
-            Self::Delete(_) | Self::TableRows { .. } | Self::Columns { insert: false, .. }
+            Self::Delete(_)
+                | Self::ReplaceSummaryRows { .. }
+                | Self::TableRows { .. }
+                | Self::Columns { insert: false, .. }
         ) && start != end
         {
             let limit = self.limit();
@@ -407,10 +492,40 @@ impl<'a> GridTransform<'a> {
         if full_axis {
             return Some((rows, columns));
         }
+        if let Self::ReplaceSummaryRows {
+            deleted, summaries, ..
+        } = self
+            && rows.0 == rows.1
+            && deleted.is_removed(rows.0)
+        {
+            // A reference confined to a single summary can follow it as a rectangle.
+            // Wider, mixed detail/summary ranges retain the normal row-edit semantics.
+            let &(row, first) = summaries.get(&(rows.0, columns.0))?;
+            let delta = first - columns.0;
+            return (columns.0.min(columns.1)..=columns.0.max(columns.1))
+                .all(|col| summaries.get(&(rows.0, col)) == Some(&(row, col + delta)))
+                .then_some(((row, row), (first, columns.1 + delta)));
+        }
         if self.is_column_edit() {
             Some((rows, self.map_range(columns.0, columns.1)?))
         } else {
             Some((self.map_range(rows.0, rows.1)?, columns))
+        }
+    }
+
+    fn map_formula_reference(&self, sheet: u32, row: i32, col: i32) -> Option<(i32, i32)> {
+        if sheet != self.sheet() || !self.applies_to_column(col) {
+            return Some((row, col));
+        }
+        if let Self::ReplaceSummaryRows { summaries, .. } = self
+            && let Some(&target) = summaries.get(&(row, col))
+        {
+            return Some(target);
+        }
+        if self.is_column_edit() {
+            Some((row, self.map_index(col)?))
+        } else {
+            Some((self.map_index(row)?, col))
         }
     }
 
@@ -456,7 +571,11 @@ impl<'a> GridTransform<'a> {
         };
         if matches!(
             self,
-            Self::Insert { .. } | Self::TableInsert { .. } | Self::Columns { insert: true, .. }
+            Self::Insert { .. }
+                | Self::InsertAt { .. }
+                | Self::ReplaceSummaryRows { .. }
+                | Self::TableInsert { .. }
+                | Self::Columns { insert: true, .. }
         ) && self.map_index(last).is_none()
         {
             return Err("A inserção deslocaria uma mesclagem para além da grade.".into());
@@ -495,6 +614,14 @@ struct FormulaChange {
     original: Cell,
     replacement: Node,
     updated: Option<Cell>,
+}
+
+struct DataTableSpillChange {
+    sheet: u32,
+    before: (i32, i32),
+    after: (i32, i32),
+    old_anchor: (i32, i32),
+    new_anchor: (i32, i32),
 }
 
 struct DefinedNameChange {
@@ -581,6 +708,7 @@ fn prepare_defined_names(
 #[derive(Default)]
 pub(crate) struct FormulaEdits {
     changes: Vec<FormulaChange>,
+    data_table_spills: Vec<DataTableSpillChange>,
     names: Vec<DefinedNameChange>,
     conditional: Vec<conditional::ConditionalEdit>,
     recalculate: bool,
@@ -676,6 +804,7 @@ impl FormulaEdits {
             language,
         );
         let mut changes = Vec::new();
+        let mut data_table_spills = Vec::new();
         let mut recalculate = book.has_conditional_rules();
         let first_deleted = match transform {
             GridTransform::Delete(rows) if rows.placeholder.is_none() => {
@@ -712,26 +841,65 @@ impl FormulaEdits {
                 let Some(destination) = transform.map_cell(sheet, row, column) else {
                     continue;
                 };
-                let Cell::CellFormula { f, .. } = cell else {
-                    return Err(
-                        "A edição de linhas e colunas exige fórmulas escalares, sem matrizes."
-                            .into(),
-                    );
-                };
-                let (original, _) = templates
-                    .and_then(|formulas| formulas.get(*f as usize))
-                    .ok_or("Fórmula original ausente.")?;
-                let mut shifted = original.as_ref().clone();
-                rewrite(&mut shifted, (row, column), destination, transform)?;
-                if &shifted == original.as_ref() {
+                if let Cell::SpillCell { a, .. } = cell
+                    && book.data_table_at(sheet, (row, column)).is_some()
+                {
+                    let new_anchor = transform
+                        .map_cell(sheet, a.0, a.1)
+                        .ok_or("A alteração separaria os resultados da Tabela de Dados.")?;
+                    if new_anchor != *a {
+                        data_table_spills.push(DataTableSpillChange {
+                            sheet,
+                            before: (row, column),
+                            after: destination,
+                            old_anchor: *a,
+                            new_anchor,
+                        });
+                    }
                     continue;
                 }
+                let f = cell.get_formula().ok_or(
+                    "A edição de linhas e colunas exige fórmulas escalares, sem matrizes.",
+                )?;
+                let (original, _) = templates
+                    .and_then(|formulas| formulas.get(f as usize))
+                    .ok_or("Fórmula original ausente.")?;
                 let context = CellReferenceRC {
                     sheet: worksheet.name.clone(),
                     row: destination.0,
                     column: destination.1,
                 };
-                let body = to_localized_string(&shifted, &context, locale, language);
+                let body = if let Cell::ArrayFormula { .. } = cell {
+                    let table = DataTableDefinition::from_formula(original).ok_or(
+                        "A edição de linhas e colunas exige fórmulas escalares, sem matrizes.",
+                    )?;
+                    let map = |input| match input {
+                        DataTableInput::Cell(r, c) => transform
+                            .map_cell(sheet, r, c)
+                            .map_or(DataTableInput::Deleted, |(r, c)| DataTableInput::Cell(r, c)),
+                        other => other,
+                    };
+                    let updated = DataTableDefinition {
+                        row: map(table.row),
+                        column: map(table.column),
+                    };
+                    if updated == table {
+                        continue;
+                    }
+                    let separator = if locale.numbers.symbols.decimal == "." {
+                        ','
+                    } else {
+                        ';'
+                    };
+                    updated.formula(separator)[1..].to_owned()
+                } else {
+                    let mut shifted = original.as_ref().clone();
+                    rewrite(&mut shifted, (row, column), destination, transform)?;
+                    if &shifted == original.as_ref() {
+                        continue;
+                    }
+                    to_localized_string(&shifted, &context, locale, language)
+                };
                 let replacement = parser.parse(&body, &context);
                 if matches!(replacement, Node::ParseErrorKind { .. }) {
                     return Err(format!(
@@ -751,6 +919,7 @@ impl FormulaEdits {
         }
         Ok(Self {
             changes,
+            data_table_spills,
             names,
             conditional,
             recalculate,
@@ -797,9 +966,12 @@ impl FormulaEdits {
                 let index =
                     model.register_shared_formula(change.sheet, change.replacement.clone())?;
                 let worksheet = model.workbook.worksheet_mut(change.sheet)?;
-                if self.cached_row_updates.is_some() {
+                if self.cached_row_updates.is_some()
+                    || matches!(change.original, Cell::ArrayFormula { .. })
+                {
                     let mut cached = change.original.clone();
-                    if let Cell::CellFormula { f, .. } = &mut cached {
+                    if let Cell::CellFormula { f, .. } | Cell::ArrayFormula { f, .. } = &mut cached
+                    {
                         *f = index;
                     }
                     worksheet
@@ -817,6 +989,20 @@ impl FormulaEdits {
                     .sheet_data
                     .cell(change.after.0, change.after.1)
                     .map(|cell| cell.into_owned());
+            }
+        }
+        for change in &self.data_table_spills {
+            let ((row, column), anchor) = if undo {
+                (change.before, change.old_anchor)
+            } else {
+                (change.after, change.new_anchor)
+            };
+            if let Some(Cell::SpillCell { a, .. }) = model.workbook.worksheets
+                [change.sheet as usize]
+                .sheet_data
+                .cell_mut(row, column)
+            {
+                *a = anchor;
             }
         }
         if !self.names.is_empty() {
@@ -932,19 +1118,7 @@ pub(crate) fn rewrite(
         } => {
             let original_row = absolute(*row, *absolute_row, before.0);
             let original_col = absolute(*column, *absolute_column, before.1);
-            let mapped = if *sheet_index != transform.sheet()
-                || !transform.applies_to_column(original_col)
-            {
-                Some((original_row, original_col))
-            } else if transform.is_column_edit() {
-                transform
-                    .map_index(original_col)
-                    .map(|col| (original_row, col))
-            } else {
-                transform
-                    .map_index(original_row)
-                    .map(|row| (row, original_col))
-            };
+            let mapped = transform.map_formula_reference(*sheet_index, original_row, original_col);
             if let Some((mapped_row, mapped_col)) = mapped {
                 *row = relative(mapped_row, *absolute_row, after.0);
                 *column = relative(mapped_col, *absolute_column, after.1);

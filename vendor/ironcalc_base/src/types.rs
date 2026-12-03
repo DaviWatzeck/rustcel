@@ -227,6 +227,9 @@ impl MergedCell {
 #[derive(Encode, Decode, Debug, PartialEq, Clone)]
 pub struct Worksheet {
     pub dimension: String,
+    pub outline: crate::outline::WorksheetOutline,
+    /// An XLSX without visibility metadata can require restoring filter-hidden rows.
+    pub needs_outline_filter_recovery: bool,
     pub cols: Vec<Col>,
     pub rows: Vec<Row>,
     pub name: String,
@@ -715,6 +718,15 @@ pub struct Alignment {
     #[serde(default = "default_as_false")]
     #[serde(skip_serializing_if = "is_false")]
     pub wrap_text: bool,
+    /// SpreadsheetML rotation in the range 0–180, or 255 for stacked text.
+    #[serde(default, skip_serializing_if = "Alignment::is_unrotated")]
+    pub text_rotation: u8,
+}
+
+impl Alignment {
+    fn is_unrotated(value: &u8) -> bool {
+        *value == 0
+    }
 }
 
 #[derive(Encode, Decode, Debug, PartialEq, Eq, Clone)]

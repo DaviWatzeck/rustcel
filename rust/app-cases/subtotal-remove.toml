@@ -1,0 +1,4 @@
+bin.name = "rustcel-case"
+args = ["subtotal-remove"]
+status.code = 0
+fs.sandbox = true

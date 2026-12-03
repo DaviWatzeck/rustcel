@@ -4,7 +4,7 @@
 //! Serialize each normal formula using its own cell coordinates. IronCalc's
 //! shared relative expressions can span cells that Excel cannot group into a
 //! single shared formula record.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use itertools::Itertools;
@@ -19,11 +19,14 @@ use ironcalc_base::{
         types::CellReferenceRC,
         utils::number_to_column,
     },
+    outline::WorksheetOutline,
     types::{ArrayKind, Cell, FormulaValue, Link, SpillValue, Worksheet},
+    DataTableDefinition, DataTableInput,
 };
 
 use crate::export::conditional_formatting::get_conditional_formatting_xml;
 use crate::export::styles_util::get_color_xml;
+use crate::outline_visibility::{render_axis, NAMESPACE as OUTLINE_VISIBILITY_NS};
 
 use super::{escape::escape_xml, xml_constants::XML_DECLARATION};
 
@@ -40,6 +43,67 @@ fn get_cell_style_attribute(s: i32) -> String {
     } else {
         format!(" s=\"{s}\"")
     }
+}
+
+fn write_data_table(
+    xml: &mut String,
+    row: i32,
+    column: i32,
+    size: (i32, i32),
+    style: i32,
+    value: &FormulaValue,
+    definition: DataTableDefinition,
+) {
+    let Some(range) = get_range_str(row, column, size.0, size.1) else {
+        return;
+    };
+    let col = number_to_column(column).unwrap();
+    let style = get_cell_style_attribute(style);
+    let kind = match value {
+        FormulaValue::Number(_) | FormulaValue::Unevaluated => "",
+        FormulaValue::Boolean(_) => r#" t="b""#,
+        FormulaValue::Text(_) => r#" t="str""#,
+        FormulaValue::Error { .. } => r#" t="e""#,
+    };
+    write!(
+        xml,
+        r#"<c r="{col}{row}"{style}{kind}><f t="dataTable" ref="{range}""#
+    )
+    .unwrap();
+    let (first, second) = match (definition.row, definition.column) {
+        (DataTableInput::Unused, column) => (column, DataTableInput::Unused),
+        (row, DataTableInput::Unused) => {
+            xml.push_str(r#" dtr="1""#);
+            (row, DataTableInput::Unused)
+        }
+        (row, column) => {
+            xml.push_str(r#" dt2D="1""#);
+            (row, column)
+        }
+    };
+    for (index, input) in [(1, first), (2, second)] {
+        match input {
+            DataTableInput::Unused => {}
+            DataTableInput::Cell(row, column) => {
+                let col = number_to_column(column).unwrap();
+                write!(xml, r#" r{index}="{col}{row}""#).unwrap();
+            }
+            DataTableInput::Deleted => write!(xml, r#" del{index}="1""#).unwrap(),
+        }
+    }
+    if matches!(value, FormulaValue::Unevaluated) {
+        xml.push_str("/></c>");
+        return;
+    }
+    xml.push_str("/><v>");
+    match value {
+        FormulaValue::Boolean(value) => xml.push(if *value { '1' } else { '0' }),
+        FormulaValue::Number(value) => write!(xml, "{value}").unwrap(),
+        FormulaValue::Text(value) => xml.push_str(&escape_xml(value)),
+        FormulaValue::Error { ei, .. } => write!(xml, "{ei}").unwrap(),
+        FormulaValue::Unevaluated => unreachable!("handled above"),
+    }
+    xml.push_str("</v></c>");
 }
 
 /// The links of the worksheet sorted by (row, column) so that both the
@@ -113,6 +177,79 @@ fn get_tooltip_attribute(tooltip: &Option<String>) -> String {
 
 /// The rels part of the worksheet (`xl/worksheets/_rels/sheetN.xml.rels`) holding one
 /// relationship per external link, or `None` if the worksheet has no external links.
+fn get_columns_xml(worksheet: &Worksheet) -> Vec<String> {
+    let outline = &worksheet.outline.columns;
+    if outline.groups().is_empty() {
+        return worksheet.cols.iter()
+            .map(|col| column_xml(col.min, col.max, Some(col), false, 0, false))
+            .collect();
+    }
+    let markers: HashSet<_> = outline.groups().iter().filter(|group| group.collapsed)
+        .map(|group| group.summary(worksheet.outline.summary_right))
+        .filter(|marker| (1..=16_384).contains(marker))
+        .collect();
+    let mut boundaries = Vec::new();
+    for col in &worksheet.cols {
+        boundaries.extend([col.min, col.max.saturating_add(1)]);
+    }
+    for group in outline.groups() {
+        boundaries.extend([group.first, group.last + 1]);
+    }
+    for &marker in &markers {
+        boundaries.extend([marker, marker + 1]);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let ordered = worksheet.cols.windows(2).all(|pair| pair[0].max < pair[1].min);
+    let mut xml = Vec::new();
+    for pair in boundaries.windows(2) {
+        let min = pair[0];
+        let max = pair[1] - 1;
+        let col = if ordered {
+            worksheet.cols.get(worksheet.cols.partition_point(|col| col.max < min))
+                .filter(|col| col.min <= min)
+        } else {
+            worksheet.cols.iter().find(|col| (col.min..=col.max).contains(&min))
+        };
+        let level = outline.level_at(min);
+        let collapsed = markers.contains(&min);
+        if col.is_some() || level != 0 || collapsed {
+            xml.push(column_xml(min, max, col, outline.hides(min), level, collapsed));
+        }
+    }
+    xml
+}
+
+fn column_xml(
+    min: i32,
+    max: i32,
+    col: Option<&ironcalc_base::types::Col>,
+    outline_hidden: bool,
+    level: u8,
+    collapsed: bool,
+) -> String {
+    let mut xml = format!(r#"<col min="{min}" max="{max}""#);
+    if let Some(col) = col {
+        write!(xml, r#" width="{}" customWidth="{}""#, col.width, u8::from(col.custom_width)).unwrap();
+        if let Some(style) = col.style {
+            write!(xml, r#" style="{style}""#).unwrap();
+        }
+    } else {
+        xml.push_str(r#" width="10""#);
+    }
+    if col.is_some_and(|col| col.hidden) || outline_hidden {
+        xml.push_str(r#" hidden="1""#);
+    }
+    if level != 0 {
+        write!(xml, r#" outlineLevel="{level}""#).unwrap();
+    }
+    if collapsed {
+        xml.push_str(r#" collapsed="1""#);
+    }
+    xml.push_str("/>");
+    xml
+}
+
 pub(crate) fn get_worksheet_xml_rels(worksheet: &Worksheet) -> Option<String> {
     let mut relationships_str: Vec<String> = vec![];
     let mut rel_id = 0;
@@ -178,19 +315,32 @@ fn write_sheet_data(
     // A row with no cells is still written when it has a height or is hidden.
     let mut row_indices = worksheet.sheet_data.rows();
     row_indices.extend(row_styles.keys());
+    let outline = &worksheet.outline.rows;
+    let markers: HashSet<_> = outline.groups().iter().filter(|g| g.collapsed)
+        .map(|g| g.summary(worksheet.outline.summary_below))
+        .filter(|marker| (1..=1_048_576).contains(marker)).collect();
+    row_indices.extend(outline.groups().iter().take_while(|g| g.depth == 1)
+        .flat_map(|g| g.first..=g.last));
+    row_indices.extend(markers.iter().copied());
     row_indices.sort_unstable();
     row_indices.dedup();
     for row_index in row_indices {
         write!(xml, "<row r=\"{row_index}\"").unwrap();
-        if let Some(row_style) = row_styles.get(&row_index) {
-            let hidden = if row_style.hidden {
-                r#" hidden="1""#
-            } else {
-                ""
-            };
+        let row_style = row_styles.get(&row_index);
+        if row_style.is_some_and(|row| row.hidden) || outline.hides(row_index) {
+            xml.push_str(r#" hidden="1""#);
+        }
+        let level = outline.level_at(row_index);
+        if level != 0 {
+            write!(xml, r#" outlineLevel="{level}""#).unwrap();
+        }
+        if markers.contains(&row_index) {
+            xml.push_str(r#" collapsed="1""#);
+        }
+        if let Some(row_style) = row_style {
             write!(
                 xml,
-                r#" s="{}" ht="{}" customHeight="{}" customFormat="{}"{hidden}"#,
+                r#" s="{}" ht="{}" customHeight="{}" customFormat="{}""#,
                 row_style.s,
                 row_style.height,
                 i32::from(row_style.custom_height),
@@ -201,6 +351,23 @@ fn write_sheet_data(
         xml.push('>');
         for (column_index, cell) in worksheet.sheet_data.cells_in_row(row_index) {
             let column_name = number_to_column(column_index).unwrap();
+            if let Cell::ArrayFormula {
+                f,
+                s,
+                r,
+                v,
+                kind: ArrayKind::Cse,
+                ..
+            } = &*cell
+            {
+                if let Some(definition) = parsed_formulas
+                    .get(*f as usize)
+                    .and_then(|(node, _)| DataTableDefinition::from_formula(node))
+                {
+                    write_data_table(xml, row_index, column_index, *r, *s, v, definition);
+                    continue;
+                }
+            }
             match &*cell {
                 Cell::EmptyCell { s } => {
                     // they only hold the style
@@ -268,16 +435,32 @@ fn write_sheet_data(
                     .unwrap();
                 }
                 Cell::CellFormula {
+                    f,
+                    s,
                     v: FormulaValue::Unevaluated,
-                    ..
-                }
-                | Cell::ArrayFormula {
-                    v: FormulaValue::Unevaluated,
-                    ..
                 } => {
-                    // TODO: We should NOT panic here.
-                    // Is there like an "import error" we can set in Excel?
-                    panic!("Model needs to be evaluated before saving!");
+                    let style = get_cell_style_attribute(*s);
+                    let formula = get_formula_attribute(
+                        worksheet.get_name(), row_index, column_index, &parsed_formulas[*f as usize].0,
+                    );
+                    write!(xml, r#"<c r="{column_name}{row_index}"{style}><f>{formula}</f></c>"#).unwrap();
+                }
+                Cell::ArrayFormula {
+                    f,
+                    s,
+                    r,
+                    kind,
+                    v: FormulaValue::Unevaluated,
+                } => {
+                    let Some(range) = get_range_str(row_index, column_index, r.0, r.1) else {
+                        continue;
+                    };
+                    let style = get_cell_style_attribute(*s);
+                    let cm = if matches!(kind, ArrayKind::Dynamic) { r#" cm="1""# } else { "" };
+                    let formula = get_array_formula_attribute(
+                        worksheet.get_name(), row_index, column_index, &parsed_formulas[*f as usize].0,
+                    );
+                    write!(xml, r#"<c r="{column_name}{row_index}"{style}{cm}><f t="array" ref="{range}">{formula}</f></c>"#).unwrap();
                 }
                 Cell::CellFormula { f, v, s } => {
                     let style = get_cell_style_attribute(*s);
@@ -514,15 +697,31 @@ impl WorksheetXml<'_> {
         additional_properties: &str,
     ) -> std::io::Result<()> {
         let color = &self.worksheet.color;
-        if color.is_some() || filtered || !additional_properties.is_empty() {
+        let outline = &self.worksheet.outline;
+        if color.is_some() || filtered || !additional_properties.is_empty()
+            || *outline != WorksheetOutline::default()
+        {
             let offset = self.header.find("<dimension ").ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "Missing worksheet dimension")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Missing worksheet dimension",
+                )
             })?;
             let (root, content) = self.header.split_at(offset);
             let filter_mode = if filtered { r#" filterMode="1""# } else { "" };
             let tab_color = get_color_xml(color, "tabColor");
+            let outline_xml = if *outline == WorksheetOutline::default() {
+                String::new()
+            } else {
+                format!(r#"<outlinePr summaryBelow="{}" summaryRight="{}" showOutlineSymbols="{}" applyStyles="{}"/>"#,
+                    u8::from(outline.summary_below), u8::from(outline.summary_right),
+                    u8::from(outline.show_symbols), u8::from(outline.apply_styles))
+            };
             writer.write_all(root.as_bytes())?;
-            write!(writer, "<sheetPr{filter_mode}>{tab_color}{additional_properties}</sheetPr>")?;
+            write!(
+                writer,
+                "<sheetPr{filter_mode}>{tab_color}{outline_xml}{additional_properties}</sheetPr>"
+            )?;
             writer.write_all(content.as_bytes())?;
         } else {
             writer.write_all(self.header.as_bytes())?;
@@ -542,24 +741,8 @@ pub(crate) fn get_worksheet_xml<'a>(
     dimension: &str,
     is_sheet_selected: bool,
 ) -> WorksheetXml<'a> {
-    let mut cols_str: Vec<String> = vec![];
+    let cols_str = get_columns_xml(worksheet);
     let mut merged_cells_str: Vec<String> = vec![];
-
-    for col in &worksheet.cols {
-        // <col min="4" max="4" width="12" customWidth="1"/>
-        let min = col.min;
-        let max = col.max;
-        let width = col.width;
-        let custom_width = i32::from(col.custom_width);
-        let column_style = match col.style {
-            Some(s) => format!(" style=\"{s}\""),
-            None => "".to_string(),
-        };
-        let hidden = if col.hidden { " hidden=\"1\"" } else { "" };
-        cols_str.push(format!(
-            "<col min=\"{min}\" max=\"{max}\" width=\"{width}\" customWidth=\"{custom_width}\"{column_style}{hidden}/>"
-        ));
-    }
 
     for merged_cell in &worksheet.merged_cells {
         let first_column = number_to_column(merged_cell.column).unwrap_or("A".to_string());
@@ -585,6 +768,7 @@ pub(crate) fn get_worksheet_xml<'a>(
         ""
     };
 
+    let show_outline = if worksheet.outline.show_symbols { "" } else { r#" showOutlineSymbols="0""# };
     let show_grid_lines = if !worksheet.show_grid_lines {
         " showGridLines=\"0\""
     } else {
@@ -645,8 +829,32 @@ pub(crate) fn get_worksheet_xml<'a>(
         format!(r#"<selection activeCell="{active_cell}" sqref="{sqref}"/>"#)
     };
 
-    let (cf_sections, cf_ext_lst) =
+    let (cf_sections, mut extensions) =
         get_conditional_formatting_xml(&worksheet.conditional_formatting);
+
+    let rows = render_axis(
+        "rows",
+        &worksheet.outline.rows,
+        1_048_576,
+        worksheet.rows.iter().filter(|row| row.hidden).map(|row| (row.r, row.r)),
+    );
+    let columns = render_axis(
+        "columns",
+        &worksheet.outline.columns,
+        16_384,
+        worksheet.cols.iter().filter(|column| column.hidden).map(|column| (column.min, column.max)),
+    );
+    if !rows.is_empty() || !columns.is_empty() {
+        let extension = format!(
+            r#"<ext uri="{OUTLINE_VISIBILITY_NS}"><rc:outline xmlns:rc="{OUTLINE_VISIBILITY_NS}">{rows}{columns}</rc:outline></ext>"#
+        );
+        if let Some(end) = extensions.strip_suffix("</extLst>") {
+            let offset = end.len();
+            extensions.insert_str(offset, &extension);
+        } else {
+            extensions = format!("<extLst>{extension}</extLst>");
+        }
+    }
 
     let hyperlinks_section = get_hyperlinks_section(worksheet);
 
@@ -655,7 +863,7 @@ pub(crate) fn get_worksheet_xml<'a>(
 <worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
   <dimension ref=\"{dimension}\"/>\
   <sheetViews>\
-    <sheetView workbookViewId=\"0\"{show_grid_lines}{tab_selected}>\
+    <sheetView workbookViewId=\"0\"{show_grid_lines}{tab_selected}{show_outline}>\
         {pane}\
     </sheetView>\
   </sheetViews>\
@@ -666,7 +874,7 @@ pub(crate) fn get_worksheet_xml<'a>(
         "{merge_cells_section}\
   {cf_sections}\
   {hyperlinks_section}\
-  {cf_ext_lst}\
+  {extensions}\
 </worksheet>"
     );
     WorksheetXml {

@@ -48,6 +48,10 @@ pub(super) struct TableWidth {
 }
 
 impl TableWidth {
+    pub(super) fn added_area(&self) -> GridRange {
+        self.added
+    }
+
     pub(super) fn heading_at(&self, row: i32, col: i32) -> Option<&str> {
         if row != self.added.top || !(self.added.left..=self.added.right).contains(&col) {
             return None;

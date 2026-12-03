@@ -6,8 +6,20 @@ use quick_xml::{
 use std::{fs::File, io::Read};
 use zip::ZipArchive;
 
+mod header_footer;
+mod page_breaks;
 mod ranges;
+mod settings;
+pub use header_footer::{HeaderFooterSections, HeaderFooterSettings, PrintedPageText};
+pub use page_breaks::PageBreak;
+pub(super) use page_breaks::SUBTOTAL_BREAKS_NS;
+pub(crate) use page_breaks::{PageBreakAxisEdit, PageBreaks};
 pub(crate) use ranges::{PrintRanges, is_print_name};
+pub(crate) use settings::PrintElements;
+pub use settings::{
+    PageMargins, PageOrientation, PagePaper, PageSettings, PrintCellErrors, PrintPageOrder,
+    PrintScale, PrintScaleMode,
+};
 
 pub(crate) const PRINTER_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings";
@@ -17,18 +29,18 @@ const PRINTER_ID: &str = "rIdRustcelPrinter";
 
 #[derive(Clone, Default)]
 pub(crate) struct SavedPrintLayout {
-    pub sheet_properties: String,
-    pub elements: String,
+    pub elements: PrintElements,
     pub printer: Option<Vec<u8>>,
     pub ranges: PrintRanges,
+    pub breaks: PageBreaks,
 }
 
 impl SavedPrintLayout {
     pub fn is_empty(&self) -> bool {
-        self.sheet_properties.is_empty()
-            && self.elements.is_empty()
+        self.elements.is_empty()
             && self.printer.is_none()
             && self.ranges.is_empty()
+            && self.breaks.is_empty()
     }
 
     pub fn read(
@@ -42,6 +54,9 @@ impl SavedPrintLayout {
             "pageMargins",
             "pageSetup",
             "headerFooter",
+            "rowBreaks",
+            "colBreaks",
+            SUBTOTAL_BREAKS_NS,
         ]
         .iter()
         .any(|element| xml.contains(element))
@@ -63,6 +78,27 @@ impl SavedPrintLayout {
                 Event::End(ref tag) if tag.local_name().as_ref() == "sheetPr" => {
                     inside_sheet_properties = false;
                 }
+                Event::Start(ref tag)
+                    if tag.local_name().as_ref() == "extLst" && !inside_sheet_properties =>
+                {
+                    reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
+                    let extension = &xml[start..reader.buffer_position() as usize];
+                    if extension.contains(SUBTOTAL_BREAKS_NS) {
+                        layout.breaks.rows.read_tracking(extension)?;
+                    }
+                }
+                Event::Start(ref tag) | Event::Empty(ref tag)
+                    if !inside_sheet_properties
+                        && matches!(tag.local_name().as_ref(), "rowBreaks" | "colBreaks") =>
+                {
+                    if matches!(event, Event::Start(_)) {
+                        reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
+                    }
+                    let end = reader.buffer_position() as usize;
+                    layout
+                        .breaks
+                        .read(tag.local_name().as_ref(), &xml[start..end])?;
+                }
                 Event::Start(ref tag) | Event::Empty(ref tag)
                     if if inside_sheet_properties {
                         tag.local_name().as_ref() == "pageSetUpPr"
@@ -81,11 +117,7 @@ impl SavedPrintLayout {
                     if let Some(id) = id {
                         relationship = Some(id);
                     }
-                    if inside_sheet_properties {
-                        layout.sheet_properties.push_str(&element);
-                    } else {
-                        layout.elements.push_str(&element);
-                    }
+                    layout.elements.read(tag.local_name().as_ref(), element)?;
                 }
                 Event::Start(tag) => {
                     reader.read_to_end(tag.name()).map_err(|e| e.to_string())?;
@@ -94,7 +126,7 @@ impl SavedPrintLayout {
                 _ => {}
             }
         }
-        if layout.sheet_properties.is_empty() && layout.elements.is_empty() {
+        if layout.is_empty() {
             return Ok(None);
         }
         let source = if let Some(id) = relationship {

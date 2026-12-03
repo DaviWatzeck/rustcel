@@ -1,0 +1,4 @@
+bin.name = "rustcel-case"
+args = ["paste-formats"]
+status.code = 0
+fs.sandbox = true
