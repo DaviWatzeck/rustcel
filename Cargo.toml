@@ -28,6 +28,9 @@ encoding_rs_io = "0.1.8"
 krilla = { version = "=0.8.2", default-features = false }
 ttf-parser = "0.25.1"
 
+[build-dependencies]
+embed-resource = "=3.0.12"
+
 [patch.crates-io]
 ironcalc = { path = "vendor/ironcalc" }
 ironcalc_base = { path = "vendor/ironcalc_base" }

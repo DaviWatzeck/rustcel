@@ -2395,9 +2395,12 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 4.;
                     let wide = ui.available_width() > 760.;
                     let (mark, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
-                    let painter = ui.painter_at(mark);
-                    painter.rect_filled(mark, 4., BRAND);
-                    paint_icon(&painter, mark.center(), Icon::Grid, Color32::WHITE);
+                    ui.painter_at(mark).image(
+                        self.brand_icon.id(),
+                        mark,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
                     if wide {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.;

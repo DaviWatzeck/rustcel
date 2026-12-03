@@ -84,7 +84,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Receiver, TryRecvError},
     },
     time::Instant,
@@ -761,6 +761,7 @@ struct App {
     file: Option<PathBuf>,
     file_revision: Option<FileRevision>,
     title: String,
+    brand_icon: egui::TextureHandle,
     commands: Commands,
     ribbon: Ribbon,
     preferences: Preferences,
@@ -932,11 +933,21 @@ impl App {
     fn new(ctx: &egui::Context, path: Option<PathBuf>, measurement: Option<PathBuf>) -> Self {
         grid_style::configure_fonts(ctx);
         workspace_ui::configure(ctx);
+        let icon = application_icon();
+        let brand_icon = ctx.load_texture(
+            "rustcel-brand-icon",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
         let mut app = Self {
             model: Some(blank_workspace()),
             file: None,
             file_revision: None,
             title: "Pasta nova".into(),
+            brand_icon,
             commands: Commands::default(),
             ribbon: Ribbon::default(),
             preferences: Preferences::default(),
@@ -9045,6 +9056,16 @@ fn fit_initial_window(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder 
         .with_position(corner + (area - size) / 2.)
 }
 
+fn application_icon() -> &'static Arc<egui::IconData> {
+    static ICON: OnceLock<Arc<egui::IconData>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(
+            eframe::icon_data::from_png_bytes(include_bytes!("../assets/rustcel.png"))
+                .expect("the embedded RUSTCEL icon must be a PNG"),
+        )
+    })
+}
+
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1);
     let path = args.next().map(PathBuf::from);
@@ -9057,6 +9078,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280., 760.])
+            .with_icon(application_icon().clone())
             .with_decorations(!workspace_ui::CUSTOM_WINDOW_CHROME)
             .with_min_inner_size([620., 460.]),
         #[cfg(windows)]
@@ -9098,6 +9120,22 @@ mod tests {
             },
             |ctx| app.update_view(ctx),
         )
+    }
+
+    #[test]
+    fn title_bar_draws_the_embedded_application_icon() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, None, None);
+        let icon = application_icon();
+        assert_eq!([icon.width, icon.height], [256, 256]);
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+        assert_eq!(icon.rgba[3], 0);
+
+        let output = frame(&mut app, &ctx, vec![]);
+        let texture = app.brand_icon.id();
+        assert!(output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == texture)
+        }));
     }
 
     #[test]
