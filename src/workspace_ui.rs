@@ -13,21 +13,21 @@ use rustcel::book::{
     TextOrientation,
 };
 
-const BRAND: Color32 = Color32::from_rgb(26, 87, 61);
+const BRAND: Color32 = ACCENT;
 pub(super) const MUTED: Color32 = Color32::from_gray(77);
-pub(super) const CHROME_LINE: Color32 = Color32::from_rgb(204, 205, 199);
+pub(super) const CHROME_LINE: Color32 = Color32::from_rgb(215, 205, 196);
 pub(super) const HEADER: Color32 = Color32::from_gray(237);
-pub(super) const CHROME: Color32 = Color32::from_rgb(231, 232, 225);
+pub(super) const CHROME: Color32 = Color32::from_rgb(239, 232, 224);
 pub(super) const SCROLL_THUMB: Color32 = Color32::from_gray(114);
-const SCROLL_TRACK: Color32 = Color32::from_rgb(246, 246, 243);
+const SCROLL_TRACK: Color32 = Color32::from_rgb(248, 244, 240);
 const RIBBON: Color32 = Color32::WHITE;
 const RIBBON_SEPARATOR: Color32 = Color32::from_gray(214);
 const DISABLED_INK: Color32 = Color32::from_gray(146);
 const DELETE_INK: Color32 = Color32::from_rgb(166, 52, 50);
 const RIBBON_HEIGHT: f32 = 99.;
 const COMPACT_RIBBON_HEIGHT: f32 = 79.;
-pub(super) const TABLE_HEADER: Color32 = Color32::from_rgb(225, 238, 229);
-pub(super) const TABLE_STRIPE: Color32 = Color32::from_rgb(245, 249, 245);
+pub(super) const TABLE_HEADER: Color32 = Color32::from_rgb(247, 225, 209);
+pub(super) const TABLE_STRIPE: Color32 = Color32::from_rgb(253, 247, 242);
 pub(super) const CUSTOM_WINDOW_CHROME: bool = cfg!(windows);
 
 use ironcalc::base::outline::{AxisOutline, OutlineGroup, WorksheetOutline};
@@ -281,8 +281,8 @@ fn show_workbook_progress(
     fraction: f32,
     elapsed_seconds: u64,
 ) {
-    const CANVAS: Color32 = Color32::from_rgb(244, 247, 245);
-    const PANEL_BORDER: Color32 = Color32::from_rgb(213, 224, 217);
+    const CANVAS: Color32 = Color32::from_rgb(252, 247, 242);
+    const PANEL_BORDER: Color32 = Color32::from_rgb(229, 213, 200);
     let canvas = ui.max_rect();
     ui.painter().rect_filled(canvas, 0., CANVAS);
     let width = (canvas.width() - 24.).clamp(0., 474.);

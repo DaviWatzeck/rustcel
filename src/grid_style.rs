@@ -38,7 +38,8 @@ pub fn configure_fonts(ctx: &egui::Context) {
     ctx.set_fonts(font_definitions());
 }
 
-pub(crate) fn font_definitions() -> egui::FontDefinitions {
+/// Load worksheet fonts, which can be prepared before the UI installs them.
+pub fn font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     #[cfg(windows)]
     let font_folder = std::env::var_os("SystemRoot")

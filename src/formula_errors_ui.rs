@@ -2,7 +2,7 @@ use super::{App, Finished, GridRange, SearchAddress, SheetEdit, book, go_to, num
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use ironcalc::base::expressions::token::Error;
 
-pub(super) const MARKER: Color32 = Color32::from_rgb(26, 135, 71);
+pub(super) const MARKER: Color32 = super::ACCENT;
 
 pub(super) struct Checker {
     sheet: u32,
