@@ -11,6 +11,7 @@ pub(super) struct WatchWindow {
     revision: Option<u64>,
     addresses: Vec<SearchAddress>,
     selected: BTreeSet<SearchAddress>,
+    last_click: Option<(SearchAddress, f64)>,
     visible_entries: BTreeMap<SearchAddress, [String; 6]>,
     add: Option<Draft>,
 }
@@ -38,6 +39,7 @@ impl WatchWindow {
             self.selected
                 .retain(|addr| self.addresses.binary_search(addr).is_ok());
             self.visible_entries.clear();
+            self.last_click = None;
             self.revision = Some(revision);
         }
     }
@@ -122,15 +124,26 @@ impl WatchWindow {
                         ui.painter().rect_filled(rect, 2., Color32::from_gray(245));
                     }
                     paint_columns(ui, rect, widths, &cached.each_ref().map(String::as_str));
-                    if ready && response.double_clicked() {
-                        action = Some(Action::GoTo(address));
-                    } else if ready && response.clicked() {
-                        if ui.input(|input| input.modifiers.command) {
+                    if ready && response.clicked() {
+                        let (now, extend) = ui.input(|input| (input.time, input.modifiers.command));
+                        let delay = ui
+                            .ctx()
+                            .options(|options| options.input_options.max_double_click_delay);
+                        let double_click =
+                            self.last_click.take().is_some_and(|(previous, when)| {
+                                previous == address && now - when < delay
+                            });
+                        if extend {
                             if !self.selected.remove(&address) {
                                 self.selected.insert(address);
                             }
                         } else {
                             self.selected = BTreeSet::from([address]);
+                            if double_click {
+                                action = Some(Action::GoTo(address));
+                            } else {
+                                self.last_click = Some((address, now));
+                            }
                         }
                     }
                     if response.hovered() {
@@ -234,6 +247,7 @@ impl App {
             Some(Action::Close) => self.watch_window.open = false,
             Some(Action::Dock) => {
                 self.watch_window.docked = !docked;
+                self.watch_window.last_click = None;
                 ctx.request_repaint();
             }
             Some(Action::Add) => {
